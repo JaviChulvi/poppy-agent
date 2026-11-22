@@ -1,6 +1,6 @@
 # poppy-agent
 
-A community Python client and Hermes integration for the [Personal Agent Protocol](https://personalagentprotocol.org/docs/1.0/spec) (Poppy). The standalone Python SDK discovers known companies and starts signed-out conversations using an operator-provisioned identity. The optional Hermes plugin adds tools for discovery, configured-index search, and conversations. See [MVP.md](MVP.md) for tested scope and limits.
+A community Python client and Hermes integration for the [Personal Agent Protocol](https://personalagentprotocol.org/docs/1.0/spec) (Poppy). The standalone Python SDK discovers known companies and starts signed-out conversations using an operator-provisioned identity. The optional Hermes plugin adds tools for discovery, configured-index search, and conversations.
 
 ```bash
 python -m pip install .
