@@ -58,7 +58,7 @@ def test_mismatch_is_safe_error():
 
 
 def test_sync_call_from_running_loop():
-    async def fake(domain):
+    async def fake(domain, **kwargs):
         return domain
     with patch("poppy_agent.discover_async", fake):
         async def run():
@@ -78,3 +78,66 @@ def test_hermes_registers_and_returns_json():
     module.register(ctx)
     data = json.loads(ctx.tool["handler"]({"domain": None}))
     assert data["error"] == "invalid_domain"
+
+
+def test_policy_runs_before_redirect_and_resource_fetch(monkeypatch):
+    from personal_agent_protocol.reactor import PublicUrlSafetyPolicy, build_pap_reactor
+    seen, fetched, agents = [], [], []
+    def handler(request):
+        fetched.append(str(request.url))
+        agents.append(request.headers.get("user-agent"))
+        if request.url.host == "example.com":
+            return httpx.Response(302, headers={"location": "https://other.example/.well-known/poppy.json"})
+        return httpx.Response(200, json={"protocol_version": "1.0",
+            "organization": {"name": "Other", "domain": "other.example"}, "web": {}})
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    def build(*, plugins, http_client):
+        http.headers.update(http_client.headers)
+        platform, _ = build_pap_reactor(http_client=http, address_resolver=public_resolver, plugins=plugins)
+        return platform, None
+    monkeypatch.setattr("poppy_agent.PublicUrlSafetyPolicy", lambda: PublicUrlSafetyPolicy(public_resolver))
+    monkeypatch.setattr("poppy_agent.build_pap_reactor", build)
+    def authorize(url):
+        seen.append(url)
+        return "other.example" not in url
+    with pytest.raises(DiscoveryError) as error:
+        discover("example.com", authorize_url=authorize, user_agent="PoppySearchBot/0.1")
+    assert error.value.code == "url_not_authorized"
+    assert seen == ["https://example.com/.well-known/poppy.json", "https://other.example/.well-known/poppy.json"]
+    assert fetched == [seen[0]]
+    assert agents == ["PoppySearchBot/0.1"]
+
+
+def test_policy_rejects_private_before_callback():
+    seen = []
+    with pytest.raises(DiscoveryError) as error:
+        discover("127.0.0.1", authorize_url=lambda url: seen.append(url) or True)
+    assert error.value.code == "unsafe_address"
+    assert not seen
+
+
+def test_policy_covers_selected_version_and_resource_metadata(monkeypatch):
+    from personal_agent_protocol.reactor import PublicUrlSafetyPolicy, build_pap_reactor
+    seen, fetched = [], []
+    def handler(request):
+        fetched.append(str(request.url))
+        if request.url.path == "/.well-known/poppy.json":
+            return httpx.Response(200, json={"protocol_version": "0.4",
+                "supported_versions": {"1.0": "https://example.com/poppy/1.json"},
+                "organization": {"name": "Example", "domain": "example.com"}, "web": {}})
+        if request.url.path == "/poppy/1.json":
+            return httpx.Response(200, json={"protocol_version": "1.0",
+                "organization": {"name": "Example", "domain": "example.com"}, "web": {}})
+        return httpx.Response(404)
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    def build(*, plugins, http_client):
+        http.headers.update(http_client.headers)
+        platform, _ = build_pap_reactor(http_client=http, address_resolver=public_resolver, plugins=plugins)
+        return platform, None
+    monkeypatch.setattr("poppy_agent.PublicUrlSafetyPolicy", lambda: PublicUrlSafetyPolicy(public_resolver))
+    monkeypatch.setattr("poppy_agent.build_pap_reactor", build)
+    result = discover("example.com", authorize_url=lambda url: seen.append(url) or True)
+    assert seen == fetched == ["https://example.com/.well-known/poppy.json", "https://example.com/poppy/1.json", "https://example.com/.well-known/oauth-protected-resource"]
+    assert result.protocol_version == "1.0"
+    assert result.source_url == seen[0]
+    assert result.document_source_url is None

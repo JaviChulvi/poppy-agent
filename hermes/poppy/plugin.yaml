@@ -1,3 +1,6 @@
 name: poppy
 description: Discover company interfaces advertised through the Personal Agent Protocol.
 version: 0.1.0
+requires_hermes: ">=0.23.0"
+provides_tools:
+  - poppy_discover

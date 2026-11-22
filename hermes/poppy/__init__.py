@@ -13,7 +13,7 @@ def register(ctx):
                                "name": result.organization.get("name"),
                                "protocol_version": result.protocol_version,
                                "source_url": result.source_url,
-                               "interfaces": {key: True for key in result.interfaces}}, ensure_ascii=True)
+                               "interfaces": {key: ({"advertised": True, "disabled": value.get("disabled") is True} if key == "web" and isinstance(value, dict) else {"advertised": True}) for key, value in result.interfaces.items()}}, ensure_ascii=True)
         except DiscoveryError as exc:
             return json.dumps({"success": False, "error": exc.code, "message": exc.message})
 
