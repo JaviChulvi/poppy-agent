@@ -2,6 +2,7 @@
 import asyncio
 import json
 import os
+import re
 import secrets
 import stat
 import threading
@@ -39,6 +40,8 @@ class Host:
         if os.environ.get("POPPY_SINGLE_USER") != "1" or not all((client_id, key_path, key_id, user_id)):
             return {"success": False, "error": "identity_not_configured"}
         conversation = None
+        reply_received = False
+        previous_cursor = None
         handle = session
         try:
             if action == "start":
@@ -78,6 +81,9 @@ class Host:
                     return {"success": True}
                 previous_cursor = conversation.cursor
                 if action == "send":
+                    if getattr(conversation, "output_pending", False):
+                        return {"success": False, "error": "response_unavailable", "session": handle,
+                                "message": "Read the previous response before sending another message."}
                     if conversation.uncertain_message_id:
                         return {"success": False, "error": "outcome_unknown", "session": handle,
                                 "message": "A previous message has an unknown outcome; further sends are disabled."}
@@ -88,19 +94,28 @@ class Host:
                     reply = await conversation.read_events(wait=10)
                 else:
                     return {"success": False, "error": "invalid_input"}
+            reply_received = True
             payload = {"success": True, "session": handle,
                        "needs_read": not hasattr(reply, "events") or bool(getattr(reply, "working", False)) or bool(getattr(reply, "has_more", False)),
                        "reply": reply.model_dump(mode="json", exclude_none=True)}
             if len(json.dumps(payload, ensure_ascii=True)) > 16000:
                 conversation.cursor = previous_cursor
+                conversation.output_pending = True
                 return {"success": False, "error": "response_too_large", "session": handle}
+            conversation.output_pending = False
             return payload
         except OutcomeUnknown:
             return {"success": False, "error": "outcome_unknown", "session": handle,
                     "message": "The message may have reached the company. Do not automatically retry."}
         except PersonalAgentProtocolError as exc:
-            return {"success": False, "error": exc.code, "message": exc.message, "session": handle}
+            code = exc.code if isinstance(exc.code, str) and re.fullmatch(r"[a-z0-9_]{1,64}", exc.code) else "protocol_error"
+            return {"success": False, "error": code, "message": "The protocol request failed.", "session": handle}
         except Exception:
+            if reply_received:
+                conversation.cursor = previous_cursor
+                conversation.output_pending = True
+                return {"success": False, "error": "response_unavailable", "session": handle,
+                        "message": "The response could not be displayed; read it before sending again."}
             return {"success": False, "error": "conversation_failed", "session": handle,
                     "message": "Could not complete the signed-out conversation."}
 

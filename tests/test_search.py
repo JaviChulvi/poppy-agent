@@ -49,3 +49,64 @@ def test_invalid_and_oversized_responses(body):
 def test_invalid_arguments(query, limit):
     with pytest.raises(SearchError):
         search(query, base_url="https://index.example", limit=limit)
+
+
+def test_total_timeout_stops_waiting_for_trickling_response(monkeypatch):
+    import threading
+    import time
+    import poppy_agent.search as search_module
+
+    release = threading.Event()
+    finished = threading.Event()
+    class Trickle(httpx.SyncByteStream):
+        def __iter__(self):
+            try:
+                yield b'{"results":'
+                release.wait(timeout=2)
+                yield b'[]}'
+            finally:
+                finished.set()
+    monkeypatch.setattr(search_module, "_TOTAL_TIMEOUT", 0.05)
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, stream=Trickle()))
+    start = time.monotonic()
+    try:
+        with pytest.raises(SearchError, match="timed out"):
+            search("coffee", base_url="https://index.example", transport=transport)
+        assert time.monotonic() - start < 0.5
+    finally:
+        release.set()
+        assert finished.wait(timeout=2)
+
+
+def test_real_worker_is_terminated_on_trickle(monkeypatch):
+    import threading
+    import time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import poppy_agent.search as search_module
+    closed = threading.Event()
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            try:
+                while True:
+                    self.wfile.write(b" ")
+                    self.wfile.flush()
+                    time.sleep(0.05)
+            except (BrokenPipeError, ConnectionResetError):
+                closed.set()
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    monkeypatch.setattr(search_module, "_TOTAL_TIMEOUT", 0.5)
+    try:
+        with pytest.raises(SearchError, match="timed out"):
+            search("coffee", base_url=f"http://127.0.0.1:{server.server_port}")
+        assert closed.wait(timeout=2)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()

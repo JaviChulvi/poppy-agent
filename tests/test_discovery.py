@@ -182,3 +182,22 @@ def test_hermes_discovery_reports_protocol_and_api_types(monkeypatch):
         interfaces={"agent": {"protocols": [{"type": "ucp"}]}, "apis": [{"type": "mcp"}], "web": {"disabled": True}}))
     data = json.loads(ctx.tools["poppy_discover"]["handler"]({"domain": "example.com"}))
     assert data["interfaces"] == {"conversation_protocols": ["ucp"], "api_types": ["mcp"], "web_advertised": True, "web_disabled": True}
+
+
+def test_hermes_discovery_redacts_untrusted_error(monkeypatch):
+    import json
+    spec = importlib.util.spec_from_file_location("hermes_poppy_error", Path(__file__).parents[1] / "hermes/poppy/__init__.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    class Context:
+        tools = {}
+        def register_tool(self, **kwargs):
+            self.tools[kwargs["name"]] = kwargs
+    ctx = Context()
+    module.register(ctx)
+    def fail(domain):
+        raise DiscoveryError("secret-content" * 100, "secret-message" * 1000)
+    monkeypatch.setattr(module, "discover", fail)
+    result = ctx.tools["poppy_discover"]["handler"]({"domain": "example.com"})
+    assert json.loads(result) == {"success": False, "error": "discovery_failed", "message": "Discovery failed."}
+    assert "secret" not in result

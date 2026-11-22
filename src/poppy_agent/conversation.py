@@ -9,7 +9,7 @@ from personal_agent_protocol import (
     SessionHttpClient, generate_request_id,
 )
 from personal_agent_protocol.apis import conversation_endpoint
-from personal_agent_protocol.errors import ConversationError, TransportError
+from personal_agent_protocol.errors import ConversationError
 from personal_agent_protocol.reactor import build_pap_reactor, create_resolving_client
 from reactor import PluginManifest
 
@@ -121,7 +121,7 @@ class SignedOutConversation:
             self.uncertain_cursor = request_cursor
             self.uncertain_wait = wait
             raise OutcomeUnknown(message.id) from exc
-        except TransportError as exc:
+        except Exception as exc:
             self.uncertain_message_id = message.id
             self.uncertain_text = text
             self.uncertain_cursor = request_cursor

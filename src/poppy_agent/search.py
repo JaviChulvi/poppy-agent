@@ -3,9 +3,17 @@
 import ipaddress
 import json
 import math
+import queue
+import subprocess
+import sys
+import threading
 from urllib.parse import urlsplit
 
 import httpx
+
+
+_WORKERS = threading.BoundedSemaphore(4)
+_TOTAL_TIMEOUT = 10.0
 
 
 class SearchError(Exception):
@@ -64,6 +72,51 @@ def search(query, *, base_url, limit=5, transport=None):
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 10:
         raise SearchError("Limit must be an integer from 1 to 10")
     endpoint = _endpoint(base_url)
+    if transport is None:
+        if not _WORKERS.acquire(blocking=False):
+            raise SearchError("Search service is busy")
+        try:
+            completed = subprocess.run(
+                [sys.executable, "-m", "poppy_agent.search", "--worker"],
+                input=json.dumps({"endpoint": endpoint, "query": query, "limit": limit}),
+                capture_output=True, text=True, timeout=_TOTAL_TIMEOUT, check=False,
+            )
+            if completed.returncode != 0:
+                raise SearchError("Search service request failed or returned invalid data")
+            return json.loads(completed.stdout)
+        except subprocess.TimeoutExpired:
+            raise SearchError("Search service timed out") from None
+        except (OSError, ValueError):
+            raise SearchError("Search service request failed or returned invalid data") from None
+        finally:
+            _WORKERS.release()
+    if not _WORKERS.acquire(blocking=False):
+        raise SearchError("Search service is busy")
+    result = queue.Queue(maxsize=1)
+
+    def run():
+        try:
+            result.put((True, _fetch(endpoint, query, limit, transport)))
+        except Exception:
+            result.put((False, None))
+        finally:
+            _WORKERS.release()
+
+    try:
+        threading.Thread(target=run, daemon=True).start()
+    except BaseException:
+        _WORKERS.release()
+        raise
+    try:
+        success, payload = result.get(timeout=_TOTAL_TIMEOUT)
+    except queue.Empty:
+        raise SearchError("Search service timed out") from None
+    if not success:
+        raise SearchError("Search service request failed or returned invalid data")
+    return payload
+
+
+def _fetch(endpoint, query, limit, transport):
     try:
         with httpx.Client(timeout=5.0, follow_redirects=False, trust_env=False, transport=transport) as client:
             with client.stream("GET", endpoint, params={"q": query, "limit": limit}, headers={"Accept-Encoding": "identity"}) as response:
@@ -81,3 +134,16 @@ def search(query, *, base_url, limit=5, transport=None):
         return {"results": [_clean(item) for item in data["results"][:limit] if isinstance(item, dict)]}
     except (httpx.HTTPError, httpx.InvalidURL, ValueError, UnicodeDecodeError, RecursionError):
         raise SearchError("Search service request failed or returned invalid data") from None
+
+
+def _worker():
+    try:
+        request = json.load(sys.stdin)
+        result = _fetch(request["endpoint"], request["query"], request["limit"], None)
+        sys.stdout.write(json.dumps(result, ensure_ascii=True))
+    except Exception:
+        raise SystemExit(1) from None
+
+
+if __name__ == "__main__" and sys.argv[1:] == ["--worker"]:
+    _worker()

@@ -192,8 +192,10 @@ def test_oversized_page_keeps_cursor_and_more_pages_need_read(monkeypatch):
     host.sessions["session"] = conversation
     assert host.call("read", session="session")["error"] == "response_too_large"
     assert conversation.cursor == "before"
+    assert host.call("send", session="session", text="next")["error"] == "response_unavailable"
     Page.events = [{"text": "small"}]
     assert host.call("read", session="session")["needs_read"] is True
+    assert conversation.output_pending is False
     host.loop.call_soon_threadsafe(host.loop.stop)
     host.thread.join()
 
@@ -379,3 +381,72 @@ def test_conversation_rejects_external_endpoint_before_sending(monkeypatch):
                 pass
     asyncio.run(exercise())
     assert all("other.example" not in url for url in calls)
+
+
+def test_protocol_validation_error_after_send_is_unknown():
+    import pytest
+    from personal_agent_protocol.errors import ProtocolValidationError
+    from poppy_agent.conversation import OutcomeUnknown
+    class Client:
+        async def start(self, *args, **kwargs):
+            raise ProtocolValidationError("invalid_json", "untrusted response content")
+    async def exercise():
+        conversation = SignedOutConversation("example.com", client_id="https://agent.example/id", pairwise_user_id="usr", signer=object())
+        conversation.reactor, conversation.session = None, object()
+        conversation.endpoint = "https://example.com/conversations"
+        conversation.conversation_id, conversation.cursor = None, None
+        conversation.uncertain_message_id = None
+        conversation.client = Client()
+        with pytest.raises(OutcomeUnknown):
+            await conversation.send("text", wait=0, message_id="msg_fixed")
+        assert conversation.uncertain_message_id == "msg_fixed"
+        with pytest.raises(OutcomeUnknown):
+            await conversation.send("other", wait=0, message_id="msg_other")
+    asyncio.run(exercise())
+
+
+def test_hermes_redacts_protocol_errors(monkeypatch):
+    from poppy_agent import hermes
+    from personal_agent_protocol.errors import ProtocolValidationError
+    for name in ("POPPY_CLIENT_ID", "POPPY_KEY_PATH", "POPPY_KEY_ID", "POPPY_USER_ID", "POPPY_SINGLE_USER"):
+        monkeypatch.setenv(name, "1")
+    class Conversation:
+        cursor, conversation_id = None, "cnv"
+        async def read_events(self, **kwargs):
+            raise ProtocolValidationError("bad-code", "secret-content" * 1000)
+    host = hermes.Host()
+    try:
+        host.sessions["session"] = Conversation()
+        result = host.call("read", session="session")
+        assert result["error"] == "protocol_error"
+        assert "secret" not in str(result)
+    finally:
+        host.loop.call_soon_threadsafe(host.loop.stop)
+        host.thread.join()
+
+
+def test_hermes_serialization_failure_preserves_cursor_and_blocks_send(monkeypatch):
+    from poppy_agent import hermes
+    for name in ("POPPY_CLIENT_ID", "POPPY_KEY_PATH", "POPPY_KEY_ID", "POPPY_USER_ID", "POPPY_SINGLE_USER"):
+        monkeypatch.setenv(name, "1")
+    class Page:
+        events = []
+        def model_dump(self, **kwargs):
+            raise ValueError("untrusted detail")
+    class Conversation:
+        cursor = "before"
+        conversation_id = "conversation"
+        async def read_events(self, **kwargs):
+            self.cursor = "after"
+            return Page()
+    host = hermes.Host()
+    conversation = Conversation()
+    host.sessions["session"] = conversation
+    try:
+        result = host.call("read", session="session")
+        assert result["error"] == "response_unavailable" and "untrusted" not in str(result)
+        assert conversation.cursor == "before"
+        assert host.call("send", session="session", text="next")["error"] == "response_unavailable"
+    finally:
+        host.loop.call_soon_threadsafe(host.loop.stop)
+        host.thread.join()
