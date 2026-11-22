@@ -4,16 +4,22 @@ import json
 import os
 import re
 import secrets
+import sqlite3
 import stat
 import threading
 from pathlib import Path
 
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
-from personal_agent_protocol import JoseSigner
-from personal_agent_protocol.pairwise import SqlitePairwiseUserIdStore
-from personal_agent_protocol.errors import PersonalAgentProtocolError
 
-from .conversation import OutcomeUnknown, SignedOutConversation
+from .conversation import OutcomeUnknown, ProtocolError, Signer, SignedOutConversation
+
+
+def _pairwise_user_id(path, user_id, issuer):
+    """Keep a stable, random identifier for each local user and company."""
+    with sqlite3.connect(path, timeout=10) as db:
+        db.execute("CREATE TABLE IF NOT EXISTS pairwise_ids (user_id TEXT NOT NULL, issuer TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (user_id, issuer))")
+        db.execute("INSERT OR IGNORE INTO pairwise_ids VALUES (?, ?, ?)", (user_id, issuer, secrets.token_urlsafe(32)))
+        return db.execute("SELECT value FROM pairwise_ids WHERE user_id = ? AND issuer = ?", (user_id, issuer)).fetchone()[0]
 
 
 class Host:
@@ -47,7 +53,7 @@ class Host:
             if action == "start":
                 if len(self.sessions) >= 32:
                     return {"success": False, "error": "session_limit"}
-                signer = JoseSigner(load_pem_private_key(Path(key_path).read_bytes(), password=None), key_id=key_id)
+                signer = Signer(load_pem_private_key(Path(key_path).read_bytes(), password=None), key_id)
                 root = Path(os.environ.get("POPPY_STATE_DIR", str(Path.home() / ".local/state/poppy-agent")))
                 root.mkdir(mode=0o700, parents=True, exist_ok=True)
                 root_stat = root.lstat()
@@ -61,9 +67,8 @@ class Host:
                         raise ValueError("State database is not private")
                 finally:
                     os.close(descriptor)
-                store = SqlitePairwiseUserIdStore(db)
                 async def pairwise(issuer):
-                    return await store.get_or_create(tenant_id="hermes", local_user_id=user_id, company_issuer=issuer)
+                    return _pairwise_user_id(db, user_id, issuer)
                 conversation = SignedOutConversation(domain, client_id=client_id, pairwise_user_id=pairwise,
                                                      signer=signer, tenant_id="hermes")
                 await conversation.__aenter__()
@@ -100,6 +105,8 @@ class Host:
                        "reply": reply.model_dump(mode="json", exclude_none=True)}
             if len(json.dumps(payload, ensure_ascii=True)) > 16000:
                 conversation.cursor = previous_cursor
+                if hasattr(conversation, "discard_pending_events"):
+                    conversation.discard_pending_events()
                 conversation.output_pending = True
                 return {"success": False, "error": "response_too_large", "session": handle}
             conversation.output_pending = False
@@ -107,12 +114,14 @@ class Host:
         except OutcomeUnknown:
             return {"success": False, "error": "outcome_unknown", "session": handle,
                     "message": "The message may have reached the company. Do not automatically retry."}
-        except PersonalAgentProtocolError as exc:
+        except ProtocolError as exc:
             code = exc.code if isinstance(exc.code, str) and re.fullmatch(r"[a-z0-9_]{1,64}", exc.code) else "protocol_error"
             return {"success": False, "error": code, "message": "The protocol request failed.", "session": handle}
         except Exception:
             if reply_received:
                 conversation.cursor = previous_cursor
+                if hasattr(conversation, "discard_pending_events"):
+                    conversation.discard_pending_events()
                 conversation.output_pending = True
                 return {"success": False, "error": "response_unavailable", "session": handle,
                         "message": "The response could not be displayed; read it before sending again."}

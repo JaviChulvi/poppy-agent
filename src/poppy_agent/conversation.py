@@ -1,152 +1,323 @@
 """Signed-out Poppy conversations with host-owned identity and key custody."""
 
 import asyncio
-from urllib.parse import urlsplit
+import base64
+import hashlib
+import json
+import re
+import secrets
+import time
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from urllib.parse import urlsplit, urlunsplit
 
-from personal_agent_protocol import (
-    SESSION_SIGNERS, Author, ConversationClient, DelegatedSessionSigner,
-    DiscoveryClient, InMemoryDelegatedKeys, Message, SessionClient,
-    SessionHttpClient, generate_request_id,
-)
-from personal_agent_protocol.apis import conversation_endpoint
-from personal_agent_protocol.errors import ConversationError
-from personal_agent_protocol.reactor import build_pap_reactor, create_resolving_client
-from reactor import PluginManifest
+import httpx
+
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
+from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+
+_ID = re.compile(r"^[A-Za-z0-9_-]{1,256}$")
+
+
+def _b64(value):
+    return base64.urlsafe_b64encode(value).rstrip(b"=").decode("ascii")
+
+
+def _json(value):
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=True).encode()
+
+
+def _jwt(header, claims, key):
+    data = (_b64(_json(header)) + "." + _b64(_json(claims))).encode()
+    if isinstance(key, ec.EllipticCurvePrivateKey) and isinstance(key.curve, ec.SECP256R1):
+        r, s = decode_dss_signature(key.sign(data, ec.ECDSA(hashes.SHA256())))
+        signature = r.to_bytes(32, "big") + s.to_bytes(32, "big")
+    elif isinstance(key, rsa.RSAPrivateKey):
+        signature = key.sign(data, padding.PSS(mgf=padding.MGF1(hashes.SHA384()), salt_length=48), hashes.SHA384())
+    else:
+        raise ValueError("Identity key must be P-256 or RSA")
+    return data.decode() + "." + _b64(signature)
+
+
+class Signer:
+    """Create short-lived per-user delegated Session signatures from an identity key."""
+    def __init__(self, key, key_id):
+        if not isinstance(key_id, str) or not key_id:
+            raise ValueError("Identity key ID is required")
+        self.key, self.key_id = key, key_id
+
+    def delegate(self, client_id):
+        return _Delegation(self.key, self.key_id, client_id)
+
+
+class _Delegation:
+    def __init__(self, key, key_id, client_id):
+        self.key = ec.generate_private_key(ec.SECP256R1())
+        public = self.key.public_key().public_numbers()
+        jwk = {"crv": "P-256", "kty": "EC", "x": _b64(public.x.to_bytes(32, "big")),
+               "y": _b64(public.y.to_bytes(32, "big"))}
+        self.thumbprint = _b64(hashlib.sha256(_json(jwk)).digest())
+        now = int(time.time())
+        self.expires = now + 3600
+        self.token = _jwt({"alg": "PS384" if isinstance(key, rsa.RSAPrivateKey) else "ES256",
+                           "typ": "poppy-delegation+jwt", "kid": key_id},
+                          {"iss": client_id, "cnf": {"jwk": jwk}, "iat": now,
+                           "exp": self.expires, "jti": secrets.token_urlsafe(24)}, key)
+
+    def session(self, client_id, issuer, sid, user_id, method, url):
+        if time.time() >= self.expires:
+            raise ValueError("Session delegation expired")
+        parts = urlsplit(url)
+        target = urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+        return _jwt({"typ": "poppy-session+jwt", "alg": "ES256", "kid": self.thumbprint,
+                     "poppy_dlg": self.token},
+                    {"iss": client_id, "aud": issuer, "sid": sid, "sub": user_id,
+                     "htm": method, "htu": target, "iat": int(time.time()),
+                     "jti": secrets.token_urlsafe(24)}, self.key)
 
 
 class OutcomeUnknown(Exception):
     """A send may have reached the company; retry only with this same message ID."""
-
     def __init__(self, message_id):
         super().__init__("The message outcome is unknown; retry with the same message_id")
         self.message_id = message_id
 
 
-class _SignerPlugin:
-    def __init__(self, signer):
-        self.signer = DelegatedSessionSigner(InMemoryDelegatedKeys(), signer=signer)
+class ProtocolError(Exception):
+    def __init__(self, message, *, status_code=None, code="protocol_error"):
+        super().__init__(message)
+        self.status_code = status_code
+        self.code = code
 
-    def provide_contributions(self, contributions):
-        contributions.contribute(SESSION_SIGNERS, self.signer, contribution_id="poppy-agent-session")
+
+class Response:
+    def __init__(self, data):
+        self._data = data
+        for key in ("conversation_id", "cursor", "events", "working", "has_more"):
+            if key in data:
+                setattr(self, key, data[key])
+
+    def model_dump(self, **_kwargs):
+        return dict(self._data)
 
 
 class SignedOutConversation:
-    """One in-memory Session. The host supplies a published identity and pairwise ID.
-
-    Use one instance in one async event loop and close it when finished. The signer
-    must use a key published by the client identity. Company responses are untrusted.
-    """
-
+    """One in-memory Session. The host supplies a published identity and pairwise ID."""
     def __init__(self, domain, *, client_id, pairwise_user_id, signer, tenant_id="poppy-agent"):
         self.domain, self.client_id = domain, client_id
-        self.pairwise_user_id, self.tenant_id = pairwise_user_id, tenant_id
-        self.signer = signer
+        self.pairwise_user_id, self.signer = pairwise_user_id, signer
         self._lock = asyncio.Lock()
+        self.conversation_id = self.cursor = self.uncertain_message_id = None
+        self.uncertain_text = self.uncertain_cursor = self.uncertain_wait = None
+        self._seen_events = set()
+        self._pending_events = None
+        self._retry_after = 0.0
 
     async def __aenter__(self):
-        self.http = create_resolving_client(timeout=20.0, max_response_bytes=1024 * 1024)
-        self.reactor, _ = build_pap_reactor(http_client=self.http, plugins=[(
-            PluginManifest(name="poppy-agent-conversations", version="1"), _SignerPlugin(self.signer)
-        )])
+        # Discovery and transport are shared with the public discovery entry point.
+        from . import discover_async, _safe_client
+        company = await discover_async(self.domain)
+        document = company.document
+        self.http = _safe_client()
         try:
-            discovery = DiscoveryClient(reactor=self.reactor, protocol_versions=("1.0", "0.4"))
-            company = await discovery.discover(self.domain)
-            if company.document.organization.domain != self.domain.lower().rstrip("."):
+            if document["organization"]["domain"].lower().rstrip(".") != self.domain.lower().rstrip("."):
                 raise ValueError("Company discovery redirected to a different domain")
-            endpoint = conversation_endpoint(company.document)
-            if endpoint is None:
-                raise ValueError("Company does not advertise a Poppy conversation endpoint")
-            target = urlsplit(endpoint)
-            if target.scheme != "https" or target.hostname != company.document.organization.domain or target.port not in (None, 443):
+            protocol = next((p for p in document.get("agent", {}).get("protocols", []) if p.get("type") == "poppy"), None)
+            if not protocol or protocol.get("access") == "signed_in":
+                raise ValueError("Company does not advertise a signed-out Poppy conversation")
+            self.endpoint = protocol["endpoint"]
+            target = urlsplit(self.endpoint)
+            if target.scheme != "https" or target.hostname != self.domain.lower().rstrip(".") or target.port not in (None, 443) or target.username or target.password or target.query or target.fragment:
                 raise ValueError("Conversation endpoint is not on the company domain")
-            protocol = next(p for p in company.document.agent.protocols if p.type == "poppy")
-            if protocol.access == "signed_in":
-                raise ValueError("Company requires sign-in for this conversation")
-            self.endpoint = endpoint
-            pairwise = self.pairwise_user_id
-            if callable(pairwise):
-                pairwise = await pairwise(company.identifier)
-            self.session = await SessionClient(reactor=self.reactor, http_client=self.http).start(
-                client_id=self.client_id, pairwise_user_id=pairwise,
-                issuer=company.identifier, tenant_id=self.tenant_id, company=company,
-            )
-            self.client = ConversationClient(transport=SessionHttpClient(reactor=self.reactor, http_client=self.http))
-            self.conversation_id = None
-            self.cursor = None
-            self.uncertain_message_id = None
-            self.uncertain_text = None
-            self.uncertain_cursor = None
-            self.uncertain_wait = None
+            self.issuer = company.identifier
+            if not company.protocol_version.startswith("1."):
+                raise ValueError("Signed-out conversations require Poppy 1.x")
+            self.version = "1.0"
+            self.user_id = await self.pairwise_user_id(self.issuer) if callable(self.pairwise_user_id) else self.pairwise_user_id
+            if not isinstance(self.user_id, str) or not self.user_id:
+                raise ValueError("Pairwise user ID is required")
+            self.sid = secrets.token_urlsafe(24)
+            self.delegation = self.signer.delegate(self.client_id)
             return self
         except BaseException:
-            await self.__aexit__(None, None, None)
+            await self.http.aclose()
             raise
 
     async def __aexit__(self, *_):
-        self.reactor.stop()
         await self.http.aclose()
 
-    async def send(self, text, *, wait=10, message_id=None):
-        """Send an agent-authored message and return the protocol response."""
-        async with self._lock:
-            return await self._send(text, wait=wait, message_id=message_id)
-
-    async def _send(self, text, *, wait, message_id):
-        if not isinstance(wait, int) or isinstance(wait, bool) or not 0 <= wait <= 10:
-            raise ValueError("wait must be between 0 and 10 seconds")
-        if self.uncertain_message_id and (message_id != self.uncertain_message_id or text != self.uncertain_text or wait != self.uncertain_wait):
-            raise OutcomeUnknown(self.uncertain_message_id)
-        message = Message(id=message_id or generate_request_id(self.reactor), author=Author(type="agent"), text=text)
-        was_uncertain = bool(self.uncertain_message_id)
-        request_cursor = self.uncertain_cursor if was_uncertain else self.cursor
-        latest_cursor = self.cursor
+    async def _request(self, method, path, *, params, body=None):
+        from . import _assert_safe_url
+        delay = self._retry_after - time.monotonic()
+        if delay > 0:
+            await asyncio.sleep(delay)
+        url = str(httpx.URL(self.endpoint.rstrip("/") + path if path else self.endpoint))
+        await _assert_safe_url(url)
+        if time.time() >= self.delegation.expires - 30:
+            self.delegation = self.signer.delegate(self.client_id)
+        headers = {"Poppy-Version": self.version,
+                   "Poppy-Session": self.delegation.session(self.client_id, self.issuer, self.sid, self.user_id, method, url)}
+        async with self.http.stream(method, url, params=params, json=body, headers=headers, follow_redirects=False, timeout=20) as response:
+            status = response.status_code
+            if status == 429:
+                retry_after = response.headers.get("retry-after", "")
+                try:
+                    if re.fullmatch(r"[0-9]+", retry_after):
+                        delay = int(retry_after)
+                    else:
+                        when = parsedate_to_datetime(retry_after)
+                        delay = max(0, (when - datetime.now(timezone.utc)).total_seconds())
+                    self._retry_after = max(self._retry_after, time.monotonic() + delay)
+                except (TypeError, ValueError, OverflowError):
+                    pass
+            async def read_body():
+                content = bytearray()
+                async for chunk in response.aiter_bytes():
+                    content.extend(chunk)
+                    if len(content) > 1024 * 1024:
+                        raise ProtocolError("Conversation response too large")
+                return content
+            content = await asyncio.wait_for(read_body(), timeout=20)
         try:
-            if self.conversation_id is None:
-                response = await self.client.start(self.endpoint, message, session=self.session, wait=wait)
-            else:
-                response = await self.client.send(self.endpoint, self.conversation_id, message,
-                                                  session=self.session, cursor=request_cursor,
-                                                  as_of_cursor=request_cursor, wait=wait)
-        except asyncio.CancelledError:
-            self.uncertain_message_id = message.id
-            self.uncertain_text = text
-            self.uncertain_cursor = request_cursor
-            self.uncertain_wait = wait
-            raise
-        except ConversationError as exc:
-            if exc.status_code is not None and 400 <= exc.status_code < 500 and exc.status_code != 408:
-                raise
-            self.uncertain_message_id = message.id
-            self.uncertain_text = text
-            self.uncertain_cursor = request_cursor
-            self.uncertain_wait = wait
-            raise OutcomeUnknown(message.id) from exc
-        except Exception as exc:
-            self.uncertain_message_id = message.id
-            self.uncertain_text = text
-            self.uncertain_cursor = request_cursor
-            self.uncertain_wait = wait
-            raise OutcomeUnknown(message.id) from exc
-        self.uncertain_message_id = None
-        self.uncertain_text = None
-        self.uncertain_cursor = None
-        self.uncertain_wait = None
-        self.conversation_id = response.conversation_id
-        if not was_uncertain or latest_cursor == request_cursor:
-            self.cursor = getattr(response, "cursor", None) or self.cursor
-        return response
+            data = json.loads(content)
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise ProtocolError("Invalid conversation response", status_code=status if status >= 400 else None) from exc
+        if not 200 <= status < 300:
+            code = data.get("error") if isinstance(data, dict) else None
+            if not isinstance(code, str) or not re.fullmatch(r"[a-z0-9_]{1,64}", code):
+                code = "protocol_error"
+            raise ProtocolError("Company rejected conversation request", status_code=status, code=code)
+        expected = 200 if method == "GET" else (202 if path else 201)
+        if status != expected:
+            raise ProtocolError("Unexpected conversation status")
+        if not isinstance(data, dict) or not isinstance(data.get("conversation_id"), str) or not _ID.fullmatch(data["conversation_id"]):
+            raise ProtocolError("Invalid conversation response")
+        if self.conversation_id and data["conversation_id"] != self.conversation_id:
+            raise ProtocolError("Conversation ID changed")
+        if "cursor" in data and data["cursor"] is not None and (not isinstance(data["cursor"], str) or not _ID.fullmatch(data["cursor"])):
+            raise ProtocolError("Invalid event cursor")
+        if (not isinstance(data.get("events"), list)
+                or any(not isinstance(data.get(key), bool) for key in ("has_more", "working", "closed"))
+                or not isinstance(data.get("handoff"), str)
+                or not isinstance(data.get("responder"), str)
+                or "cursor" not in data):
+            raise ProtocolError("Invalid event page")
+        if data["handoff"] not in ("none", "pending"):
+            data["handoff"] = "pending"
+        if data["responder"] not in ("agent", "human"):
+            data["responder"] = "human"
+        accepted = []
+        page_ids = set()
+        for event in data["events"]:
+            if not isinstance(event, dict):
+                raise ProtocolError("Invalid event")
+            event_id, event_type, created = event.get("id"), event.get("type"), event.get("created_at")
+            if not isinstance(event_id, str) or not _ID.fullmatch(event_id) or not isinstance(event_type, str) or not isinstance(created, str):
+                raise ProtocolError("Invalid event")
+            try:
+                timestamp = datetime.fromisoformat(created.replace("Z", "+00:00"))
+                if timestamp.tzinfo is None:
+                    raise ValueError
+            except ValueError as exc:
+                raise ProtocolError("Invalid event timestamp") from exc
+            required = {"message": ("message",), "state": ("handoff", "responder", "closed"),
+                        "authorization": ("error", "scope"), "user_requested": ("reason",),
+                        "direct_opened": ("conversation_id",), "direct_closed": ("conversation_id",)}
+            if event_type in required and any(key not in event for key in required[event_type]):
+                raise ProtocolError("Invalid event payload")
+            if event_type == "message":
+                message = event["message"]
+                if (not isinstance(message, dict) or not isinstance(message.get("id"), str)
+                        or not _ID.fullmatch(message["id"]) or message.get("role") not in ("user", "company")
+                        or not isinstance(message.get("author"), dict)):
+                    raise ProtocolError("Invalid message event")
+            if event_type == "state" and (not isinstance(event["handoff"], str)
+                    or not isinstance(event["responder"], str) or not isinstance(event["closed"], bool)):
+                raise ProtocolError("Invalid state event")
+            if event_type == "authorization" and (not isinstance(event["error"], str) or not isinstance(event["scope"], str)):
+                raise ProtocolError("Invalid authorization event")
+            if event_type == "user_requested" and not isinstance(event["reason"], str):
+                raise ProtocolError("Invalid user request event")
+            if event_type in ("direct_opened", "direct_closed") and (not isinstance(event["conversation_id"], str)
+                    or not _ID.fullmatch(event["conversation_id"])):
+                raise ProtocolError("Invalid direct conversation event")
+            if event_type in required and event_id not in self._seen_events and event_id not in page_ids:
+                accepted.append(event)
+            page_ids.add(event_id)
+        data["events"] = accepted
+        self._pending_events = (data.get("cursor"), page_ids)
+        return Response(data)
+
+    def _commit_events(self):
+        if self._pending_events is not None:
+            expected_cursor, ids = self._pending_events
+            if self.cursor == expected_cursor:
+                self._seen_events.update(ids)
+            self._pending_events = None
+
+    def discard_pending_events(self):
+        """Discard a page the host could not deliver before restoring its cursor."""
+        self._pending_events = None
+
+    async def send(self, text, *, wait=10, message_id=None):
+        async with self._lock:
+            self._commit_events()
+            if not isinstance(wait, int) or isinstance(wait, bool) or not 0 <= wait <= 10:
+                raise ValueError("wait must be between 0 and 10 seconds")
+            if not isinstance(text, str) or not text:
+                raise ValueError("Message text is required")
+            if self.uncertain_message_id and (message_id != self.uncertain_message_id or text != self.uncertain_text or wait != self.uncertain_wait):
+                raise OutcomeUnknown(self.uncertain_message_id)
+            message_id = message_id or secrets.token_urlsafe(24)
+            if not isinstance(message_id, str) or not _ID.fullmatch(message_id):
+                raise ValueError("Invalid message ID")
+            was_uncertain = bool(self.uncertain_message_id)
+            request_cursor = self.uncertain_cursor if was_uncertain else self.cursor
+            latest_cursor = self.cursor
+            message = {"author": {"type": "agent"}, "text": text}
+            if request_cursor:
+                message["as_of_cursor"] = request_cursor
+            params = {"wait": wait}
+            if request_cursor:
+                params["cursor"] = request_cursor
+            path = "/" + self.conversation_id + "/messages" if self.conversation_id else ""
+            try:
+                response = await self._request("POST", path, params=params, body={"id": message_id, "message": message})
+            except BaseException as exc:
+                if isinstance(exc, ProtocolError) and exc.status_code is not None and 400 <= exc.status_code < 500 and exc.status_code not in (408, 429):
+                    raise
+                self.uncertain_message_id, self.uncertain_text = message_id, text
+                self.uncertain_cursor, self.uncertain_wait = request_cursor, wait
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                raise OutcomeUnknown(message_id) from exc
+            self.uncertain_message_id = self.uncertain_text = self.uncertain_cursor = self.uncertain_wait = None
+            self.conversation_id = response.conversation_id
+            if not was_uncertain or latest_cursor == request_cursor:
+                self.cursor = getattr(response, "cursor", None) or self.cursor
+            if self._pending_events is not None:
+                self._pending_events = (self.cursor, self._pending_events[1])
+            return response
 
     async def read_events(self, *, wait=10):
-        """Read the next event page for the active conversation."""
         async with self._lock:
-            return await self._read_events(wait=wait)
-
-    async def _read_events(self, *, wait):
-        if not isinstance(wait, int) or isinstance(wait, bool) or not 0 <= wait <= 10:
-            raise ValueError("wait must be between 0 and 10 seconds")
-        if self.conversation_id is None:
-            raise ValueError("Start the conversation before reading events")
-        page = await self.client.read_events(self.endpoint, self.conversation_id,
-                                             session=self.session, cursor=self.cursor, wait=wait)
-        self.cursor = page.cursor or self.cursor
-        return page
+            self._commit_events()
+            if not isinstance(wait, int) or isinstance(wait, bool) or not 0 <= wait <= 10:
+                raise ValueError("wait must be between 0 and 10 seconds")
+            if self.conversation_id is None:
+                raise ValueError("Start the conversation before reading events")
+            params = {"wait": wait}
+            if self.cursor:
+                params["cursor"] = self.cursor
+            try:
+                page = await self._request("GET", "/" + self.conversation_id + "/events", params=params)
+            except ProtocolError as exc:
+                if exc.code != "cursor_expired" or "cursor" not in params:
+                    raise
+                del params["cursor"]
+                page = await self._request("GET", "/" + self.conversation_id + "/events", params=params)
+            self.cursor = getattr(page, "cursor", None) or self.cursor
+            if self._pending_events is not None:
+                self._pending_events = (self.cursor, self._pending_events[1])
+            return page
