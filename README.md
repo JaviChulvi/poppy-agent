@@ -1,35 +1,62 @@
 # poppy-agent
 
-Open-source tooling for personal agents to discover and interact with companies that support the [Personal Agent Protocol](https://personalagentprotocol.org/) (Poppy).
+A community Python client and Hermes integration for the [Personal Agent Protocol](https://personalagentprotocol.org/docs/1.0/spec) (Poppy). The standalone Python SDK discovers known companies and starts signed-out conversations using an operator-provisioned identity. The optional Hermes plugin adds tools for discovery, configured-index search, and conversations.
 
-> **Status:** Early planning. There is no SDK, plugin, or supported protocol flow in this repository yet.
+```bash
+python -m pip install .
+```
 
-## The idea
+```python
+from poppy_agent import discover, DiscoveryError
 
-Given a company domain, a personal agent should be able to find the company's Poppy metadata, understand the interfaces it advertises, and use a supported interface on behalf of a user. The user and the company remain in control of account access and actions.
+try:
+    company = discover("vtc.com")
+    print(company.protocol_version, company.interfaces)
+except DiscoveryError as error:
+    print(error.code, error.message)
+```
 
-This is an independent community project, not an official Poppy implementation. We intend to publish the project as open source; the license and release process have not yet been selected.
+Async applications can `await discover_async(domain)`. Results contain the input domain, final well-known source URL, selected document's protocol version, organization, interfaces, and validated document. `to_dict()` returns a JSON-compatible dictionary. The `source_url` identifies the final well-known document; `document_source_url` identifies the selected version document. Unknown members are retained. Errors expose a code and safe message; codes are not a closed list.
 
-## Planned scope
+The SDK implements discovery of Poppy 1.0 and 0.4 and verifies issuer metadata before returning. It does not depend on another Poppy SDK; it uses HTTP and cryptography libraries. The HTTP transport currently pins httpx and httpcore to tested versions because public-address socket pinning uses an internal pool hook. It uses HTTPS, public-only DNS and pinned connections, bounded metadata responses and timeouts. Discovery checks identity and security-relevant fields but is not a complete conformance validator; for example, it accepts missing descriptive text. Metadata is untrusted and describes advertised capabilities; it does not establish a session, authorize account access or prove an interface works. Callers can pass `authorize_url=` (a synchronous callback returning exactly `True`) to approve each metadata URL before it is fetched, and `user_agent=` to identify requests. The callback runs on a worker thread outside the SDK network deadline so that policies can honor crawl delays. Callers must bound its runtime and secure any network requests it makes itself; a timed-out thread cannot be forcibly cancelled. Refusals raise `url_not_authorized`.
 
-- **Discovery:** Fetch and validate a known company's `/.well-known/poppy.json`, report its protocol version and advertised interfaces, and return useful errors and source information.
-- **Personal-agent client:** Support selected Poppy sessions, user-authorized sign-in, conversations, and company APIs as they are implemented and tested. Handle credentials and action approvals outside model-visible tool output.
-- **SDKs:** Provide Python and TypeScript libraries with consistent behavior and shared protocol test cases. Evaluate existing community libraries before deciding what to reuse or implement.
-- **Agent integrations:** Explore independently installable integrations for Hermes, OpenClaw, and Pi. Each integration should adapt the client to the host's tools and user interaction rather than duplicate protocol logic unnecessarily.
+## Search a company index
 
-Company metadata describes what is advertised; it does not prove an authenticated session or a particular task will succeed. Poppy and its extensions evolve, so supported versions and flows will be stated and tested explicitly. In particular, a client targeting 1.0 must not assume compatibility with a company's 0.4 document.
+The SDK can also query an operator-configured Poppy Search service without Hermes:
 
-## Initial plan
+```python
+from poppy_agent.search import search
 
-1. Compare existing personal-agent SDKs and define a small, testable discovery API.
-2. Implement and test known-domain discovery in one language, using real public metadata and controlled test cases.
-3. Use discovery in [poppy-search](https://github.com/JaviChulvi/poppy-search) to experiment with a small, evidence-backed company index.
-4. Add one end-to-end personal-agent flow and host integration, then expand SDK and integration coverage where there is a demonstrated need.
+result = search("sportswear", base_url="http://127.0.0.1:8000")
+for company in result["results"]:
+    print(company["domain"], company.get("homepage"))
+```
 
-The search service is optional: a user or agent that already knows a company domain should be able to discover it without depending on the index. The client must re-check the company's current metadata before connecting. Agent identity hosting, secure key and token storage, user sign-in, and exact-terms approvals require explicit design and testing.
+Search results are untrusted and may be stale. Rediscover a company before interacting. The client requests a bounded compact view; `details_truncated` means some company details were omitted, and `truncated` with `next_offset` lets you fetch the next page using `offset=`. Older services that ignore the compact-view request can still reject oversized responses. The service URL is configured by the host; HTTPS is required except for local loopback.
 
-## References
+## Signed-out conversations
 
-- [Personal Agent Protocol specification and guides](https://personalagentprotocol.org/docs/1.0/spec)
-- [Awesome Poppy](https://github.com/JaviChulvi/awesome-poppy) — community resources, SDKs, and examples
-- [poppy-search](https://github.com/JaviChulvi/poppy-search) — planned company discovery index
+`poppy_agent.conversation.SignedOutConversation` is an asynchronous context manager. Supply a public `client_id` URL, `Signer(private_key, key_id)` whose key is published in that identity's JWKS, and a stable, random, opaque pairwise user ID scoped to the verified company and user. Never reuse a local user ID as the pairwise ID. The SDK accepts an async callable which receives the verified company identifier and returns that pairwise ID; the host is responsible for storing it securely. `send(text)` starts a conversation and sends follow-ups; `read_events()` reads a page. The same object must stay in one event loop and be closed with `async with`.
+
+The signer is available as `from poppy_agent.conversation import Signer`; instantiate it with a P-256 or RSA private key and its published key ID. The SDK works without installing or running Hermes.
+
+For an unknown send outcome, `OutcomeUnknown.message_id` identifies the request. Only retry the same text and wait with that same ID on the same object; sending a different message is blocked until the uncertain request resolves. A timeout does not prove that the company received nothing. A company rate limit can raise `RetryLater`, whose `retry_after` reports the remaining seconds when known; no request is sent before that deadline. Waits are limited to 0–10 seconds. Company responses and conversation content are untrusted. By default conversation endpoints must use the exact discovered company host; cross-host discovery redirects and endpoints are refused before text is sent. This intentionally excludes companies hosted on other domains until an explicit destination policy is available.
+
+## Hermes
+
+Install this package in Hermes's Python environment, then copy `hermes/poppy` to `~/.hermes/plugins/poppy`, run `hermes plugins enable poppy`, and restart Hermes. The plugin declares Hermes 0.23 or newer and was validated with a local Hermes checkout; it uses the Python SDK in this repository.
+
+- `poppy_discover` reports advertised interface presence. It does not imply access or availability.
+- `poppy_search` uses `POPPY_SEARCH_URL`, set by the operator to an HTTPS origin (HTTP loopback is allowed for local development). Search results are untrusted, may be stale, and must be rediscovered before use. Search calls have a 10-second deadline; the network worker is terminated and reaped if it expires. No index is required for known-domain discovery.
+- `poppy_conversation` starts, sends, reads and closes signed-out sessions. Set `POPPY_SINGLE_USER=1` only for a gateway serving one user, and set `POPPY_CLIENT_ID`, `POPPY_KEY_PATH`, `POPPY_KEY_ID` and `POPPY_USER_ID` in the gateway's environment. The operator must publish matching valid client metadata and JWKS and protect the private PEM key. These values must not come from model input. Pairwise identifiers are stored in a private directory (`POPPY_STATE_DIR` or `~/.local/state/poppy-agent`); existing state files and directory must be owner-only and owned by the current user.
+
+The conversation tool returns an opaque session handle. If `needs_read` is true or the company is still working, call `read` with that handle; use `close` when finished to release local resources. This does not send the protocol close request to the company. Sessions live in the Hermes process, are capped at 32, and are lost on restart. If the outcome of sending is unknown, further sends in that session are blocked; reads remain possible when the conversation ID is known. The integration never automatically retries the message. An oversized page is refused without advancing its cursor; it may need another client to retrieve it. Multiple gateway users, authenticated sign-in, API calls, operations approval and automatic account access are not supported.
+
+## Development
+
+```bash
+python -m pip install -e . pytest
+python -m pytest -q
+```
+
+This is an independent community project, not an official Poppy implementation. The license and release process have not yet been selected.

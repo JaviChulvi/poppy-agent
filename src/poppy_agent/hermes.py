@@ -1,0 +1,159 @@
+"""Single-user Hermes host for signed-out Poppy conversations."""
+import asyncio
+import json
+import os
+import re
+import secrets
+import sqlite3
+import stat
+import threading
+from pathlib import Path
+
+from cryptography.hazmat.primitives.serialization import load_pem_private_key
+
+from .conversation import OutcomeUnknown, ProtocolError, RetryLater, Signer, SignedOutConversation
+
+
+def _pairwise_user_id(path, user_id, issuer):
+    """Keep a stable, random identifier for each local user and company."""
+    with sqlite3.connect(path, timeout=10) as db:
+        db.execute("CREATE TABLE IF NOT EXISTS pairwise_ids (user_id TEXT NOT NULL, issuer TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (user_id, issuer))")
+        db.execute("INSERT OR IGNORE INTO pairwise_ids VALUES (?, ?, ?)", (user_id, issuer, secrets.token_urlsafe(32)))
+        return db.execute("SELECT value FROM pairwise_ids WHERE user_id = ? AND issuer = ?", (user_id, issuer)).fetchone()[0]
+
+
+class Host:
+    """Own live sessions on one loop; opaque handles expire when Hermes restarts."""
+    def __init__(self):
+        self.loop = asyncio.new_event_loop()
+        self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
+        self.thread.start()
+        self.sessions = {}
+        self.session_locks = {}
+        self.starting = set()
+
+    def call(self, action, **params):
+        return asyncio.run_coroutine_threadsafe(self._call(action, **params), self.loop).result()
+
+    async def _call(self, action, *, domain=None, text=None, session=None):
+        if action == "start":
+            if len(self.sessions) + len(self.starting) >= 32:
+                return {"success": False, "error": "session_limit"}
+            task = asyncio.current_task()
+            self.starting.add(task)
+            try:
+                return await self._call_locked(action, domain=domain, text=text, session=session)
+            finally:
+                self.starting.discard(task)
+        if not isinstance(session, str):
+            return {"success": False, "error": "unknown_session"}
+        lock = self.session_locks.setdefault(session, asyncio.Lock())
+        try:
+            async with lock:
+                return await self._call_locked(action, domain=domain, text=text, session=session)
+        finally:
+            if session not in self.sessions and self.session_locks.get(session) is lock:
+                del self.session_locks[session]
+
+    async def _call_locked(self, action, *, domain=None, text=None, session=None):
+        client_id = os.environ.get("POPPY_CLIENT_ID")
+        key_path = os.environ.get("POPPY_KEY_PATH")
+        key_id = os.environ.get("POPPY_KEY_ID")
+        user_id = os.environ.get("POPPY_USER_ID")
+        if os.environ.get("POPPY_SINGLE_USER") != "1" or not all((client_id, key_path, key_id, user_id)):
+            return {"success": False, "error": "identity_not_configured"}
+        conversation = None
+        reply_received = False
+        previous_cursor = None
+        handle = session
+        try:
+            if action == "start":
+                signer = Signer(load_pem_private_key(Path(key_path).read_bytes(), password=None), key_id)
+                root = Path(os.environ.get("POPPY_STATE_DIR", str(Path.home() / ".local/state/poppy-agent")))
+                root.mkdir(mode=0o700, parents=True, exist_ok=True)
+                root_stat = root.lstat()
+                if not stat.S_ISDIR(root_stat.st_mode) or root_stat.st_uid != os.getuid() or root_stat.st_mode & 0o077:
+                    raise ValueError("State directory is not private")
+                db = root / "pairwise.sqlite3"
+                descriptor = os.open(db, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+                try:
+                    info = os.fstat(descriptor)
+                    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                        raise ValueError("State database is not private")
+                finally:
+                    os.close(descriptor)
+                async def pairwise(issuer):
+                    return _pairwise_user_id(db, user_id, issuer)
+                conversation = SignedOutConversation(domain, client_id=client_id, pairwise_user_id=pairwise,
+                                                     signer=signer, tenant_id="hermes")
+                await conversation.__aenter__()
+                handle = secrets.token_urlsafe(24)
+                self.sessions[handle] = conversation
+                self.starting.discard(asyncio.current_task())
+                previous_cursor = None
+                reply = await conversation.send(text, wait=10)
+            else:
+                conversation = self.sessions.get(session)
+                if conversation is None:
+                    return {"success": False, "error": "unknown_session"}
+                if action == "close":
+                    del self.sessions[session]
+                    await conversation.__aexit__(None, None, None)
+                    return {"success": True}
+                previous_cursor = conversation.cursor
+                if action == "send":
+                    if getattr(conversation, "output_pending", False):
+                        return {"success": False, "error": "response_unavailable", "session": handle,
+                                "message": "Read the previous response before sending another message."}
+                    if conversation.uncertain_message_id:
+                        return {"success": False, "error": "outcome_unknown", "session": handle,
+                                "message": "A previous message has an unknown outcome; further sends are disabled."}
+                    reply = await conversation.send(text, wait=10)
+                elif action == "read":
+                    if conversation.conversation_id is None:
+                        return {"success": False, "error": "outcome_unknown", "session": handle}
+                    reply = await conversation.read_events(wait=10)
+                else:
+                    return {"success": False, "error": "invalid_input"}
+            reply_received = True
+            payload = {"success": True, "session": handle,
+                       "needs_read": not hasattr(reply, "events") or bool(getattr(reply, "working", False)) or bool(getattr(reply, "has_more", False)),
+                       "reply": reply.model_dump(mode="json", exclude_none=True)}
+            if len(json.dumps(payload, ensure_ascii=True)) > 16000:
+                conversation.cursor = previous_cursor
+                if hasattr(conversation, "discard_pending_events"):
+                    conversation.discard_pending_events()
+                conversation.output_pending = True
+                return {"success": False, "error": "response_too_large", "session": handle}
+            conversation.output_pending = False
+            return payload
+        except OutcomeUnknown:
+            return {"success": False, "error": "outcome_unknown", "session": handle,
+                    "message": "The message may have reached the company. Do not automatically retry."}
+        except RetryLater as exc:
+            return {"success": False, "error": "retry_later", "retry_after": exc.retry_after, "session": handle}
+        except ProtocolError as exc:
+            code = exc.code if isinstance(exc.code, str) and re.fullmatch(r"[a-z0-9_]{1,64}", exc.code) else "protocol_error"
+            return {"success": False, "error": code, "message": "The protocol request failed.", "session": handle}
+        except Exception:
+            if reply_received:
+                conversation.cursor = previous_cursor
+                if hasattr(conversation, "discard_pending_events"):
+                    conversation.discard_pending_events()
+                conversation.output_pending = True
+                return {"success": False, "error": "response_unavailable", "session": handle,
+                        "message": "The response could not be displayed; read it before sending again."}
+            return {"success": False, "error": "conversation_failed", "session": handle,
+                    "message": "Could not complete the signed-out conversation."}
+
+
+_host = None
+_lock = threading.Lock()
+
+
+def converse(action, **params):
+    global _host
+    with _lock:
+        if _host is None:
+            _host = Host()
+    return _host.call(action, **params)

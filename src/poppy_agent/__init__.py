@@ -1,0 +1,335 @@
+"""Discover companies through the Personal Agent Protocol."""
+
+import asyncio
+import ipaddress
+import json
+import re
+import socket
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass
+from typing import Any, Callable
+from urllib.parse import urljoin, urlsplit
+
+import httpcore
+import httpx
+
+
+class DiscoveryError(Exception):
+    """A safe error from discovery; ``code`` is suitable for programmatic use."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+@dataclass
+class DiscoveryResult:
+    input_domain: str
+    source_url: str
+    protocol_version: str
+    organization: dict[str, Any]
+    interfaces: dict[str, Any]
+    document: dict[str, Any]
+    document_source_url: str | None = None
+    identifier: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+async def _resolve_addresses(host: str) -> list[str]:
+    try:
+        records = await asyncio.get_running_loop().getaddrinfo(host, None, type=socket.SOCK_STREAM)
+        addresses = list(dict.fromkeys(record[4][0] for record in records))
+        if not addresses or any(not ipaddress.ip_address(address).is_global for address in addresses):
+            raise DiscoveryError("unsafe_address", "URL resolves to a non-public address")
+        return addresses
+    except (OSError, ValueError) as exc:
+        raise DiscoveryError("unsafe_address", "Could not resolve a public address") from exc
+
+
+async def _assert_safe_url(url: str, authorize_url: Callable[[str], bool] | None = None):
+    try:
+        parsed = urlsplit(url)
+        if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None
+                or parsed.password is not None or parsed.port not in (None, 443) or parsed.fragment):
+            raise ValueError
+    except ValueError as exc:
+        raise DiscoveryError("invalid_url", "Expected a public HTTPS URL") from exc
+    await _resolve_addresses(parsed.hostname)
+    await _authorize_url(url, authorize_url)
+
+
+async def _authorize_url(url, authorize_url):
+    if authorize_url is not None:
+        try:
+            allowed = await asyncio.to_thread(authorize_url, url)
+        except Exception as exc:
+            raise DiscoveryError("url_not_authorized", "URL authorization failed") from exc
+        if allowed is not True:
+            raise DiscoveryError("url_not_authorized", "URL was not authorized")
+
+
+class _PublicBackend(httpcore.AsyncNetworkBackend):
+    def __init__(self):
+        self.backend = httpcore.AnyIOBackend()
+
+    async def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+        addresses = await _resolve_addresses(host)
+        last_error = None
+        for address in addresses:
+            try:
+                return await self.backend.connect_tcp(address, port, timeout, local_address, socket_options)
+            except httpcore.ConnectError as exc:
+                last_error = exc
+        raise last_error
+
+    async def connect_unix_socket(self, *args, **kwargs):
+        raise DiscoveryError("invalid_url", "Unix sockets are not supported")
+
+    async def sleep(self, seconds):
+        await self.backend.sleep(seconds)
+
+
+def _safe_client(*, user_agent: str | None = None) -> httpx.AsyncClient:
+    transport = httpx.AsyncHTTPTransport(retries=0, trust_env=False)
+    transport._pool._network_backend = _PublicBackend()
+    return httpx.AsyncClient(transport=transport, trust_env=False, follow_redirects=False,
+                             timeout=10, headers={"User-Agent": user_agent} if user_agent else {})
+
+
+async def _fetch(client, url, authorize_url, *, redirects=False, optional=False):
+    for _ in range(6):
+        try:
+            url = str(httpx.URL(url))
+        except (httpx.InvalidURL, ValueError) as exc:
+            raise DiscoveryError("invalid_url", "Expected a public HTTPS URL") from exc
+        try:
+            await asyncio.wait_for(_assert_safe_url(url), timeout=15)
+        except asyncio.TimeoutError as exc:
+            raise DiscoveryError("network_error", "Metadata request timed out") from exc
+        await _authorize_url(url, authorize_url)
+        try:
+            document, location = await asyncio.wait_for(
+                _fetch_response(client, url, redirects=redirects, optional=optional), timeout=15)
+        except asyncio.TimeoutError as exc:
+            raise DiscoveryError("network_error", "Metadata request timed out") from exc
+        if location is None:
+            return document, url
+        url = urljoin(url, location)
+    raise DiscoveryError("invalid_redirect", "Too many redirects")
+
+
+async def _fetch_response(client, url, *, redirects, optional):
+    try:
+        async with client.stream("GET", url, headers={"Accept-Encoding": "identity"}) as response:
+            if response.is_redirect:
+                if not redirects or not response.headers.get("location"):
+                    raise DiscoveryError("invalid_redirect", "Unexpected redirect")
+                return None, response.headers["location"]
+            if optional and response.status_code == 404:
+                return None, None
+            if response.status_code != 200:
+                raise DiscoveryError("http_error", "Metadata request failed")
+            if response.headers.get("content-encoding", "identity").lower() != "identity":
+                raise DiscoveryError("invalid_document", "Compressed metadata is not supported")
+            body = bytearray()
+            async for chunk in response.aiter_bytes():
+                body.extend(chunk)
+                if len(body) > 1024 * 1024:
+                    raise DiscoveryError("response_too_large", "Metadata response is too large")
+        try:
+            def unique_pairs(pairs):
+                result = {}
+                for key, value in pairs:
+                    if key in result:
+                        raise ValueError("duplicate key")
+                    result[key] = value
+                return result
+            document = json.loads(body, object_pairs_hook=unique_pairs, parse_constant=lambda value: (_ for _ in ()).throw(ValueError(value)))
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise DiscoveryError("invalid_document", "Metadata is not valid JSON") from exc
+        if not isinstance(document, dict):
+            raise DiscoveryError("invalid_document", "Metadata must be a JSON object")
+        return document, None
+    except httpx.HTTPError as exc:
+        raise DiscoveryError("network_error", "Metadata request failed") from exc
+
+
+def _version(value):
+    if not isinstance(value, str) or not re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", value):
+        raise DiscoveryError("invalid_document", "Invalid protocol version")
+    return tuple(map(int, value.split(".")))
+
+
+def _validate_document(document, host):
+    _version(document.get("protocol_version"))
+    org = document.get("organization")
+    if not isinstance(org, dict) or not isinstance(org.get("name"), str) or not isinstance(org.get("domain"), str):
+        raise DiscoveryError("invalid_document", "Invalid organization")
+    if org["domain"].lower() != host.lower():
+        raise DiscoveryError("organization_domain_mismatch", "Organization domain does not match document host")
+    if not any(key in document for key in ("agent", "apis", "web")):
+        raise DiscoveryError("invalid_document", "No interfaces advertised")
+    for key, expected in (("agent", dict), ("apis", list), ("web", dict), ("auth", dict)):
+        if key in document and not isinstance(document[key], expected):
+            raise DiscoveryError("invalid_document", "Invalid discovery field")
+
+    def https_url(value):
+        if not isinstance(value, str):
+            return False
+        try:
+            parsed = urlsplit(value)
+            return (parsed.scheme == "https" and bool(parsed.hostname) and parsed.username is None
+                    and parsed.password is None and parsed.port in (None, 443) and not parsed.fragment)
+        except ValueError:
+            return False
+
+    agent = document.get("agent", {})
+    protocols = agent.get("protocols", [])
+    if not isinstance(protocols, list):
+        raise DiscoveryError("invalid_document", "Invalid conversation protocols")
+    for entry in protocols:
+        if (not isinstance(entry, dict) or not isinstance(entry.get("type"), str)
+                or ("description" in entry and not isinstance(entry["description"], str))
+                or not https_url(entry.get("endpoint"))):
+            raise DiscoveryError("invalid_document", "Invalid conversation protocol")
+    for entry in document.get("apis", []):
+        if (not isinstance(entry, dict) or not isinstance(entry.get("type"), str)
+                or ("description" in entry and not isinstance(entry["description"], str))
+                or not https_url(entry.get("url"))):
+            raise DiscoveryError("invalid_document", "Invalid API")
+    web = document.get("web", {})
+    for field in ("disabled", "unscoped"):
+        if field in web and not isinstance(web[field], bool):
+            raise DiscoveryError("invalid_document", "Invalid web field")
+    if "browser_session_endpoint" in web and not https_url(web["browser_session_endpoint"]):
+        raise DiscoveryError("invalid_document", "Invalid browser endpoint")
+    if web.get("disabled") is True and ("browser_session_endpoint" in web or not (protocols or document.get("apis"))):
+        raise DiscoveryError("invalid_document", "Disabled web requires another interface")
+    auth = document.get("auth", {})
+    if "issuer" in auth and not https_url(auth["issuer"]):
+        raise DiscoveryError("invalid_document", "Invalid issuer")
+    if "disabled" in auth and not isinstance(auth["disabled"], bool):
+        raise DiscoveryError("invalid_document", "Invalid auth field")
+
+
+async def discover_async(domain: str, *, authorize_url: Callable[[str], bool] | None = None, user_agent: str | None = None) -> DiscoveryResult:
+    """Discover advertised interfaces; callers must bound their authorization callback.
+
+    Network deadlines do not include the synchronous authorization callback.
+    """
+    if not isinstance(domain, str) or not domain or any(c in domain for c in "/?#@:"):
+        raise DiscoveryError("invalid_domain", "Domain must be a hostname")
+    source = f"https://{domain}/.well-known/poppy.json"
+    async with _safe_client(user_agent=user_agent) as client:
+        document, source = await _fetch(client, source, authorize_url, redirects=True)
+        parsed = urlsplit(source)
+        if parsed.path != "/.well-known/poppy.json" or parsed.query:
+            raise DiscoveryError("invalid_redirect", "Discovery must end at the well-known path")
+        host = parsed.hostname
+        _validate_document(document, host)
+        initial_issuer = document.get("auth", {}).get("issuer")
+        versions = document.get("supported_versions", {})
+        if not isinstance(versions, dict):
+            raise DiscoveryError("invalid_document", "Invalid supported versions")
+        candidates = [(document["protocol_version"], None)] + list(versions.items())
+        compatible = []
+        for version, url in candidates:
+            major, minor = _version(version)
+            if major == 1 or (major == 0 and minor == 4):
+                compatible.append(((major, minor), version, url))
+        if not compatible:
+            raise DiscoveryError("version_unsupported", "No compatible protocol version")
+        _, selected, selected_url = max(compatible, key=lambda item: item[0])
+        if selected_url is not None:
+            try:
+                same_host = isinstance(selected_url, str) and urlsplit(selected_url).hostname == host
+            except ValueError:
+                same_host = False
+            if not same_host:
+                raise DiscoveryError("invalid_document", "Version document must be on the same host")
+            document, _ = await _fetch(client, selected_url, authorize_url)
+            _validate_document(document, host)
+            if (document["protocol_version"] != selected or "supported_versions" in document
+                    or (initial_issuer is not None and document.get("auth", {}).get("issuer", initial_issuer) != initial_issuer)):
+                raise DiscoveryError("invalid_document", "Version document does not match")
+        resource = f"https://{host.lower()}"
+        metadata, _ = await _fetch(client, resource + "/.well-known/oauth-protected-resource", authorize_url, optional=True)
+        auth = document.get("auth", {})
+        issuer = auth.get("issuer")
+        if metadata is None:
+            if issuer is not None:
+                raise DiscoveryError("invalid_metadata", "Issuer is not verified")
+        else:
+            servers = metadata.get("authorization_servers", [])
+            if metadata.get("resource") != resource or not isinstance(servers, list) or any(not isinstance(x, str) for x in servers):
+                raise DiscoveryError("invalid_metadata", "Invalid protected resource metadata")
+            for server in servers:
+                try:
+                    parts = urlsplit(server)
+                    valid = (parts.scheme == "https" and parts.hostname and parts.username is None
+                             and parts.password is None and parts.port in (None, 443)
+                             and not parts.query and not parts.fragment)
+                except ValueError:
+                    valid = False
+                if not valid:
+                    raise DiscoveryError("invalid_metadata", "Invalid issuer")
+            if len(servers) > 1 and initial_issuer is None:
+                raise DiscoveryError("invalid_metadata", "Initial document must select an issuer")
+            if len(servers) == 1 and issuer is None:
+                issuer = servers[0]
+            if (servers and issuer not in servers) or (not servers and issuer is not None):
+                raise DiscoveryError("invalid_metadata", "Issuer is not verified")
+            if issuer:
+                issuer_parts = urlsplit(issuer)
+                issuer_url = f"{issuer_parts.scheme}://{issuer_parts.netloc}/.well-known/oauth-authorization-server{issuer_parts.path}"
+                issuer_metadata, _ = await _fetch(client, issuer_url, authorize_url)
+                resources = issuer_metadata.get("protected_resources")
+                grants = issuer_metadata.get("grant_types_supported")
+                def matches_resource(value):
+                    if not isinstance(value, str):
+                        return False
+                    try:
+                        return httpx.URL(value) == httpx.URL(resource)
+                    except (httpx.InvalidURL, ValueError):
+                        return False
+                if (issuer_metadata.get("issuer") != issuer or not isinstance(resources, list)
+                        or not any(matches_resource(value) for value in resources) or not isinstance(grants, list)
+                        or "refresh_token" not in grants):
+                    raise DiscoveryError("invalid_metadata", "Issuer is not verified")
+                required = ["token_endpoint", "revocation_endpoint"]
+                if "authorization_code" in grants:
+                    required.append("authorization_endpoint")
+                if "urn:ietf:params:oauth:grant-type:device_code" in grants:
+                    required.append("device_authorization_endpoint")
+                for field in required:
+                    endpoint = issuer_metadata.get(field)
+                    try:
+                        parts = urlsplit(endpoint) if isinstance(endpoint, str) else None
+                        valid = (parts and parts.scheme == "https" and parts.hostname
+                                 and parts.username is None and parts.password is None
+                                 and parts.port in (None, 443) and not parts.fragment)
+                    except ValueError:
+                        valid = False
+                    if not valid:
+                        raise DiscoveryError("invalid_metadata", "Invalid issuer metadata")
+        if initial_issuer is not None and initial_issuer != issuer:
+            raise DiscoveryError("invalid_metadata", "Version documents select different issuers")
+        for protocol in document.get("agent", {}).get("protocols", []):
+            if protocol.get("access") == "signed_in" and (not issuer or auth.get("disabled") is True):
+                raise DiscoveryError("invalid_document", "Sign-in requires an enabled issuer")
+        return DiscoveryResult(domain, source, document["protocol_version"], document["organization"],
+                               {key: document[key] for key in ("agent", "apis", "web") if key in document}, document,
+                               selected_url or source, issuer or resource)
+
+
+def discover(domain: str, *, authorize_url: Callable[[str], bool] | None = None, user_agent: str | None = None) -> DiscoveryResult:
+    """Synchronous discovery; async callers can use :func:`discover_async`."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(discover_async(domain, authorize_url=authorize_url, user_agent=user_agent))
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        return executor.submit(lambda: asyncio.run(discover_async(domain, authorize_url=authorize_url, user_agent=user_agent))).result()
