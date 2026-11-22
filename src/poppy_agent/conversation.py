@@ -297,7 +297,13 @@ class SignedOutConversation:
             except BaseException as exc:
                 if isinstance(exc, RetryLater):
                     raise
-                if isinstance(exc, ProtocolError) and exc.status_code is not None and 400 <= exc.status_code < 500 and exc.status_code not in (408, 429):
+                if isinstance(exc, ProtocolError) and (exc.status_code, exc.code) in {
+                    (400, "invalid_session"), (400, "session_ended"),
+                    (400, "version_unsupported"), (400, "invalid_request"),
+                    (403, "extension_required"), (404, "conversation_not_found"),
+                    (409, "conversation_closed"), (409, "direct_conversation_open"),
+                    (409, "request_id_conflict"), (409, "version_mismatch"),
+                }:
                     raise
                 self.uncertain_message_id, self.uncertain_text = message_id, text
                 self.uncertain_cursor, self.uncertain_wait = request_cursor, wait
@@ -322,14 +328,16 @@ class SignedOutConversation:
             params = {"wait": wait}
             if self.cursor:
                 params["cursor"] = self.cursor
+            recovered = False
             try:
                 page = await self._request("GET", "/" + self.conversation_id + "/events", params=params)
             except ProtocolError as exc:
                 if exc.code != "cursor_expired" or "cursor" not in params:
                     raise
                 del params["cursor"]
+                recovered = True
                 page = await self._request("GET", "/" + self.conversation_id + "/events", params=params)
-            self.cursor = getattr(page, "cursor", None) or self.cursor
+            self.cursor = page.cursor if recovered else (page.cursor or self.cursor)
             if self._pending_events is not None:
                 self._pending_events = (self.cursor, self._pending_events[1])
             return page

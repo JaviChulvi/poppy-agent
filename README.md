@@ -32,7 +32,7 @@ for company in result["results"]:
     print(company["domain"], company.get("homepage"))
 ```
 
-Search results are untrusted and may be stale. Rediscover a company before interacting. The service URL is configured by the host; HTTPS is required except for local loopback.
+Search results are untrusted and may be stale. Rediscover a company before interacting. The client requests a bounded compact view; `details_truncated` means some company details were omitted, and `truncated` with `next_offset` lets you fetch the next page using `offset=`. Older services that ignore the compact-view request can still reject oversized responses. The service URL is configured by the host; HTTPS is required except for local loopback.
 
 ## Signed-out conversations
 

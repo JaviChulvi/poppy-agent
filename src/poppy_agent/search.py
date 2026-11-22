@@ -43,7 +43,7 @@ def _endpoint(base_url):
         raise SearchError("Invalid search service configuration") from None
 
 
-def _clean(value, depth=0):
+def _clean(value, depth=0, path=()):
     if isinstance(value, str):
         return value[:2000]
     if isinstance(value, float) and not math.isfinite(value):
@@ -53,24 +53,27 @@ def _clean(value, depth=0):
     if depth >= 8:
         return None
     if isinstance(value, list):
-        return [_clean(item, depth + 1) for item in value[:20]]
+        return [_clean(item, depth + 1, path + ("*",)) for item in value[:20]]
     if isinstance(value, dict):
         return {
-            key[:100]: _clean(item, depth + 1)
+            key[:100]: _clean(item, depth + 1, path + (key,))
             for key, item in list(value.items())[:20]
-            if isinstance(key, str) and key.lower() not in {
+            if isinstance(key, str) and (key.lower() not in {
                 "authorization", "password", "token", "access_token", "api_key", "secret"
-            }
+            } or (path == ("openapi", "operations", "*", "security", "*")
+                  and isinstance(item, list) and all(isinstance(scope, str) for scope in item)))
         }
     return None
 
 
-def search(query, *, base_url, limit=5, transport=None):
+def search(query, *, base_url, limit=5, offset=0, transport=None):
     """Search the configured index. Returned fields are untrusted data."""
     if not isinstance(query, str) or not query.strip() or len(query) > 200:
         raise SearchError("Query must contain 1 to 200 characters")
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 10:
         raise SearchError("Limit must be an integer from 1 to 10")
+    if isinstance(offset, bool) or not isinstance(offset, int) or not 0 <= offset <= 10000:
+        raise SearchError("Offset must be an integer from 0 to 10000")
     endpoint = _endpoint(base_url)
     if transport is None:
         if not _WORKERS.acquire(blocking=False):
@@ -78,7 +81,7 @@ def search(query, *, base_url, limit=5, transport=None):
         try:
             completed = subprocess.run(
                 [sys.executable, "-m", "poppy_agent.search", "--worker"],
-                input=json.dumps({"endpoint": endpoint, "query": query, "limit": limit}),
+                input=json.dumps({"endpoint": endpoint, "query": query, "limit": limit, "offset": offset}),
                 capture_output=True, text=True, timeout=_TOTAL_TIMEOUT, check=False,
             )
             if completed.returncode != 0:
@@ -96,7 +99,7 @@ def search(query, *, base_url, limit=5, transport=None):
 
     def run():
         try:
-            result.put((True, _fetch(endpoint, query, limit, transport)))
+            result.put((True, _fetch(endpoint, query, limit, offset, transport)))
         except Exception:
             result.put((False, None))
         finally:
@@ -116,10 +119,13 @@ def search(query, *, base_url, limit=5, transport=None):
     return payload
 
 
-def _fetch(endpoint, query, limit, transport):
+def _fetch(endpoint, query, limit, offset, transport):
     try:
         with httpx.Client(timeout=5.0, follow_redirects=False, trust_env=False, transport=transport) as client:
-            with client.stream("GET", endpoint, params={"q": query, "limit": limit}, headers={"Accept-Encoding": "identity"}) as response:
+            params = {"q": query, "limit": limit, "view": "compact"}
+            if offset:
+                params["offset"] = offset
+            with client.stream("GET", endpoint, params=params, headers={"Accept-Encoding": "identity"}) as response:
                 response.raise_for_status()
                 if response.headers.get("content-encoding", "identity").lower() != "identity":
                     raise SearchError("Search service returned unsupported encoding")
@@ -131,7 +137,12 @@ def _fetch(endpoint, query, limit, transport):
         data = json.loads(body, parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
         if not isinstance(data, dict) or not isinstance(data.get("results"), list):
             raise ValueError
-        return {"results": [_clean(item) for item in data["results"][:limit] if isinstance(item, dict)]}
+        result = {"results": [_clean(item) for item in data["results"][:limit] if isinstance(item, dict)]}
+        if data.get("truncated") is True:
+            result["truncated"] = True
+            if isinstance(data.get("next_offset"), int) and not isinstance(data["next_offset"], bool) and data["next_offset"] >= 0:
+                result["next_offset"] = data["next_offset"]
+        return result
     except (httpx.HTTPError, httpx.InvalidURL, ValueError, UnicodeDecodeError, RecursionError):
         raise SearchError("Search service request failed or returned invalid data") from None
 
@@ -139,7 +150,7 @@ def _fetch(endpoint, query, limit, transport):
 def _worker():
     try:
         request = json.load(sys.stdin)
-        result = _fetch(request["endpoint"], request["query"], request["limit"], None)
+        result = _fetch(request["endpoint"], request["query"], request["limit"], request["offset"], None)
         sys.stdout.write(json.dumps(result, ensure_ascii=True))
     except Exception:
         raise SystemExit(1) from None

@@ -8,7 +8,7 @@ from poppy_agent.search import SearchError, search
 
 def test_search_uses_configured_endpoint_and_bounds_results():
     def handler(request):
-        assert str(request.url) == "http://localhost:8080/search?q=coffee&limit=2"
+        assert str(request.url) == "http://localhost:8080/search?q=coffee&limit=2&view=compact"
         assert "authorization" not in request.headers
         return httpx.Response(200, json={"results": [
             {"domain": "example.com", "description": "x" * 3000, "api_key": "secret"},
@@ -117,3 +117,51 @@ def test_search_keeps_openapi_operation_security_requirements():
     result = search("orders", base_url="http://localhost:8080", transport=httpx.MockTransport(
         lambda _: httpx.Response(200, json={"results": [item]})))
     assert result["results"][0]["openapi"]["operations"][0]["security"] == [{"oauth": ["orders:read"]}]
+
+
+def test_search_preserves_security_scheme_names_but_redacts_credentials():
+    item = {"api_key": "secret", "openapi": {"operations": [{
+        "security": [{"token": [], "api_key": ["read"]}], "token": "secret"
+    }]}}
+    result = search("orders", base_url="http://localhost:8080", transport=httpx.MockTransport(
+        lambda _: httpx.Response(200, json={"results": [item]})))
+    cleaned = result["results"][0]
+    assert "api_key" not in cleaned
+    operation = cleaned["openapi"]["operations"][0]
+    assert "token" not in operation
+    assert operation["security"] == [{"token": [], "api_key": ["read"]}]
+
+
+def test_hermes_search_returns_bounded_complete_results(monkeypatch):
+    import importlib.util
+    from pathlib import Path
+    spec = importlib.util.spec_from_file_location("hermes_search_bounds", Path(__file__).parents[1] / "hermes/poppy/__init__.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    class Context:
+        def __init__(self):
+            self.tools = {}
+        def register_tool(self, **kwargs):
+            self.tools[kwargs["name"]] = kwargs["handler"]
+    ctx = Context()
+    module.register(ctx)
+    monkeypatch.setenv("POPPY_SEARCH_URL", "http://localhost")
+    monkeypatch.setattr(module, "search", lambda *args, **kwargs: {"results": [
+        {"domain": "first.example", "description": "x" * 9000},
+        {"domain": "second.example", "description": "x" * 9000},
+        {"domain": "third.example"},
+    ]})
+    encoded = ctx.tools["poppy_search"]({"query": "coffee"})
+    result = json.loads(encoded)
+    assert len(encoded) <= 16000
+    assert result["success"] and result["truncated"]
+    assert [item["domain"] for item in result["results"]] == ["first.example"]
+    assert result["next_offset"] == 1
+
+
+def test_search_passes_offset_and_preserves_truncation():
+    def handler(request):
+        assert request.url.params["offset"] == "2"
+        return httpx.Response(200, json={"results": [{"domain": "example.com", "details_truncated": True}], "truncated": True, "next_offset": 3})
+    result = search("coffee", base_url="http://localhost:8080", offset=2, transport=httpx.MockTransport(handler))
+    assert result == {"results": [{"domain": "example.com", "details_truncated": True}], "truncated": True, "next_offset": 3}

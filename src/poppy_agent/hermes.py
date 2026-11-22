@@ -29,14 +29,31 @@ class Host:
         self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
         self.thread.start()
         self.sessions = {}
-        self.session_lock = asyncio.Lock()
+        self.session_locks = {}
+        self.starting = set()
 
     def call(self, action, **params):
         return asyncio.run_coroutine_threadsafe(self._call(action, **params), self.loop).result()
 
     async def _call(self, action, *, domain=None, text=None, session=None):
-        async with self.session_lock:
-            return await self._call_locked(action, domain=domain, text=text, session=session)
+        if action == "start":
+            if len(self.sessions) + len(self.starting) >= 32:
+                return {"success": False, "error": "session_limit"}
+            task = asyncio.current_task()
+            self.starting.add(task)
+            try:
+                return await self._call_locked(action, domain=domain, text=text, session=session)
+            finally:
+                self.starting.discard(task)
+        if not isinstance(session, str):
+            return {"success": False, "error": "unknown_session"}
+        lock = self.session_locks.setdefault(session, asyncio.Lock())
+        try:
+            async with lock:
+                return await self._call_locked(action, domain=domain, text=text, session=session)
+        finally:
+            if session not in self.sessions and self.session_locks.get(session) is lock:
+                del self.session_locks[session]
 
     async def _call_locked(self, action, *, domain=None, text=None, session=None):
         client_id = os.environ.get("POPPY_CLIENT_ID")
@@ -51,8 +68,6 @@ class Host:
         handle = session
         try:
             if action == "start":
-                if len(self.sessions) >= 32:
-                    return {"success": False, "error": "session_limit"}
                 signer = Signer(load_pem_private_key(Path(key_path).read_bytes(), password=None), key_id)
                 root = Path(os.environ.get("POPPY_STATE_DIR", str(Path.home() / ".local/state/poppy-agent")))
                 root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -74,6 +89,7 @@ class Host:
                 await conversation.__aenter__()
                 handle = secrets.token_urlsafe(24)
                 self.sessions[handle] = conversation
+                self.starting.discard(asyncio.current_task())
                 previous_cursor = None
                 reply = await conversation.send(text, wait=10)
             else:

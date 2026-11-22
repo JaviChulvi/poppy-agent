@@ -226,6 +226,22 @@ def test_verified_issuer_and_authorized_metadata(monkeypatch):
     assert seen[-1] == "https://auth.example/.well-known/oauth-authorization-server/tenant"
 
 
+@pytest.mark.parametrize("resource,accepted", [("https://EXAMPLE.COM", True), ("https://example.com:443", True), ("https://example.com/other", False), ("https://evil.example", False)])
+def test_issuer_protected_resource_normalizes_host(monkeypatch, resource, accepted):
+    def handler(request):
+        if request.url.path == "/.well-known/poppy.json":
+            return httpx.Response(200, json={"protocol_version": "1.0", "organization": {"name": "Example", "domain": "example.com"}, "web": {}})
+        if request.url.path == "/.well-known/oauth-protected-resource":
+            return httpx.Response(200, json={"resource": "https://example.com", "authorization_servers": ["https://auth.example"]})
+        return httpx.Response(200, json={"issuer": "https://auth.example", "protected_resources": [resource], "grant_types_supported": ["refresh_token"], "token_endpoint": "https://auth.example/token", "revocation_endpoint": "https://auth.example/revoke"})
+    monkeypatch.setattr("poppy_agent._safe_client", client_for(handler))
+    if accepted:
+        assert discover("example.com").identifier == "https://auth.example"
+    else:
+        with pytest.raises(DiscoveryError, match="Issuer is not verified"):
+            discover("example.com")
+
+
 def test_redirect_must_end_at_well_known_path(monkeypatch):
     def handler(request):
         if request.url.path == "/.well-known/poppy.json":

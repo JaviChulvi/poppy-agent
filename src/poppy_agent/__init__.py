@@ -288,8 +288,15 @@ async def discover_async(domain: str, *, authorize_url: Callable[[str], bool] | 
                 issuer_metadata, _ = await _fetch(client, issuer_url, authorize_url)
                 resources = issuer_metadata.get("protected_resources")
                 grants = issuer_metadata.get("grant_types_supported")
+                def matches_resource(value):
+                    if not isinstance(value, str):
+                        return False
+                    try:
+                        return httpx.URL(value) == httpx.URL(resource)
+                    except (httpx.InvalidURL, ValueError):
+                        return False
                 if (issuer_metadata.get("issuer") != issuer or not isinstance(resources, list)
-                        or resource not in resources or not isinstance(grants, list)
+                        or not any(matches_resource(value) for value in resources) or not isinstance(grants, list)
                         or "refresh_token" not in grants):
                     raise DiscoveryError("invalid_metadata", "Issuer is not verified")
                 required = ["token_endpoint", "revocation_endpoint"]

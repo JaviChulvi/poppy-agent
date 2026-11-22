@@ -249,12 +249,12 @@ def test_unknown_send_can_only_retry_identical_request_and_does_not_rewind_curso
     assert calls[1] == calls[3]
 
 
-@pytest.mark.parametrize('status,unknown', [(401, False), (408, True), (429, True), (500, True)])
+@pytest.mark.parametrize('status,unknown', [(401, True), (408, True), (429, True), (500, True)])
 def test_send_http_errors_preserve_outcome_semantics(monkeypatch, status, unknown):
     from poppy_agent.conversation import ProtocolError, OutcomeUnknown
     key = ec.generate_private_key(ec.SECP256R1())
     async def handler(request):
-        return httpx.Response(status, json={'error': 'untrusted detail'})
+        return httpx.Response(status, json={'error': 'unauthorized'})
     _install_company(monkeypatch, handler)
     async def exercise():
         async with _conversation(key) as conversation:
@@ -553,3 +553,127 @@ def test_hermes_reports_rate_limit_without_blocking(monkeypatch):
     finally:
         host.loop.call_soon_threadsafe(host.loop.stop)
         host.thread.join()
+
+@pytest.mark.parametrize('code', ['cursor_expired', 'invalid_cursor'])
+def test_post_cursor_error_keeps_message_outcome_unknown(monkeypatch, code):
+    from poppy_agent.conversation import OutcomeUnknown
+    key = ec.generate_private_key(ec.SECP256R1())
+    async def handler(request):
+        return httpx.Response(400, json={'error': code})
+    _install_company(monkeypatch, handler)
+    async def exercise():
+        async with _conversation(key) as conversation:
+            with pytest.raises(OutcomeUnknown) as exc:
+                await conversation.send('hello', wait=0, message_id='fixed')
+            assert exc.value.message_id == conversation.uncertain_message_id == 'fixed'
+    asyncio.run(exercise())
+
+
+def test_cursor_recovery_with_null_cursor_does_not_reuse_expired_cursor(monkeypatch):
+    key = ec.generate_private_key(ec.SECP256R1())
+    queries = []
+    async def handler(request):
+        if request.method == 'POST':
+            return httpx.Response(201, json=_page(cursor='expired'))
+        queries.append(request.url.params.get('cursor'))
+        if len(queries) == 1:
+            return httpx.Response(410, json={'error': 'cursor_expired'})
+        return httpx.Response(200, json=_page(cursor=None))
+    _install_company(monkeypatch, handler)
+    async def exercise():
+        async with _conversation(key) as conversation:
+            await conversation.send('start', wait=0)
+            await conversation.read_events(wait=0)
+            assert conversation.cursor is None
+            await conversation.read_events(wait=0)
+    asyncio.run(exercise())
+    assert queries == ['expired', None, None]
+
+
+def test_hermes_concurrent_sessions_and_start_limit(monkeypatch):
+    from poppy_agent import hermes
+    for name in ('POPPY_CLIENT_ID', 'POPPY_KEY_PATH', 'POPPY_KEY_ID', 'POPPY_USER_ID', 'POPPY_SINGLE_USER'):
+        monkeypatch.setenv(name, '1')
+    host = hermes.Host()
+    async def exercise():
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        active = []
+        async def call_locked(action, *, domain=None, text=None, session=None):
+            active.append(session or asyncio.current_task())
+            if len(active) == 2:
+                entered.set()
+            await release.wait()
+            return {'success': True}
+        host._call_locked = call_locked
+        first = asyncio.create_task(host._call('read', session='one'))
+        second = asyncio.create_task(host._call('read', session='two'))
+        await asyncio.wait_for(entered.wait(), 1)
+        release.set()
+        await asyncio.gather(first, second)
+        release.clear()
+        entered.clear()
+        active.clear()
+        host.sessions['same'] = object()
+        first = asyncio.create_task(host._call('read', session='same'))
+        await asyncio.sleep(0)
+        second = asyncio.create_task(host._call('read', session='same'))
+        await asyncio.sleep(0)
+        assert len(active) == 1 and not entered.is_set()
+        release.set()
+        await asyncio.gather(first, second)
+        del host.sessions['same']
+        release.clear()
+        entered.clear()
+        active.clear()
+        tasks = [asyncio.create_task(host._call('start')) for _ in range(32)]
+        await asyncio.wait_for(entered.wait(), 1)
+        await asyncio.sleep(0)
+        assert (await host._call('start'))['error'] == 'session_limit'
+        release.set()
+        await asyncio.gather(*tasks)
+        assert not host.starting
+    try:
+        asyncio.run_coroutine_threadsafe(exercise(), host.loop).result(timeout=5)
+    finally:
+        host.loop.call_soon_threadsafe(host.loop.stop)
+        host.thread.join()
+
+
+@pytest.mark.parametrize('status,content', [(410, b'not json'), (410, b'{"error":"other"}'),
+                                             (400, b'not json'), (400, b'{"error":"untrusted detail"}'),
+                                             (400, b'{"error":"bad_gateway"}'),
+                                             (422, b'{"error":"cursor_expired"}')])
+def test_ambiguous_client_error_preserves_message_id(monkeypatch, status, content):
+    from poppy_agent.conversation import OutcomeUnknown
+    key = ec.generate_private_key(ec.SECP256R1())
+    async def handler(request):
+        return httpx.Response(status, content=content)
+    _install_company(monkeypatch, handler)
+    async def exercise():
+        async with _conversation(key) as conversation:
+            with pytest.raises(OutcomeUnknown) as exc:
+                await conversation.send('hello', wait=0, message_id='fixed')
+            assert exc.value.message_id == conversation.uncertain_message_id == 'fixed'
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize('status,code', [
+    (400, 'invalid_session'), (400, 'session_ended'), (400, 'version_unsupported'),
+    (400, 'invalid_request'), (403, 'extension_required'), (404, 'conversation_not_found'),
+    (409, 'conversation_closed'), (409, 'direct_conversation_open'),
+    (409, 'request_id_conflict'), (409, 'version_mismatch'),
+])
+def test_post_definitive_protocol_rejections(monkeypatch, status, code):
+    from poppy_agent.conversation import ProtocolError
+    key = ec.generate_private_key(ec.SECP256R1())
+    async def handler(request):
+        return httpx.Response(status, json={'error': code})
+    _install_company(monkeypatch, handler)
+    async def exercise():
+        async with _conversation(key) as conversation:
+            with pytest.raises(ProtocolError) as exc:
+                await conversation.send('hello', wait=0, message_id='fixed')
+            assert exc.value.code == code
+            assert conversation.uncertain_message_id is None
+    asyncio.run(exercise())
