@@ -308,7 +308,7 @@ def test_discovery_total_timeout(monkeypatch):
     import poppy_agent
     async def slow(*args, **kwargs):
         await asyncio.sleep(1)
-    monkeypatch.setattr(poppy_agent, "_fetch_bounded", slow)
+    monkeypatch.setattr(poppy_agent, "_fetch_response", slow)
     original_wait_for = asyncio.wait_for
     async def short_wait(awaitable, timeout):
         return await original_wait_for(awaitable, timeout=0.001)
@@ -318,3 +318,19 @@ def test_discovery_total_timeout(monkeypatch):
             await poppy_agent._fetch(None, "https://example.com", None)
         assert error.value.code == "network_error"
     asyncio.run(run())
+
+
+def test_authorization_delay_is_outside_network_timeout(monkeypatch):
+    import time
+    import poppy_agent
+    original_wait_for = asyncio.wait_for
+    async def short_wait(awaitable, timeout):
+        return await original_wait_for(awaitable, timeout=0.02)
+    monkeypatch.setattr(poppy_agent.asyncio, "wait_for", short_wait)
+    def handler(request):
+        return httpx.Response(200, json={"protocol_version": "1.0", "organization": {"name": "Example", "domain": "example.com"}, "web": {}}) if request.url.path.endswith("poppy.json") else httpx.Response(404)
+    monkeypatch.setattr(poppy_agent, "_safe_client", client_for(handler))
+    def authorize(url):
+        time.sleep(0.05)
+        return True
+    assert discover("example.com", authorize_url=authorize).protocol_version == "1.0"

@@ -530,3 +530,26 @@ def test_compressed_conversation_response_is_rejected(monkeypatch):
             with pytest.raises(OutcomeUnknown):
                 await conversation.send('start', wait=0, message_id='start')
     asyncio.run(exercise())
+
+
+def test_hermes_reports_rate_limit_without_blocking(monkeypatch):
+    from poppy_agent import hermes
+    from poppy_agent.conversation import RetryLater
+
+    for name in ('POPPY_CLIENT_ID', 'POPPY_KEY_PATH', 'POPPY_KEY_ID', 'POPPY_USER_ID', 'POPPY_SINGLE_USER'):
+        monkeypatch.setenv(name, '1')
+
+    class Conversation:
+        conversation_id = 'cnv'
+        cursor = None
+        async def read_events(self, **kwargs):
+            raise RetryLater(30)
+
+    host = hermes.Host()
+    host.sessions['session'] = Conversation()
+    try:
+        reply = host.call('read', session='session')
+        assert reply['error'] == 'retry_later' and reply['retry_after'] == 30
+    finally:
+        host.loop.call_soon_threadsafe(host.loop.stop)
+        host.thread.join()

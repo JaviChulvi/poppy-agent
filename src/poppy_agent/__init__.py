@@ -58,6 +58,10 @@ async def _assert_safe_url(url: str, authorize_url: Callable[[str], bool] | None
     except ValueError as exc:
         raise DiscoveryError("invalid_url", "Expected a public HTTPS URL") from exc
     await _resolve_addresses(parsed.hostname)
+    await _authorize_url(url, authorize_url)
+
+
+async def _authorize_url(url, authorize_url):
     if authorize_url is not None:
         try:
             allowed = await asyncio.to_thread(authorize_url, url)
@@ -96,54 +100,61 @@ def _safe_client(*, user_agent: str | None = None) -> httpx.AsyncClient:
 
 
 async def _fetch(client, url, authorize_url, *, redirects=False, optional=False):
-    try:
-        return await asyncio.wait_for(_fetch_bounded(client, url, authorize_url, redirects=redirects, optional=optional), timeout=15)
-    except asyncio.TimeoutError as exc:
-        raise DiscoveryError("network_error", "Metadata request timed out") from exc
-
-
-async def _fetch_bounded(client, url, authorize_url, *, redirects=False, optional=False):
     for _ in range(6):
         try:
             url = str(httpx.URL(url))
         except (httpx.InvalidURL, ValueError) as exc:
             raise DiscoveryError("invalid_url", "Expected a public HTTPS URL") from exc
-        await _assert_safe_url(url, authorize_url)
         try:
-            async with client.stream("GET", url, headers={"Accept-Encoding": "identity"}) as response:
-                if response.is_redirect:
-                    if not redirects or not response.headers.get("location"):
-                        raise DiscoveryError("invalid_redirect", "Unexpected redirect")
-                    url = urljoin(url, response.headers["location"])
-                    continue
-                if optional and response.status_code == 404:
-                    return None, url
-                if response.status_code != 200:
-                    raise DiscoveryError("http_error", "Metadata request failed")
-                if response.headers.get("content-encoding", "identity").lower() != "identity":
-                    raise DiscoveryError("invalid_document", "Compressed metadata is not supported")
-                body = bytearray()
-                async for chunk in response.aiter_bytes():
-                    body.extend(chunk)
-                    if len(body) > 1024 * 1024:
-                        raise DiscoveryError("response_too_large", "Metadata response is too large")
-            try:
-                def unique_pairs(pairs):
-                    result = {}
-                    for key, value in pairs:
-                        if key in result:
-                            raise ValueError("duplicate key")
-                        result[key] = value
-                    return result
-                document = json.loads(body, object_pairs_hook=unique_pairs, parse_constant=lambda value: (_ for _ in ()).throw(ValueError(value)))
-            except (ValueError, UnicodeDecodeError) as exc:
-                raise DiscoveryError("invalid_document", "Metadata is not valid JSON") from exc
-            if not isinstance(document, dict):
-                raise DiscoveryError("invalid_document", "Metadata must be a JSON object")
+            await asyncio.wait_for(_assert_safe_url(url), timeout=15)
+        except asyncio.TimeoutError as exc:
+            raise DiscoveryError("network_error", "Metadata request timed out") from exc
+        await _authorize_url(url, authorize_url)
+        try:
+            document, location = await asyncio.wait_for(
+                _fetch_response(client, url, redirects=redirects, optional=optional), timeout=15)
+        except asyncio.TimeoutError as exc:
+            raise DiscoveryError("network_error", "Metadata request timed out") from exc
+        if location is None:
             return document, url
-        except httpx.HTTPError as exc:
-            raise DiscoveryError("network_error", "Metadata request failed") from exc
+        url = urljoin(url, location)
     raise DiscoveryError("invalid_redirect", "Too many redirects")
+
+
+async def _fetch_response(client, url, *, redirects, optional):
+    try:
+        async with client.stream("GET", url, headers={"Accept-Encoding": "identity"}) as response:
+            if response.is_redirect:
+                if not redirects or not response.headers.get("location"):
+                    raise DiscoveryError("invalid_redirect", "Unexpected redirect")
+                return None, response.headers["location"]
+            if optional and response.status_code == 404:
+                return None, None
+            if response.status_code != 200:
+                raise DiscoveryError("http_error", "Metadata request failed")
+            if response.headers.get("content-encoding", "identity").lower() != "identity":
+                raise DiscoveryError("invalid_document", "Compressed metadata is not supported")
+            body = bytearray()
+            async for chunk in response.aiter_bytes():
+                body.extend(chunk)
+                if len(body) > 1024 * 1024:
+                    raise DiscoveryError("response_too_large", "Metadata response is too large")
+        try:
+            def unique_pairs(pairs):
+                result = {}
+                for key, value in pairs:
+                    if key in result:
+                        raise ValueError("duplicate key")
+                    result[key] = value
+                return result
+            document = json.loads(body, object_pairs_hook=unique_pairs, parse_constant=lambda value: (_ for _ in ()).throw(ValueError(value)))
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise DiscoveryError("invalid_document", "Metadata is not valid JSON") from exc
+        if not isinstance(document, dict):
+            raise DiscoveryError("invalid_document", "Metadata must be a JSON object")
+        return document, None
+    except httpx.HTTPError as exc:
+        raise DiscoveryError("network_error", "Metadata request failed") from exc
 
 
 def _version(value):
@@ -205,7 +216,10 @@ def _validate_document(document, host):
 
 
 async def discover_async(domain: str, *, authorize_url: Callable[[str], bool] | None = None, user_agent: str | None = None) -> DiscoveryResult:
-    """Discover and verify a company's advertised Poppy interfaces."""
+    """Discover advertised interfaces; callers must bound their authorization callback.
+
+    Network deadlines do not include the synchronous authorization callback.
+    """
     if not isinstance(domain, str) or not domain or any(c in domain for c in "/?#@:"):
         raise DiscoveryError("invalid_domain", "Domain must be a hostname")
     source = f"https://{domain}/.well-known/poppy.json"
