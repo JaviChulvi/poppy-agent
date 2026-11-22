@@ -20,6 +20,20 @@ Async applications can `await discover_async(domain)`. Results contain the input
 
 The SDK implements discovery of Poppy 1.0 and 0.4 and verifies issuer metadata before returning. It does not depend on another Poppy SDK; it uses HTTP and cryptography libraries. The HTTP transport currently pins httpx and httpcore to tested versions because public-address socket pinning uses an internal pool hook. It uses HTTPS, public-only DNS and pinned connections, bounded metadata responses and timeouts. Discovery checks identity and security-relevant fields but is not a complete conformance validator; for example, it accepts missing descriptive text. Metadata is untrusted and describes advertised capabilities; it does not establish a session, authorize account access or prove an interface works. Callers can pass `authorize_url=` (a synchronous callback returning exactly `True`) to approve each metadata URL before it is fetched, and `user_agent=` to identify requests. The callback runs on a worker thread outside the SDK network deadline so that policies can honor crawl delays. Callers must bound its runtime and secure any network requests it makes itself; a timed-out thread cannot be forcibly cancelled. Refusals raise `url_not_authorized`.
 
+## Search a company index
+
+The SDK can also query an operator-configured Poppy Search service without Hermes:
+
+```python
+from poppy_agent.search import search
+
+result = search("sportswear", base_url="http://127.0.0.1:8000")
+for company in result["results"]:
+    print(company["domain"], company.get("homepage"))
+```
+
+Search results are untrusted and may be stale. Rediscover a company before interacting. The service URL is configured by the host; HTTPS is required except for local loopback.
+
 ## Signed-out conversations
 
 `poppy_agent.conversation.SignedOutConversation` is an asynchronous context manager. Supply a public `client_id` URL, `Signer(private_key, key_id)` whose key is published in that identity's JWKS, and a stable, random, opaque pairwise user ID scoped to the verified company and user. Never reuse a local user ID as the pairwise ID. The SDK accepts an async callable which receives the verified company identifier and returns that pairwise ID; the host is responsible for storing it securely. `send(text)` starts a conversation and sends follow-ups; `read_events()` reads a page. The same object must stay in one event loop and be closed with `async with`.
