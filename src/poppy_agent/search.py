@@ -50,7 +50,7 @@ def _clean(value, depth=0):
         return None
     if value is None or isinstance(value, (bool, int, float)):
         return value
-    if depth >= 6:
+    if depth >= 8:
         return None
     if isinstance(value, list):
         return [_clean(item, depth + 1) for item in value[:20]]

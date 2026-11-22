@@ -110,3 +110,10 @@ def test_real_worker_is_terminated_on_trickle(monkeypatch):
         server.shutdown()
         server.server_close()
         thread.join()
+
+
+def test_search_keeps_openapi_operation_security_requirements():
+    item = {"domain": "example.com", "openapi": {"operations": [{"method": "GET", "security": [{"oauth": ["orders:read"]}]}]}}
+    result = search("orders", base_url="http://localhost:8080", transport=httpx.MockTransport(
+        lambda _: httpx.Response(200, json={"results": [item]})))
+    assert result["results"][0]["openapi"]["operations"][0]["security"] == [{"oauth": ["orders:read"]}]
