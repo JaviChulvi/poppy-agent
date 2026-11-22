@@ -96,10 +96,21 @@ def _safe_client(*, user_agent: str | None = None) -> httpx.AsyncClient:
 
 
 async def _fetch(client, url, authorize_url, *, redirects=False, optional=False):
+    try:
+        return await asyncio.wait_for(_fetch_bounded(client, url, authorize_url, redirects=redirects, optional=optional), timeout=15)
+    except asyncio.TimeoutError as exc:
+        raise DiscoveryError("network_error", "Metadata request timed out") from exc
+
+
+async def _fetch_bounded(client, url, authorize_url, *, redirects=False, optional=False):
     for _ in range(6):
+        try:
+            url = str(httpx.URL(url))
+        except (httpx.InvalidURL, ValueError) as exc:
+            raise DiscoveryError("invalid_url", "Expected a public HTTPS URL") from exc
         await _assert_safe_url(url, authorize_url)
         try:
-            async with client.stream("GET", url) as response:
+            async with client.stream("GET", url, headers={"Accept-Encoding": "identity"}) as response:
                 if response.is_redirect:
                     if not redirects or not response.headers.get("location"):
                         raise DiscoveryError("invalid_redirect", "Unexpected redirect")
@@ -109,6 +120,8 @@ async def _fetch(client, url, authorize_url, *, redirects=False, optional=False)
                     return None, url
                 if response.status_code != 200:
                     raise DiscoveryError("http_error", "Metadata request failed")
+                if response.headers.get("content-encoding", "identity").lower() != "identity":
+                    raise DiscoveryError("invalid_document", "Compressed metadata is not supported")
                 body = bytearray()
                 async for chunk in response.aiter_bytes():
                     body.extend(chunk)

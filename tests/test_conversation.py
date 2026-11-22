@@ -481,10 +481,13 @@ def test_retry_after_delays_next_request(monkeypatch, retry_after, malformed):
             await conversation.send('start', wait=0, message_id='start')
             with pytest.raises(ProtocolError):
                 await conversation.read_events(wait=0)
-            task = asyncio.create_task(conversation.read_events(wait=0))
-            await asyncio.sleep(0.05)
+            from poppy_agent.conversation import RetryLater
+            with pytest.raises(RetryLater) as error:
+                await conversation.read_events(wait=0)
+            assert error.value.retry_after >= 1
             assert requests == ['POST', 'GET']
-            page = await asyncio.wait_for(task, timeout=3)
+            await asyncio.sleep(error.value.retry_after)
+            page = await conversation.read_events(wait=0)
             assert page.cursor == 'second'
             assert requests == ['POST', 'GET', 'GET']
     asyncio.run(exercise())
@@ -510,4 +513,20 @@ def test_discarding_failed_delivery_allows_event_to_be_returned_again(monkeypatc
             conversation.discard_pending_events()
             page = await conversation.read_events(wait=0)
             assert [e['id'] for e in page.events] == ['evt_1']
+    asyncio.run(exercise())
+
+
+def test_compressed_conversation_response_is_rejected(monkeypatch):
+    from poppy_agent.conversation import OutcomeUnknown
+    key = ec.generate_private_key(ec.SECP256R1())
+
+    async def handler(request):
+        assert request.headers['accept-encoding'] == 'identity'
+        return httpx.Response(201, headers={'Content-Encoding': 'gzip'}, content=b'not-gzip')
+
+    _install_company(monkeypatch, handler)
+    async def exercise():
+        async with _conversation(key) as conversation:
+            with pytest.raises(OutcomeUnknown):
+                await conversation.send('start', wait=0, message_id='start')
     asyncio.run(exercise())

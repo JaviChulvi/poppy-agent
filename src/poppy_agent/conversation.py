@@ -4,6 +4,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import math
 import re
 import secrets
 import time
@@ -91,6 +92,13 @@ class ProtocolError(Exception):
         self.code = code
 
 
+class RetryLater(ProtocolError):
+    """A company rate limit prevents requests until the indicated delay has elapsed."""
+    def __init__(self, remaining):
+        super().__init__("Company rate limit is active", code="retry_later")
+        self.retry_after = math.ceil(remaining) if math.isfinite(remaining) else None
+
+
 class Response:
     def __init__(self, data):
         self._data = data
@@ -151,12 +159,12 @@ class SignedOutConversation:
         from . import _assert_safe_url
         delay = self._retry_after - time.monotonic()
         if delay > 0:
-            await asyncio.sleep(delay)
+            raise RetryLater(delay)
         url = str(httpx.URL(self.endpoint.rstrip("/") + path if path else self.endpoint))
         await _assert_safe_url(url)
         if time.time() >= self.delegation.expires - 30:
             self.delegation = self.signer.delegate(self.client_id)
-        headers = {"Poppy-Version": self.version,
+        headers = {"Accept-Encoding": "identity", "Poppy-Version": self.version,
                    "Poppy-Session": self.delegation.session(self.client_id, self.issuer, self.sid, self.user_id, method, url)}
         async with self.http.stream(method, url, params=params, json=body, headers=headers, follow_redirects=False, timeout=20) as response:
             status = response.status_code
@@ -164,13 +172,15 @@ class SignedOutConversation:
                 retry_after = response.headers.get("retry-after", "")
                 try:
                     if re.fullmatch(r"[0-9]+", retry_after):
-                        delay = int(retry_after)
+                        delay = int(retry_after) if len(retry_after) <= 10 else math.inf
                     else:
                         when = parsedate_to_datetime(retry_after)
                         delay = max(0, (when - datetime.now(timezone.utc)).total_seconds())
                     self._retry_after = max(self._retry_after, time.monotonic() + delay)
                 except (TypeError, ValueError, OverflowError):
                     pass
+            if response.headers.get("content-encoding", "identity").lower().strip() != "identity":
+                raise ProtocolError("Compressed conversation response is not supported", status_code=status if status >= 400 else None)
             async def read_body():
                 content = bytearray()
                 async for chunk in response.aiter_bytes():
@@ -285,6 +295,8 @@ class SignedOutConversation:
             try:
                 response = await self._request("POST", path, params=params, body={"id": message_id, "message": message})
             except BaseException as exc:
+                if isinstance(exc, RetryLater):
+                    raise
                 if isinstance(exc, ProtocolError) and exc.status_code is not None and 400 <= exc.status_code < 500 and exc.status_code not in (408, 429):
                     raise
                 self.uncertain_message_id, self.uncertain_text = message_id, text

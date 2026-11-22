@@ -1,6 +1,6 @@
 # poppy-agent
 
-A community Python client and Hermes integration for the [Personal Agent Protocol](https://personalagentprotocol.org/docs/1.0/spec) (Poppy). The standalone Python SDK discovers known companies and starts signed-out conversations using an operator-provisioned identity. The optional Hermes plugin adds tools for discovery, configured-index search, and conversations. See [MVP.md](MVP.md) for tested scope and limits.
+A community Python client and Hermes integration for the [Personal Agent Protocol](https://personalagentprotocol.org/docs/1.0/spec) (Poppy). The standalone Python SDK discovers known companies and starts signed-out conversations using an operator-provisioned identity. The optional Hermes plugin adds tools for discovery, configured-index search, and conversations. See [MVP.md](MVP.md) for tested scope and limits and [live discovery results](docs/live-discovery.md) for the twelve-company sample.
 
 ```bash
 python -m pip install .
@@ -26,7 +26,7 @@ The SDK implements discovery of Poppy 1.0 and 0.4 and verifies issuer metadata b
 
 The signer is available as `from poppy_agent.conversation import Signer`; instantiate it with a P-256 or RSA private key and its published key ID. The SDK works without installing or running Hermes.
 
-For an unknown send outcome, `OutcomeUnknown.message_id` identifies the request. Only retry the same text and wait with that same ID on the same object; sending a different message is blocked until the uncertain request resolves. A timeout does not prove that the company received nothing. Waits are limited to 0–10 seconds. Company responses and conversation content are untrusted. By default conversation endpoints must use the exact discovered company host; cross-host discovery redirects and endpoints are refused before text is sent. This intentionally excludes companies hosted on other domains until an explicit destination policy is available.
+For an unknown send outcome, `OutcomeUnknown.message_id` identifies the request. Only retry the same text and wait with that same ID on the same object; sending a different message is blocked until the uncertain request resolves. A timeout does not prove that the company received nothing. A company rate limit can raise `RetryLater`, whose `retry_after` reports the remaining seconds when known; no request is sent before that deadline. Waits are limited to 0–10 seconds. Company responses and conversation content are untrusted. By default conversation endpoints must use the exact discovered company host; cross-host discovery redirects and endpoints are refused before text is sent. This intentionally excludes companies hosted on other domains until an explicit destination policy is available.
 
 ## Hermes
 

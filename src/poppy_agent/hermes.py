@@ -11,7 +11,7 @@ from pathlib import Path
 
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
-from .conversation import OutcomeUnknown, ProtocolError, Signer, SignedOutConversation
+from .conversation import OutcomeUnknown, ProtocolError, RetryLater, Signer, SignedOutConversation
 
 
 def _pairwise_user_id(path, user_id, issuer):
@@ -114,6 +114,8 @@ class Host:
         except OutcomeUnknown:
             return {"success": False, "error": "outcome_unknown", "session": handle,
                     "message": "The message may have reached the company. Do not automatically retry."}
+        except RetryLater as exc:
+            return {"success": False, "error": "retry_later", "retry_after": exc.retry_after, "session": handle}
         except ProtocolError as exc:
             code = exc.code if isinstance(exc.code, str) and re.fullmatch(r"[a-z0-9_]{1,64}", exc.code) else "protocol_error"
             return {"success": False, "error": code, "message": "The protocol request failed.", "session": handle}

@@ -281,3 +281,40 @@ def test_transport_pins_public_dns_at_connection(monkeypatch, connection_address
         assert lookups == ["example.com", "example.com"]
         assert dials == expected_dials
     asyncio.run(run())
+
+
+def test_discovery_rejects_compressed_metadata_before_read(monkeypatch):
+    def handler(request):
+        assert request.headers["accept-encoding"] == "identity"
+        return httpx.Response(200, headers={"content-encoding": "gzip"}, stream=httpx.ByteStream(b"not gzip"))
+    monkeypatch.setattr("poppy_agent._safe_client", client_for(handler))
+    with pytest.raises(DiscoveryError) as error:
+        discover("example.com")
+    assert error.value.code == "invalid_document"
+
+
+def test_authorization_receives_actual_normalized_url(monkeypatch):
+    seen = []
+    def handler(request):
+        return httpx.Response(200, json={"protocol_version": "0.4", "supported_versions": {"1.0": "https://example.com/allowed/../secret"}, "organization": {"name": "Example", "domain": "example.com"}, "web": {}})
+    monkeypatch.setattr("poppy_agent._safe_client", client_for(handler))
+    with pytest.raises(DiscoveryError) as error:
+        discover("example.com", authorize_url=lambda url: seen.append(url) or "/secret" not in url)
+    assert error.value.code == "url_not_authorized"
+    assert seen[-1] == "https://example.com/secret"
+
+
+def test_discovery_total_timeout(monkeypatch):
+    import poppy_agent
+    async def slow(*args, **kwargs):
+        await asyncio.sleep(1)
+    monkeypatch.setattr(poppy_agent, "_fetch_bounded", slow)
+    original_wait_for = asyncio.wait_for
+    async def short_wait(awaitable, timeout):
+        return await original_wait_for(awaitable, timeout=0.001)
+    monkeypatch.setattr(poppy_agent.asyncio, "wait_for", short_wait)
+    async def run():
+        with pytest.raises(DiscoveryError) as error:
+            await poppy_agent._fetch(None, "https://example.com", None)
+        assert error.value.code == "network_error"
+    asyncio.run(run())
