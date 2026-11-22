@@ -1,35 +1,34 @@
 # poppy-agent
 
-Open-source tooling for personal agents to discover and interact with companies that support the [Personal Agent Protocol](https://personalagentprotocol.org/) (Poppy).
+A community Python client and agent integration for the [Personal Agent Protocol](https://personalagentprotocol.org/docs/1.0/spec) (Poppy). Version 0.1 currently provides known-domain discovery, using the Datalayer SDK for protocol validation. See [MVP.md](MVP.md) for the scope and next milestone.
 
-> **Status:** Early planning. There is no SDK, plugin, or supported protocol flow in this repository yet.
+```bash
+python -m pip install .
+```
 
-## The idea
+```python
+from poppy_agent import discover, DiscoveryError
 
-Given a company domain, a personal agent should be able to find the company's Poppy metadata, understand the interfaces it advertises, and use a supported interface on behalf of a user. The user and the company remain in control of account access and actions.
+try:
+    company = discover("vtc.com")
+    print(company.protocol_version, company.interfaces)
+except DiscoveryError as error:
+    print(error.code, error.message)
+```
 
-This is an independent community project, not an official Poppy implementation. We intend to publish the project as open source; the license and release process have not yet been selected.
+Async applications can `await discover_async(domain)`. Results contain the input domain, final well-known source URL, selected document's protocol version, organization, interfaces, and validated document. `to_dict()` returns a JSON-compatible dictionary. If version negotiation selects a linked version, the source URL still identifies the well-known document. Unknown members are retained; model validation can normalize values. Errors expose a code and safe message from the underlying SDK; codes are not a closed list.
 
-## Planned scope
+The SDK supports Poppy 1.0 and 0.4 and verifies issuer metadata before returning. It uses HTTPS, public-only DNS and pinned connections, bounded metadata responses and timeouts. Discovery metadata is untrusted and describes advertised capabilities; it does not establish a session, authorize account access or prove an interface works.
 
-- **Discovery:** Fetch and validate a known company's `/.well-known/poppy.json`, report its protocol version and advertised interfaces, and return useful errors and source information.
-- **Personal-agent client:** Support selected Poppy sessions, user-authorized sign-in, conversations, and company APIs as they are implemented and tested. Handle credentials and action approvals outside model-visible tool output.
-- **SDKs:** Provide Python and TypeScript libraries with consistent behavior and shared protocol test cases. Evaluate existing community libraries before deciding what to reuse or implement.
-- **Agent integrations:** Explore independently installable integrations for Hermes, OpenClaw, and Pi. Each integration should adapt the client to the host's tools and user interaction rather than duplicate protocol logic unnecessarily.
+## Hermes
 
-Company metadata describes what is advertised; it does not prove an authenticated session or a particular task will succeed. Poppy and its extensions evolve, so supported versions and flows will be stated and tested explicitly. In particular, a client targeting 1.0 must not assume compatibility with a company's 0.4 document.
+Install this package in the same Python environment as Hermes, then copy `hermes/poppy` to `~/.hermes/plugins/poppy`, enable it with `hermes plugins enable poppy`, and restart Hermes. The `poppy_discover` tool reports interface presence, not the full untrusted metadata. Installation requires the upstream dependency `personal-agent-protocol==1.0.1` and its dependencies.
 
-## Initial plan
+## Development
 
-1. Compare existing personal-agent SDKs and define a small, testable discovery API.
-2. Implement and test known-domain discovery in one language, using real public metadata and controlled test cases.
-3. Use discovery in [poppy-search](https://github.com/JaviChulvi/poppy-search) to experiment with a small, evidence-backed company index.
-4. Add one end-to-end personal-agent flow and host integration, then expand SDK and integration coverage where there is a demonstrated need.
+```bash
+python -m pip install -e . pytest
+python -m pytest -q
+```
 
-The search service is optional: a user or agent that already knows a company domain should be able to discover it without depending on the index. The client must re-check the company's current metadata before connecting. Agent identity hosting, secure key and token storage, user sign-in, and exact-terms approvals require explicit design and testing.
-
-## References
-
-- [Personal Agent Protocol specification and guides](https://personalagentprotocol.org/docs/1.0/spec)
-- [Awesome Poppy](https://github.com/JaviChulvi/awesome-poppy) — community resources, SDKs, and examples
-- [poppy-search](https://github.com/JaviChulvi/poppy-search) — planned company discovery index
+This is an independent community project, not an official Poppy implementation. The license and release process have not yet been selected.
