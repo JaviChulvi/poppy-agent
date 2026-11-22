@@ -73,7 +73,8 @@ def test_hermes_registers_and_returns_json():
     spec.loader.exec_module(module)
     class Context:
         def register_tool(self, **kwargs):
-            self.tool = kwargs
+            if kwargs["name"] == "poppy_discover":
+                self.tool = kwargs
     ctx = Context()
     module.register(ctx)
     data = json.loads(ctx.tool["handler"]({"domain": None}))
@@ -141,3 +142,43 @@ def test_policy_covers_selected_version_and_resource_metadata(monkeypatch):
     assert result.protocol_version == "1.0"
     assert result.source_url == seen[0]
     assert result.document_source_url is None
+
+
+def test_hermes_search_uses_only_configured_index(monkeypatch):
+    import json
+    spec = importlib.util.spec_from_file_location("hermes_poppy_search", Path(__file__).parents[1] / "hermes/poppy/__init__.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    class Context:
+        tools = {}
+        def register_tool(self, **kwargs):
+            self.tools[kwargs["name"]] = kwargs
+    ctx = Context()
+    module.register(ctx)
+    handler = ctx.tools["poppy_search"]["handler"]
+    monkeypatch.delenv("POPPY_SEARCH_URL", raising=False)
+    assert json.loads(handler({"query": "shoes"}))["error"] == "search_not_configured"
+    monkeypatch.setenv("POPPY_SEARCH_URL", "https://index.example")
+    calls = []
+    monkeypatch.setattr(module, "search", lambda query, **kwargs: calls.append((query, kwargs)) or {"results": []})
+    assert json.loads(handler({"query": "shoes", "base_url": "https://attacker.example"}))["success"]
+    assert calls[0][1]["base_url"] == "https://index.example"
+
+
+def test_hermes_discovery_reports_protocol_and_api_types(monkeypatch):
+    import json
+    from types import SimpleNamespace
+    spec = importlib.util.spec_from_file_location("hermes_poppy_types", Path(__file__).parents[1] / "hermes/poppy/__init__.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    class Context:
+        tools = {}
+        def register_tool(self, **kwargs):
+            self.tools[kwargs["name"]] = kwargs
+    ctx = Context()
+    module.register(ctx)
+    monkeypatch.setattr(module, "discover", lambda domain: SimpleNamespace(
+        organization={"name": "Example", "domain": "example.com"}, source_url="https://example.com/.well-known/poppy.json", protocol_version="0.4",
+        interfaces={"agent": {"protocols": [{"type": "ucp"}]}, "apis": [{"type": "mcp"}], "web": {"disabled": True}}))
+    data = json.loads(ctx.tools["poppy_discover"]["handler"]({"domain": "example.com"}))
+    assert data["interfaces"] == {"conversation_protocols": ["ucp"], "api_types": ["mcp"], "web_advertised": True, "web_disabled": True}

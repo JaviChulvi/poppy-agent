@@ -1,6 +1,6 @@
 # poppy-agent
 
-A community Python client and agent integration for the [Personal Agent Protocol](https://personalagentprotocol.org/docs/1.0/spec) (Poppy). Version 0.1 currently provides known-domain discovery, using the Datalayer SDK for protocol validation. See [MVP.md](MVP.md) for the scope and next milestone.
+A community Python client and Hermes integration for the [Personal Agent Protocol](https://personalagentprotocol.org/docs/1.0/spec) (Poppy). This MVP discovers known companies, searches an optional configured index, and starts signed-out conversations using an operator-provisioned identity. See [MVP.md](MVP.md) for tested scope and limits.
 
 ```bash
 python -m pip install .
@@ -16,13 +16,25 @@ except DiscoveryError as error:
     print(error.code, error.message)
 ```
 
-Async applications can `await discover_async(domain)`. Results contain the input domain, final well-known source URL, selected document's protocol version, organization, interfaces, and validated document. `to_dict()` returns a JSON-compatible dictionary. The `source_url` identifies the final well-known document; `document_source_url` is currently `None` because the upstream result does not report the selected document URL. The selected document may be a linked version. Unknown members are retained; model validation can normalize values. Callers can pass `authorize_url=` (a synchronous callback returning exactly `True`) to approve each metadata URL before it is fetched, and `user_agent=` to identify requests. The callback runs on a worker thread; it must secure any network requests it makes itself. Refusals raise `url_not_authorized`. Errors expose a code and safe message from the underlying SDK; codes are not a closed list.
+Async applications can `await discover_async(domain)`. Results contain the input domain, final well-known source URL, selected document's protocol version, organization, interfaces, and validated document. `to_dict()` returns a JSON-compatible dictionary. The `source_url` identifies the final well-known document; `document_source_url` is currently `None` because the upstream result does not report the selected document URL. The selected document may be a linked version. Unknown members are retained; model validation can normalize values. Errors expose a code and safe message from the underlying SDK; codes are not a closed list.
 
-The SDK supports Poppy 1.0 and 0.4 and verifies issuer metadata before returning. It uses HTTPS, public-only DNS and pinned connections, bounded metadata responses and timeouts. Discovery metadata is untrusted and describes advertised capabilities; it does not establish a session, authorize account access or prove an interface works.
+The SDK supports discovery of Poppy 1.0 and 0.4 and verifies issuer metadata before returning. It uses HTTPS, public-only DNS and pinned connections, bounded metadata responses and timeouts. Discovery metadata is untrusted and describes advertised capabilities; it does not establish a session, authorize account access or prove an interface works. Callers can pass `authorize_url=` (a synchronous callback returning exactly `True`) to approve each metadata URL before it is fetched, and `user_agent=` to identify requests. The callback runs on a worker thread; it must secure any network requests it makes itself. Refusals raise `url_not_authorized`.
+
+## Signed-out conversations
+
+`poppy_agent.conversation.SignedOutConversation` is an asynchronous context manager. Supply a public `client_id` URL, a host-owned signer whose key is published in that identity's JWKS, and a stable, random, opaque pairwise user ID scoped to the verified company and user. Never reuse a local user ID as the pairwise ID. The SDK accepts an async callable which receives the verified company identifier and returns that pairwise ID; a host can use the upstream SQLite pairwise store. `send(text)` starts a conversation and sends follow-ups; `read_events()` reads a page. The same object must stay in one event loop and be closed with `async with`.
+
+For an unknown send outcome, `OutcomeUnknown.message_id` identifies the request. Only retry the same text and wait with that same ID on the same object; sending a different message is blocked until the uncertain request resolves. A timeout does not prove that the company received nothing. Waits are limited to 0–10 seconds. Company responses and conversation content are untrusted. By default conversation endpoints must use the exact discovered company host; cross-host discovery redirects and endpoints are refused before text is sent. This intentionally excludes companies hosted on other domains until an explicit destination policy is available.
 
 ## Hermes
 
-Install this package in the same Python environment as Hermes, then copy `hermes/poppy` to `~/.hermes/plugins/poppy`, enable it with `hermes plugins enable poppy`, and restart Hermes. The `poppy_discover` tool reports interface presence, not the full untrusted metadata. Installation requires the upstream dependency `personal-agent-protocol==1.0.1` and its dependencies.
+Install this package in Hermes's Python environment, then copy `hermes/poppy` to `~/.hermes/plugins/poppy`, run `hermes plugins enable poppy`, and restart Hermes. The plugin declares Hermes 0.23 or newer and was validated with a local Hermes checkout; it requires `personal-agent-protocol==1.0.1` and its dependencies.
+
+- `poppy_discover` reports advertised interface presence. It does not imply access or availability.
+- `poppy_search` uses `POPPY_SEARCH_URL`, set by the operator to an HTTPS origin (HTTP loopback is allowed for local development). Search results are untrusted, may be stale, and must be rediscovered before use. No index is required for known-domain discovery.
+- `poppy_conversation` starts, sends, reads and closes signed-out sessions. Set `POPPY_SINGLE_USER=1` only for a gateway serving one user, and set `POPPY_CLIENT_ID`, `POPPY_KEY_PATH`, `POPPY_KEY_ID` and `POPPY_USER_ID` in the gateway's environment. The operator must publish matching valid client metadata and JWKS and protect the private PEM key. These values must not come from model input. Pairwise identifiers are stored in a private directory (`POPPY_STATE_DIR` or `~/.local/state/poppy-agent`); existing state files and directory must be owner-only and owned by the current user.
+
+The conversation tool returns an opaque session handle. If `needs_read` is true or the company is still working, call `read` with that handle; use `close` when finished. Sessions live in the Hermes process, are capped at 32, and are lost on restart. If the outcome of sending is unknown, further sends in that session are blocked; reads remain possible when the conversation ID is known. The integration never automatically retries the message. An oversized page is refused without advancing its cursor; it may need another client to retrieve it. Multiple gateway users, authenticated sign-in, API calls, operations approval and automatic account access are not supported.
 
 ## Development
 
