@@ -3,6 +3,7 @@
 Only the model and company network transport are scripted; Hermes discovery,
 registry, agent loop, search HTTP client and Poppy conversation client are real.
 """
+import importlib.util
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -14,7 +15,8 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
-pytest.importorskip("run_agent")
+if importlib.util.find_spec("run_agent") is None:
+    pytest.skip("Hermes source is not on PYTHONPATH", allow_module_level=True)
 
 
 def response(name=None, args=None, content=None):
@@ -26,11 +28,6 @@ def response(name=None, args=None, content=None):
 
 
 def test_real_hermes_turn_searches_and_converses(tmp_path, monkeypatch):
-    import poppy_agent
-    from hermes_cli import plugins
-    from run_agent import AIAgent
-    from tools.registry import registry
-
     requests = []
     class Index(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -59,6 +56,11 @@ def test_real_hermes_turn_searches_and_converses(tmp_path, monkeypatch):
         'POPPY_CLIENT_ID': 'https://agent.example/agent.json', 'POPPY_KEY_PATH': str(key_path),
         'POPPY_KEY_ID': 'key', 'POPPY_USER_ID': 'test-user', 'POPPY_STATE_DIR': str(tmp_path / 'state')}.items():
         monkeypatch.setenv(k, v)
+    import poppy_agent
+    from hermes_cli import plugins
+    from run_agent import AIAgent
+    from tools.registry import registry
+
     company_calls = []
     async def company(request):
         company_calls.append((request.method, str(request.url)))
@@ -71,7 +73,7 @@ def test_real_hermes_turn_searches_and_converses(tmp_path, monkeypatch):
         assert json.loads(request.content)['message']['text'] == 'Hello company'
         assert 'poppy-session' in request.headers
         return httpx.Response(201, json={'conversation_id': 'cnv', 'cursor': '1', 'events': [
-            {'id': 'event-1', 'type': 'message', 'created_at': '2026-01-01T00:00:00Z', 'message': {'id': 'msg-1', 'role': 'company', 'author': {}, 'text': 'Hello from Example'}}],
+            {'id': 'event-1', 'type': 'message', 'created_at': '2026-01-01T00:00:00Z', 'message': {'id': 'msg-1', 'role': 'company', 'author': {'type': 'agent'}, 'text': 'Hello from Example'}}],
             'has_more': False, 'working': False, 'closed': False, 'handoff': 'none', 'responder': 'agent'})
     async def resolve(_host):
         return ['93.184.216.34']

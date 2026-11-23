@@ -2,7 +2,7 @@
 
 `test_hermes_turn.py` is an opt-in integration test for a local Hermes Agent
 checkout. Use Python 3.14 and a separate virtual environment (do not modify a Hermes
-managed environment). The requirements file records the exact test environment.
+managed environment). The requirements file pins the direct dependencies used by this test; transitive dependencies are resolved at installation time.
 Clone Hermes Agent and check out commit `0f602c5f6f`, then run from this repository:
 
 ```sh
