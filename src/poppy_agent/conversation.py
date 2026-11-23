@@ -239,9 +239,14 @@ class SignedOutConversation:
             if event_type == "message":
                 message = event["message"]
                 if (not isinstance(message, dict) or not isinstance(message.get("id"), str)
-                        or not _ID.fullmatch(message["id"]) or message.get("role") not in ("user", "company")
-                        or not isinstance(message.get("author"), dict)):
+                        or not _ID.fullmatch(message["id"]) or not isinstance(message.get("role"), str)
+                        or not isinstance(message.get("author"), dict)
+                        or not isinstance(message["author"].get("type"), str)):
                     raise ProtocolError("Invalid message event")
+                if message["role"] not in ("user", "company"):
+                    message["role"] = "company"
+                if message["author"]["type"] not in ("agent", "human"):
+                    message["author"]["type"] = "agent"
             if event_type == "state" and (not isinstance(event["handoff"], str)
                     or not isinstance(event["responder"], str) or not isinstance(event["closed"], bool)):
                 raise ProtocolError("Invalid state event")
