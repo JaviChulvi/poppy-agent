@@ -4,7 +4,7 @@ from unittest.mock import patch
 import httpx
 import pytest
 
-from poppy_agent import DiscoveryError, discover, discover_async, _resolve_addresses as _real_resolver
+from poppy_agent import DiscoveryError, discover, discover_async, discover_ucp_async, _resolve_addresses as _real_resolver
 
 
 async def public_resolver(host):
@@ -65,6 +65,45 @@ def test_sync_call_from_running_loop():
         async def run():
             assert discover("example.com") == "example.com"
         asyncio.run(run())
+
+
+def test_ucp_profile_uses_validated_company_host_and_authorization(monkeypatch):
+    seen = []
+    def handler(request):
+        seen.append(str(request.url))
+        if request.url.host == "www.example.com":
+            return httpx.Response(302, headers={"location": "https://example.com/.well-known/poppy.json"})
+        if request.url.path.endswith("poppy.json"):
+            return httpx.Response(200, json={"protocol_version": "1.0", "organization": {"name": "Example", "domain": "example.com"},
+                "extensions": {"ucp": [{"version": "1"}]}, "web": {}})
+        if request.url.path.endswith("oauth-protected-resource"):
+            return httpx.Response(404)
+        return httpx.Response(200, json={"ucp": {"version": "2026-08-25", "capabilities": {"dev.ucp.common.ask": []}}})
+    monkeypatch.setattr("poppy_agent._safe_client", client_for(handler))
+    allowed = []
+    profile = asyncio.run(discover_ucp_async("www.example.com", authorize_url=lambda url: allowed.append(url) or True))
+    assert profile["ucp"]["version"] == "2026-08-25"
+    assert seen[-1] == "https://example.com/.well-known/ucp"
+    assert allowed == seen
+
+
+@pytest.mark.parametrize("mode", ["unadvertised", "refused", "redirect"])
+def test_ucp_profile_does_not_fetch_unadvertised_or_redirected_targets(monkeypatch, mode):
+    seen = []
+    def handler(request):
+        seen.append(str(request.url))
+        if request.url.path.endswith("poppy.json"):
+            return httpx.Response(200, json={"protocol_version": "1.0", "organization": {"name": "Example", "domain": "example.com"},
+                "extensions": {} if mode == "unadvertised" else {"ucp": [{"version": "1"}]}, "web": {}})
+        if request.url.path.endswith("oauth-protected-resource"):
+            return httpx.Response(404)
+        return httpx.Response(302, headers={"location": "https://other.example/ucp"})
+    monkeypatch.setattr("poppy_agent._safe_client", client_for(handler))
+    with pytest.raises(DiscoveryError) as error:
+        asyncio.run(discover_ucp_async("example.com", authorize_url=lambda url: mode != "refused" or not url.endswith("/ucp")))
+    assert error.value.code == {"unadvertised": "ucp_not_advertised", "refused": "url_not_authorized", "redirect": "invalid_redirect"}[mode]
+    assert all("other.example" not in url for url in seen)
+    assert ("https://example.com/.well-known/ucp" in seen) == (mode == "redirect")
 
 
 def test_policy_runs_before_redirect_and_resource_fetch(monkeypatch):

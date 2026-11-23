@@ -333,3 +333,21 @@ def discover(domain: str, *, authorize_url: Callable[[str], bool] | None = None,
         return asyncio.run(discover_async(domain, authorize_url=authorize_url, user_agent=user_agent))
     with ThreadPoolExecutor(max_workers=1) as executor:
         return executor.submit(lambda: asyncio.run(discover_async(domain, authorize_url=authorize_url, user_agent=user_agent))).result()
+
+
+async def discover_ucp_async(domain: str, *, authorize_url: Callable[[str], bool] | None = None,
+                             user_agent: str | None = None) -> dict[str, Any]:
+    """Fetch the advertised UCP profile; its contents remain untrusted and unnegotiated."""
+    company = await discover_async(domain, authorize_url=authorize_url, user_agent=user_agent)
+    return await _ucp_profile(company, authorize_url, user_agent)
+
+
+async def _ucp_profile(company, authorize_url, user_agent):
+    extensions = company.document.get("extensions")
+    versions = extensions.get("ucp") if isinstance(extensions, dict) else None
+    if not isinstance(versions, list) or not any(isinstance(item, dict) and item.get("version") == "1" for item in versions):
+        raise DiscoveryError("ucp_not_advertised", "Company does not advertise UCP extension version 1")
+    host = urlsplit(company.source_url).hostname
+    async with _safe_client(user_agent=user_agent) as client:
+        profile, _ = await _fetch(client, f"https://{host}/.well-known/ucp", authorize_url)
+    return profile
