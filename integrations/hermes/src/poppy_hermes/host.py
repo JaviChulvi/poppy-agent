@@ -11,7 +11,7 @@ from pathlib import Path
 
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
-from poppy_agent.conversation import OutcomeUnknown, ProtocolError, RetryLater, Signer, SignedOutConversation
+from poppy_agent.conversation import CloseOutcomeUnknown, OutcomeUnknown, ProtocolError, RetryLater, Signer, SignedOutConversation
 
 
 def _pairwise_user_id(path, user_id, issuer):
@@ -96,10 +96,13 @@ class Host:
                 conversation = self.sessions.get(session)
                 if conversation is None:
                     return {"success": False, "error": "unknown_session"}
-                if action == "close":
+                if action == "discard":
                     del self.sessions[session]
                     await conversation.__aexit__(None, None, None)
                     return {"success": True}
+                if action == "close":
+                    await conversation.close(request_id=conversation.uncertain_close_id)
+                    return {"success": True, "session": handle, "close_accepted": True, "needs_read": True}
                 previous_cursor = conversation.cursor
                 if action == "send":
                     if getattr(conversation, "output_pending", False):
@@ -127,6 +130,9 @@ class Host:
                 return {"success": False, "error": "response_too_large", "session": handle}
             conversation.output_pending = False
             return payload
+        except CloseOutcomeUnknown:
+            return {"success": False, "error": "close_outcome_unknown", "session": handle,
+                    "message": "The close request may have reached the company. Do not automatically retry; read or explicitly retry close."}
         except OutcomeUnknown:
             return {"success": False, "error": "outcome_unknown", "session": handle,
                     "message": "The message may have reached the company. Do not automatically retry."}
