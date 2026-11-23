@@ -66,7 +66,7 @@ def _clean(value, depth=0, path=()):
     return None
 
 
-def search(query, *, base_url, limit=5, offset=0, transport=None):
+def search(query, *, base_url, limit=5, offset=0, agent_protocol=None, transport=None):
     """Search the configured index. Returned fields are untrusted data."""
     if not isinstance(query, str) or not query.strip() or len(query) > 200:
         raise SearchError("Query must contain 1 to 200 characters")
@@ -74,6 +74,8 @@ def search(query, *, base_url, limit=5, offset=0, transport=None):
         raise SearchError("Limit must be an integer from 1 to 10")
     if isinstance(offset, bool) or not isinstance(offset, int) or not 0 <= offset <= 10000:
         raise SearchError("Offset must be an integer from 0 to 10000")
+    if agent_protocol is not None and (not isinstance(agent_protocol, str) or not agent_protocol or len(agent_protocol) > 200):
+        raise SearchError("Agent protocol must contain 1 to 200 characters")
     endpoint = _endpoint(base_url)
     if transport is None:
         if not _WORKERS.acquire(blocking=False):
@@ -81,7 +83,7 @@ def search(query, *, base_url, limit=5, offset=0, transport=None):
         try:
             completed = subprocess.run(
                 [sys.executable, "-m", "poppy_agent.search", "--worker"],
-                input=json.dumps({"endpoint": endpoint, "query": query, "limit": limit, "offset": offset}),
+                input=json.dumps({"endpoint": endpoint, "query": query, "limit": limit, "offset": offset, "agent_protocol": agent_protocol}),
                 capture_output=True, text=True, timeout=_TOTAL_TIMEOUT, check=False,
             )
             if completed.returncode != 0:
@@ -99,7 +101,7 @@ def search(query, *, base_url, limit=5, offset=0, transport=None):
 
     def run():
         try:
-            result.put((True, _fetch(endpoint, query, limit, offset, transport)))
+            result.put((True, _fetch(endpoint, query, limit, offset, agent_protocol, transport)))
         except Exception:
             result.put((False, None))
         finally:
@@ -119,12 +121,14 @@ def search(query, *, base_url, limit=5, offset=0, transport=None):
     return payload
 
 
-def _fetch(endpoint, query, limit, offset, transport):
+def _fetch(endpoint, query, limit, offset, agent_protocol, transport):
     try:
         with httpx.Client(timeout=5.0, follow_redirects=False, trust_env=False, transport=transport) as client:
             params = {"q": query, "limit": limit, "view": "compact"}
             if offset:
                 params["offset"] = offset
+            if agent_protocol is not None:
+                params["agent_protocol"] = agent_protocol
             with client.stream("GET", endpoint, params=params, headers={"Accept-Encoding": "identity"}) as response:
                 response.raise_for_status()
                 if response.headers.get("content-encoding", "identity").lower() != "identity":
@@ -137,7 +141,16 @@ def _fetch(endpoint, query, limit, offset, transport):
         data = json.loads(body, parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
         if not isinstance(data, dict) or not isinstance(data.get("results"), list):
             raise ValueError
+        if agent_protocol is not None:
+            if not isinstance(data.get("applied_filters"), dict) or data["applied_filters"].get("agent_protocol") != agent_protocol:
+                raise ValueError
+            for item in data["results"]:
+                protocols = item.get("agent_protocols") if isinstance(item, dict) else None
+                if not isinstance(protocols, list) or agent_protocol not in protocols:
+                    raise ValueError
         result = {"results": [_clean(item) for item in data["results"][:limit] if isinstance(item, dict)]}
+        if agent_protocol is not None and any(agent_protocol not in item.get("agent_protocols", []) for item in result["results"]):
+            raise ValueError
         if data.get("truncated") is True:
             result["truncated"] = True
             if isinstance(data.get("next_offset"), int) and not isinstance(data["next_offset"], bool) and data["next_offset"] >= 0:
@@ -150,7 +163,7 @@ def _fetch(endpoint, query, limit, offset, transport):
 def _worker():
     try:
         request = json.load(sys.stdin)
-        result = _fetch(request["endpoint"], request["query"], request["limit"], request["offset"], None)
+        result = _fetch(request["endpoint"], request["query"], request["limit"], request["offset"], request.get("agent_protocol"), None)
         sys.stdout.write(json.dumps(result, ensure_ascii=True))
     except Exception:
         raise SystemExit(1) from None

@@ -138,3 +138,56 @@ def test_search_passes_offset_and_preserves_truncation():
         return httpx.Response(200, json={"results": [{"domain": "example.com", "details_truncated": True}], "truncated": True, "next_offset": 3})
     result = search("coffee", base_url="http://localhost:8080", offset=2, transport=httpx.MockTransport(handler))
     assert result == {"results": [{"domain": "example.com", "details_truncated": True}], "truncated": True, "next_offset": 3}
+
+
+@pytest.mark.parametrize('payload', [
+    {'results': []},
+    {'applied_filters': {'agent_protocol': 'poppy'}, 'results': [{'domain': 'example.com'}]},
+    {'applied_filters': {'agent_protocol': 'poppy'}, 'results': [{'agent_protocols': ['ucp']}]},
+    {'applied_filters': {'agent_protocol': 'ucp'}, 'results': []},
+])
+def test_protocol_filter_rejects_unacknowledged_or_unverifiable_results(payload):
+    with pytest.raises(SearchError):
+        search('coffee', base_url='http://localhost', agent_protocol='poppy',
+               transport=httpx.MockTransport(lambda _: httpx.Response(200, json=payload)))
+
+
+@pytest.mark.parametrize('value', ['', 'x' * 201, 1, True])
+def test_invalid_agent_protocol(value):
+    with pytest.raises(SearchError):
+        search('coffee', base_url='http://localhost', agent_protocol=value)
+
+
+def test_protocol_filter_uses_worker_and_verifies_local_index():
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import parse_qs, urlsplit
+
+    class Handler(BaseHTTPRequestHandler):
+        acknowledge = True
+        def log_message(self, *args):
+            pass
+        def do_GET(self):
+            query = parse_qs(urlsplit(self.path).query)
+            assert query['agent_protocol'] == ['poppy']
+            result = {'results': [{'domain': 'example.com', 'agent_protocols': ['poppy']}]}
+            if self.acknowledge:
+                result['applied_filters'] = {'agent_protocol': 'poppy'}
+            payload = json.dumps(result).encode()
+            self.send_response(200)
+            self.send_header('Content-Length', str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+    server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        result = search('coffee', base_url=f'http://127.0.0.1:{server.server_port}', agent_protocol='poppy')
+        assert result['results'][0]['agent_protocols'] == ['poppy']
+        Handler.acknowledge = False
+        with pytest.raises(SearchError):
+            search('coffee', base_url=f'http://127.0.0.1:{server.server_port}', agent_protocol='poppy')
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()

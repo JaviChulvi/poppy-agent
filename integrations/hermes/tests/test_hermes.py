@@ -325,6 +325,8 @@ def test_hermes_search_uses_only_configured_index(monkeypatch):
     monkeypatch.setattr(module, "search", lambda query, **kwargs: calls.append((query, kwargs)) or {"results": []})
     assert json.loads(handler({"query": "shoes", "base_url": "https://attacker.example"}))["success"]
     assert calls[0][1]["base_url"] == "https://index.example"
+    assert json.loads(handler({"query": "shoes", "agent_protocol": "poppy"}))["success"]
+    assert calls[-1][1]["agent_protocol"] == "poppy"
 
 
 def test_hermes_discovery_reports_protocol_and_api_types(monkeypatch):

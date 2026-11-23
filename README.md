@@ -34,6 +34,8 @@ for company in result["results"]:
 
 Search results are untrusted and may be stale. Rediscover a company before interacting. The client requests a bounded compact view; `details_truncated` means some company details were omitted, and `truncated` with `next_offset` lets you fetch the next page using `offset=`. Older services that ignore the compact-view request can still reject oversized responses. The service URL is configured by the host; HTTPS is required except for local loopback.
 
+Pass `agent_protocol="poppy"` or another exact protocol type to filter for advertised agent interfaces. This requires an index that acknowledges the filter and includes `agent_protocols` in each result; older indexes or truncated results without that evidence cause `SearchError`. Advertisement is not proof that a conversation works.
+
 ## Signed-out conversations
 
 `poppy_agent.conversation.SignedOutConversation` is an asynchronous context manager. Supply a public `client_id` URL, `Signer(private_key, key_id)` whose key is published in that identity's JWKS, and a stable, random, opaque pairwise user ID scoped to the verified company and user. Never reuse a local user ID as the pairwise ID. The SDK accepts an async callable which receives the verified company identifier and returns that pairwise ID; the host is responsible for storing it securely. `send(text)` starts a conversation and sends follow-ups; `read_events()` reads a page. The same object must stay in one event loop and be closed with `async with`.
