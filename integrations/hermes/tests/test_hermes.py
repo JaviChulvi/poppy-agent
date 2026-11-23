@@ -86,6 +86,7 @@ def test_remote_close_unknown_can_be_retried_and_read(monkeypatch, tmp_path):
                         "POPPY_STATE_DIR": str(tmp_path / "state")}.items():
         monkeypatch.setenv(name, value)
     closes = []
+    reads = []
     page = {"conversation_id": "cnv", "cursor": None, "events": [], "has_more": False,
             "working": False, "closed": False, "handoff": "none", "responder": "agent"}
 
@@ -96,8 +97,10 @@ def test_remote_close_unknown_can_be_retried_and_read(monkeypatch, tmp_path):
                 raise httpx.ReadTimeout("lost response", request=request)
             return httpx.Response(202, json={"conversation_id": "cnv"})
         if request.method == "GET":
-            return httpx.Response(200, json={**page, "closed": len(closes) > 1})
-        return httpx.Response(201, json=page)
+            reads.append(True)
+            return httpx.Response(200, json={**page, "working": len(reads) == 1,
+                                            "has_more": len(reads) == 2, "closed": len(closes) > 1})
+        return httpx.Response(201, json={**page, "working": True})
 
     async def discover(domain):
         return SimpleNamespace(identifier="https://example.com", protocol_version="1.0", document={
@@ -113,6 +116,13 @@ def test_remote_close_unknown_can_be_retried_and_read(monkeypatch, tmp_path):
     host = hermes.Host()
     try:
         session = host.call("start", domain="example.com", text="hello")["session"]
+        assert host.call("close", session=session)["error"] == "response_pending"
+        assert host.call("read", session=session)["needs_read"]
+        assert host.call("close", session=session)["error"] == "response_pending"
+        assert host.call("read", session=session)["needs_read"]
+        assert host.call("close", session=session)["error"] == "response_pending"
+        assert not host.call("read", session=session)["needs_read"]
+        assert not closes
         assert host.call("close", session=session)["error"] == "close_outcome_unknown"
         assert not host.call("read", session=session)["reply"]["closed"]
         accepted = host.call("close", session=session)
@@ -156,6 +166,7 @@ def test_oversized_page_keeps_cursor_and_more_pages_need_read(monkeypatch):
     host.sessions["session"] = conversation
     assert host.call("read", session="session")["error"] == "response_too_large"
     assert conversation.cursor == "before"
+    assert host.call("close", session="session")["error"] == "response_pending"
     assert host.call("send", session="session", text="next")["error"] == "response_unavailable"
     Page.events = [{"text": "small"}]
     assert host.call("read", session="session")["needs_read"] is True

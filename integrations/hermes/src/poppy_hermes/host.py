@@ -101,7 +101,11 @@ class Host:
                     await conversation.__aexit__(None, None, None)
                     return {"success": True}
                 if action == "close":
+                    if getattr(conversation, "output_pending", False) or getattr(conversation, "needs_read", True):
+                        return {"success": False, "error": "response_pending", "session": handle,
+                                "message": "Read all pending responses until the company is no longer working before closing."}
                     await conversation.close(request_id=conversation.uncertain_close_id)
+                    conversation.needs_read = True
                     return {"success": True, "session": handle, "close_accepted": True, "needs_read": True}
                 previous_cursor = conversation.cursor
                 if action == "send":
@@ -129,6 +133,7 @@ class Host:
                 conversation.output_pending = True
                 return {"success": False, "error": "response_too_large", "session": handle}
             conversation.output_pending = False
+            conversation.needs_read = payload["needs_read"]
             return payload
         except CloseOutcomeUnknown:
             return {"success": False, "error": "close_outcome_unknown", "session": handle,
