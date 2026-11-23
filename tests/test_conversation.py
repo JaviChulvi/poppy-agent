@@ -185,6 +185,76 @@ def test_external_conversation_endpoint_is_rejected(monkeypatch):
     assert not requests
 
 
+@pytest.mark.parametrize('allowed', [True, False])
+def test_external_endpoint_requires_host_authorization(monkeypatch, allowed):
+    import poppy_agent
+    from poppy_agent import DiscoveryError
+    from poppy_agent.conversation import Signer
+
+    requests, decisions = [], []
+    async def handler(request):
+        requests.append(request)
+        return httpx.Response(201, json=_page())
+    _install_company(monkeypatch, handler, endpoint='https://api.example.net/conversations')
+    async def safe_url(url):
+        assert url == 'https://api.example.net/conversations'
+    monkeypatch.setattr(poppy_agent, '_assert_safe_url', safe_url)
+    def authorize(url):
+        decisions.append(url)
+        return allowed
+    async def exercise():
+        conversation = SignedOutConversation('example.com', client_id='https://agent.example/client.json',
+            pairwise_user_id='user-1', signer=Signer(ec.generate_private_key(ec.SECP256R1()), 'key'),
+            authorize_destination=authorize)
+        if allowed:
+            async with conversation:
+                await conversation.send('hello', wait=0)
+        else:
+            with pytest.raises(DiscoveryError):
+                async with conversation:
+                    pass
+    asyncio.run(exercise())
+    assert decisions == ['https://api.example.net/conversations']
+    assert len(requests) == (1 if allowed else 0)
+    if requests:
+        import base64
+        assert requests[0].url.host == 'api.example.net'
+        payload = requests[0].headers['poppy-session'].split('.')[1]
+        claims = json.loads(base64.urlsafe_b64decode(payload + '=' * (-len(payload) % 4)))
+        assert claims['htu'] == 'https://api.example.net/conversations'
+        assert claims['aud'] == 'https://example.com'
+
+
+def test_redirected_company_requires_authorization(monkeypatch):
+    import poppy_agent
+    from poppy_agent import DiscoveryError
+    from types import SimpleNamespace
+    from poppy_agent.conversation import Signer
+
+    async def discover(_domain):
+        return SimpleNamespace(identifier='https://example.com', protocol_version='1.0',
+            source_url='https://example.com/.well-known/poppy.json', document={
+                'organization': {'name': 'Example', 'domain': 'example.com'},
+                'agent': {'protocols': [{'type': 'poppy', 'endpoint': 'https://example.com/conversations'}]}})
+    monkeypatch.setattr(poppy_agent, 'discover_async', discover)
+    decisions = []
+    def make(authorize=None):
+        return SignedOutConversation('www.example.com', client_id='https://agent.example/client.json',
+            pairwise_user_id='user-1', signer=Signer(ec.generate_private_key(ec.SECP256R1()), 'key'),
+            authorize_destination=authorize)
+    async def exercise():
+        with pytest.raises(ValueError):
+            async with make():
+                pass
+        with pytest.raises(DiscoveryError):
+            async with make(lambda _url: False):
+                pass
+        async with make(lambda url: decisions.append(url) or True):
+            pass
+    asyncio.run(exercise())
+    assert decisions == ['https://example.com/.well-known/poppy.json']
+
+
 def test_invalid_response_after_send_is_unknown_and_bad_page_keeps_cursor(monkeypatch):
     from poppy_agent.conversation import OutcomeUnknown, ProtocolError
     key = ec.generate_private_key(ec.SECP256R1())

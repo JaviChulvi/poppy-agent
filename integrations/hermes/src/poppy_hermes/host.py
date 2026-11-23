@@ -8,6 +8,7 @@ import sqlite3
 import stat
 import threading
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
@@ -84,8 +85,16 @@ class Host:
                     os.close(descriptor)
                 async def pairwise(issuer):
                     return _pairwise_user_id(db, user_id, issuer)
+                allowed_hosts = set()
+                for entry in os.environ.get("POPPY_CONVERSATION_DESTINATIONS", "").split(","):
+                    company, separator, destination = entry.strip().lower().partition("=")
+                    if separator and company.rstrip(".") == domain.lower().rstrip(".") and destination:
+                        allowed_hosts.add(destination.rstrip("."))
+                def authorize_destination(url):
+                    return urlsplit(url).hostname.lower().rstrip(".") in allowed_hosts
                 conversation = SignedOutConversation(domain, client_id=client_id, pairwise_user_id=pairwise,
-                                                     signer=signer, tenant_id="hermes")
+                                                     signer=signer, tenant_id="hermes",
+                                                     authorize_destination=authorize_destination if allowed_hosts else None)
                 await conversation.__aenter__()
                 handle = secrets.token_urlsafe(24)
                 self.sessions[handle] = conversation
