@@ -11,7 +11,7 @@ from pathlib import Path
 
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
-from .conversation import OutcomeUnknown, ProtocolError, RetryLater, Signer, SignedOutConversation
+from poppy_agent.conversation import OutcomeUnknown, ProtocolError, RetryLater, Signer, SignedOutConversation
 
 
 def _pairwise_user_id(path, user_id, issuer):
