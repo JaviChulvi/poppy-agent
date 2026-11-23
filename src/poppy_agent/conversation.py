@@ -172,6 +172,15 @@ class SignedOutConversation:
         await self.http.aclose()
 
     async def _request(self, method, path, *, params, body=None):
+        try:
+            return await self._request_once(method, path, params=params, body=body)
+        except ProtocolError as exc:
+            if (exc.status_code, exc.code) != (400, "session_ended"):
+                raise
+        self.sid = secrets.token_urlsafe(24)
+        return await self._request_once(method, path, params=params, body=body)
+
+    async def _request_once(self, method, path, *, params, body=None):
         from . import _assert_safe_url
         delay = self._retry_after - time.monotonic()
         if delay > 0:
