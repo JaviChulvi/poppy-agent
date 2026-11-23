@@ -53,6 +53,30 @@ def _conversation(key):
                                  pairwise_user_id='user-1', signer=Signer(key, 'identity-key'))
 
 
+@pytest.mark.parametrize('role,author_type,expected_role,expected_author', [
+    ('future_role', 'future_author', 'company', 'agent'),
+    ('company', 'human', 'company', 'human'),
+    ('user', 'agent', 'user', 'agent'),
+])
+def test_message_roles_and_authors_use_conservative_fallbacks(monkeypatch, role, author_type, expected_role, expected_author):
+    event = {'id': 'evt_1', 'type': 'message', 'created_at': '2026-01-01T00:00:00Z',
+             'message': {'id': 'msg_1', 'role': role, 'author': {'type': author_type}, 'text': 'Hello'}}
+
+    async def handler(request):
+        return httpx.Response(201, json=_page(cursor='evt_1', events=[event]))
+
+    _install_company(monkeypatch, handler)
+
+    async def exercise():
+        async with _conversation(ec.generate_private_key(ec.SECP256R1())) as conversation:
+            response = await conversation.send('Hello', wait=0)
+            message = response.events[0]['message']
+            assert message['role'] == expected_role
+            assert message['author']['type'] == expected_author
+
+    asyncio.run(exercise())
+
+
 def test_signed_requests_have_independently_verifiable_delegation_and_session(monkeypatch):
     import base64
     import time
