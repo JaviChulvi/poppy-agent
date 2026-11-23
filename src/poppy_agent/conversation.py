@@ -172,6 +172,15 @@ class SignedOutConversation:
         await self.http.aclose()
 
     async def _request(self, method, path, *, params, body=None):
+        try:
+            return await self._request_once(method, path, params=params, body=body)
+        except ProtocolError as exc:
+            if (exc.status_code, exc.code) != (400, "session_ended"):
+                raise
+        self.sid = secrets.token_urlsafe(24)
+        return await self._request_once(method, path, params=params, body=body)
+
+    async def _request_once(self, method, path, *, params, body=None):
         from . import _assert_safe_url
         delay = self._retry_after - time.monotonic()
         if delay > 0:
@@ -257,9 +266,14 @@ class SignedOutConversation:
             if event_type == "message":
                 message = event["message"]
                 if (not isinstance(message, dict) or not isinstance(message.get("id"), str)
-                        or not _ID.fullmatch(message["id"]) or message.get("role") not in ("user", "company")
-                        or not isinstance(message.get("author"), dict)):
+                        or not _ID.fullmatch(message["id"]) or not isinstance(message.get("role"), str)
+                        or not isinstance(message.get("author"), dict)
+                        or not isinstance(message["author"].get("type"), str)):
                     raise ProtocolError("Invalid message event")
+                if message["role"] not in ("user", "company"):
+                    message["role"] = "company"
+                if message["author"]["type"] not in ("agent", "human"):
+                    message["author"]["type"] = "agent"
             if event_type == "state" and (not isinstance(event["handoff"], str)
                     or not isinstance(event["responder"], str) or not isinstance(event["closed"], bool)):
                 raise ProtocolError("Invalid state event")
