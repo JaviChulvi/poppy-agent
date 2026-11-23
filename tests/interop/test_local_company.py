@@ -171,7 +171,9 @@ def test_signed_out_conversation_over_tls(monkeypatch, tmp_path, wait):
             await server.wait_closed()
         assert not errors
         assert len(requests) == 4
-        assert requests[2][2]['message']['as_of_cursor'] == 'cur_1'
+        assert requests[0][2] == {'id': 'message_1', 'message': {'author': {'type': 'agent'}, 'text': 'Hello'}}
+        assert requests[2][2] == {'id': 'message_2', 'message': {'author': {'type': 'agent'},
+                                                              'text': 'Follow up', 'as_of_cursor': 'cur_1'}}
         assert len({r[3]['jti'] for r in requests}) == 4
         assert len({r[3]['sid'] for r in requests}) == 1
 
