@@ -19,6 +19,13 @@ from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 
 _ID = re.compile(r"^[A-Za-z0-9_-]{1,256}$")
+_POST_REJECTIONS = {
+    (400, "invalid_session"), (400, "session_ended"),
+    (400, "version_unsupported"), (400, "invalid_request"),
+    (403, "extension_required"), (404, "conversation_not_found"),
+    (409, "conversation_closed"), (409, "direct_conversation_open"),
+    (409, "request_id_conflict"), (409, "version_mismatch"),
+}
 
 
 def _b64(value):
@@ -85,6 +92,13 @@ class OutcomeUnknown(Exception):
         self.message_id = message_id
 
 
+class CloseOutcomeUnknown(Exception):
+    """A close may have reached the company; retry with the same request ID."""
+    def __init__(self, request_id):
+        super().__init__("The close outcome is unknown; retry with the same request_id")
+        self.request_id = request_id
+
+
 class ProtocolError(Exception):
     def __init__(self, message, *, status_code=None, code="protocol_error"):
         super().__init__(message)
@@ -102,7 +116,7 @@ class RetryLater(ProtocolError):
 class Response:
     def __init__(self, data):
         self._data = data
-        for key in ("conversation_id", "cursor", "events", "working", "has_more"):
+        for key in ("conversation_id", "cursor", "events", "working", "has_more", "closed"):
             if key in data:
                 setattr(self, key, data[key])
 
@@ -117,6 +131,8 @@ class SignedOutConversation:
         self.pairwise_user_id, self.signer = pairwise_user_id, signer
         self._lock = asyncio.Lock()
         self.conversation_id = self.cursor = self.uncertain_message_id = None
+        self.uncertain_close_id = None
+        self._close_accepted = False
         self.uncertain_text = self.uncertain_cursor = self.uncertain_wait = None
         self._seen_events = set()
         self._pending_events = None
@@ -205,6 +221,8 @@ class SignedOutConversation:
             raise ProtocolError("Invalid conversation response")
         if self.conversation_id and data["conversation_id"] != self.conversation_id:
             raise ProtocolError("Conversation ID changed")
+        if method == "POST" and "wait" not in params:
+            return Response(data)
         if "cursor" in data and data["cursor"] is not None and (not isinstance(data["cursor"], str) or not _ID.fullmatch(data["cursor"])):
             raise ProtocolError("Invalid event cursor")
         if (not isinstance(data.get("events"), list)
@@ -277,6 +295,10 @@ class SignedOutConversation:
 
     async def send(self, text, *, wait=10, message_id=None):
         async with self._lock:
+            if self.uncertain_close_id:
+                raise CloseOutcomeUnknown(self.uncertain_close_id)
+            if self._close_accepted:
+                raise ValueError("Close was accepted; no further messages can be sent")
             self._commit_events()
             if not isinstance(wait, int) or isinstance(wait, bool) or not 0 <= wait <= 10:
                 raise ValueError("wait must be between 0 and 10 seconds")
@@ -302,13 +324,7 @@ class SignedOutConversation:
             except BaseException as exc:
                 if isinstance(exc, RetryLater):
                     raise
-                if isinstance(exc, ProtocolError) and (exc.status_code, exc.code) in {
-                    (400, "invalid_session"), (400, "session_ended"),
-                    (400, "version_unsupported"), (400, "invalid_request"),
-                    (403, "extension_required"), (404, "conversation_not_found"),
-                    (409, "conversation_closed"), (409, "direct_conversation_open"),
-                    (409, "request_id_conflict"), (409, "version_mismatch"),
-                }:
+                if isinstance(exc, ProtocolError) and (exc.status_code, exc.code) in _POST_REJECTIONS:
                     raise
                 self.uncertain_message_id, self.uncertain_text = message_id, text
                 self.uncertain_cursor, self.uncertain_wait = request_cursor, wait
@@ -321,6 +337,36 @@ class SignedOutConversation:
                 self.cursor = getattr(response, "cursor", None) or self.cursor
             if self._pending_events is not None:
                 self._pending_events = (self.cursor, self._pending_events[1])
+            return response
+
+    async def close(self, *, request_id=None):
+        """Request remote closure. Read until working is false first if needed."""
+        async with self._lock:
+            if self.conversation_id is None:
+                raise ValueError("Start the conversation before closing it")
+            if self.uncertain_message_id:
+                raise OutcomeUnknown(self.uncertain_message_id)
+            if self.uncertain_close_id and request_id != self.uncertain_close_id:
+                raise CloseOutcomeUnknown(self.uncertain_close_id)
+            request_id = request_id or secrets.token_urlsafe(24)
+            if not isinstance(request_id, str) or not _ID.fullmatch(request_id):
+                raise ValueError("Invalid request ID")
+            try:
+                response = await self._request("POST", "/" + self.conversation_id + "/close",
+                                               params={}, body={"id": request_id})
+            except BaseException as exc:
+                if isinstance(exc, RetryLater):
+                    raise
+                if isinstance(exc, ProtocolError) and (exc.status_code, exc.code) in _POST_REJECTIONS - {
+                    (409, "conversation_closed"), (409, "direct_conversation_open")
+                }:
+                    raise
+                self.uncertain_close_id = request_id
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                raise CloseOutcomeUnknown(request_id) from exc
+            self.uncertain_close_id = None
+            self._close_accepted = True
             return response
 
     async def read_events(self, *, wait=10):

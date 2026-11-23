@@ -491,3 +491,89 @@ def test_post_definitive_protocol_rejections(monkeypatch, status, code):
             assert exc.value.code == code
             assert conversation.uncertain_message_id is None
     asyncio.run(exercise())
+
+
+def test_close_retries_same_request_after_lost_response_and_keeps_reads(monkeypatch):
+    from poppy_agent.conversation import CloseOutcomeUnknown
+    key = ec.generate_private_key(ec.SECP256R1())
+    closes = []
+
+    async def handler(request):
+        if request.url.path.endswith('/close'):
+            closes.append((str(request.url), request.content))
+            if len(closes) == 1:
+                raise httpx.ReadTimeout('lost response', request=request)
+            return httpx.Response(202, json={'conversation_id': 'cnv'})
+        if request.method == 'GET':
+            return httpx.Response(200, json=_page(cursor='after'))
+        return httpx.Response(201, json=_page(cursor='before'))
+
+    _install_company(monkeypatch, handler)
+    async def exercise():
+        async with _conversation(key) as conversation:
+            await conversation.send('start', wait=0)
+            with pytest.raises(CloseOutcomeUnknown) as error:
+                await conversation.close(request_id='close_1')
+            assert error.value.request_id == conversation.uncertain_close_id == 'close_1'
+            with pytest.raises(CloseOutcomeUnknown):
+                await conversation.send('follow', wait=0)
+            with pytest.raises(CloseOutcomeUnknown):
+                await conversation.close(request_id='different')
+            await conversation.read_events(wait=0)
+            receipt = await conversation.close(request_id='close_1')
+            assert receipt.conversation_id == 'cnv'
+            assert conversation.uncertain_close_id is None
+            assert conversation.cursor == 'after'
+            with pytest.raises(ValueError):
+                await conversation.send('too late', wait=0)
+            page = await conversation.read_events(wait=0)
+            assert page.closed is False
+    asyncio.run(exercise())
+    assert closes == [('https://example.com/conversations/cnv/close', b'{"id":"close_1"}')] * 2
+
+
+def test_cancelled_close_retains_request_id(monkeypatch):
+    key = ec.generate_private_key(ec.SECP256R1())
+    dispatched = asyncio.Event()
+    async def handler(request):
+        if request.url.path.endswith('/close'):
+            dispatched.set()
+            await asyncio.Event().wait()
+        return httpx.Response(201, json=_page())
+    _install_company(monkeypatch, handler)
+    async def exercise():
+        async with _conversation(key) as conversation:
+            await conversation.send('start', wait=0)
+            task = asyncio.create_task(conversation.close(request_id='close_1'))
+            await dispatched.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert conversation.uncertain_close_id == 'close_1'
+    asyncio.run(exercise())
+
+
+def test_close_rejection_and_unresolved_send(monkeypatch):
+    from poppy_agent.conversation import OutcomeUnknown, ProtocolError
+    key = ec.generate_private_key(ec.SECP256R1())
+    async def handler(request):
+        if request.url.path.endswith('/close'):
+            return httpx.Response(404, json={'error': 'conversation_not_found'})
+        if request.url.path.endswith('/messages'):
+            raise httpx.ReadTimeout('lost response', request=request)
+        return httpx.Response(201, json=_page())
+    _install_company(monkeypatch, handler)
+    async def exercise():
+        async with _conversation(key) as conversation:
+            with pytest.raises(ValueError):
+                await conversation.close()
+            await conversation.send('start', wait=0)
+            with pytest.raises(ProtocolError) as error:
+                await conversation.close(request_id='close_1')
+            assert error.value.code == 'conversation_not_found'
+            assert conversation.uncertain_close_id is None
+            with pytest.raises(OutcomeUnknown):
+                await conversation.send('follow', wait=0, message_id='msg_1')
+            with pytest.raises(OutcomeUnknown):
+                await conversation.close(request_id='close_2')
+    asyncio.run(exercise())
