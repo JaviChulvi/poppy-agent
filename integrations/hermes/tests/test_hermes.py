@@ -66,9 +66,74 @@ def test_hermes_session_can_read_after_receipt_and_freezes_after_unknown(monkeyp
     assert host.call("send", session=session, text="uncertain")["error"] == "outcome_unknown"
     assert host.call("send", session=session, text="again")["error"] == "outcome_unknown"
     assert host.call("read", session=session)["reply"]["events"]
-    assert host.call("close", session=session)["success"]
+    assert host.call("discard", session=session)["success"]
     host.loop.call_soon_threadsafe(host.loop.stop)
     host.thread.join()
+
+
+def test_remote_close_unknown_can_be_retried_and_read(monkeypatch, tmp_path):
+    import httpx
+    from cryptography.hazmat.primitives import serialization
+    from types import SimpleNamespace
+    import poppy_agent
+    import poppy_hermes.host as hermes
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    key_path = tmp_path / "key.pem"
+    key_path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    for name, value in {"POPPY_SINGLE_USER": "1", "POPPY_CLIENT_ID": "https://agent.example/agent.json",
+                        "POPPY_KEY_PATH": str(key_path), "POPPY_KEY_ID": "key", "POPPY_USER_ID": "local-user",
+                        "POPPY_STATE_DIR": str(tmp_path / "state")}.items():
+        monkeypatch.setenv(name, value)
+    closes = []
+    reads = []
+    page = {"conversation_id": "cnv", "cursor": None, "events": [], "has_more": False,
+            "working": False, "closed": False, "handoff": "none", "responder": "agent"}
+
+    async def handler(request):
+        if request.url.path.endswith("/close"):
+            closes.append(request.content)
+            if len(closes) == 1:
+                raise httpx.ReadTimeout("lost response", request=request)
+            return httpx.Response(202, json={"conversation_id": "cnv"})
+        if request.method == "GET":
+            reads.append(True)
+            return httpx.Response(200, json={**page, "working": len(reads) == 1,
+                                            "has_more": len(reads) == 2, "closed": len(closes) > 1})
+        return httpx.Response(201, json={**page, "working": True})
+
+    async def discover(domain):
+        return SimpleNamespace(identifier="https://example.com", protocol_version="1.0", document={
+            "organization": {"domain": "example.com"},
+            "agent": {"protocols": [{"type": "poppy", "endpoint": "https://example.com/conversations"}]}})
+
+    async def safe_url(url):
+        pass
+
+    monkeypatch.setattr(poppy_agent, "discover_async", discover)
+    monkeypatch.setattr(poppy_agent, "_assert_safe_url", safe_url)
+    monkeypatch.setattr(poppy_agent, "_safe_client", lambda **kwargs: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    host = hermes.Host()
+    try:
+        session = host.call("start", domain="example.com", text="hello")["session"]
+        assert host.call("close", session=session)["error"] == "response_pending"
+        assert host.call("read", session=session)["needs_read"]
+        assert host.call("close", session=session)["error"] == "response_pending"
+        assert host.call("read", session=session)["needs_read"]
+        assert host.call("close", session=session)["error"] == "response_pending"
+        assert not host.call("read", session=session)["needs_read"]
+        assert not closes
+        assert host.call("close", session=session)["error"] == "close_outcome_unknown"
+        assert not host.call("read", session=session)["reply"]["closed"]
+        accepted = host.call("close", session=session)
+        assert accepted["close_accepted"] and accepted["needs_read"]
+        assert closes[0] == closes[1]
+        assert host.call("read", session=session)["reply"]["closed"]
+        assert host.call("discard", session=session)["success"]
+        assert host.call("read", session=session)["error"] == "unknown_session"
+    finally:
+        host.loop.call_soon_threadsafe(host.loop.stop)
+        host.thread.join()
 
 
 def test_hermes_fails_closed_without_single_user(monkeypatch):
@@ -101,6 +166,7 @@ def test_oversized_page_keeps_cursor_and_more_pages_need_read(monkeypatch):
     host.sessions["session"] = conversation
     assert host.call("read", session="session")["error"] == "response_too_large"
     assert conversation.cursor == "before"
+    assert host.call("close", session="session")["error"] == "response_pending"
     assert host.call("send", session="session", text="next")["error"] == "response_unavailable"
     Page.events = [{"text": "small"}]
     assert host.call("read", session="session")["needs_read"] is True
