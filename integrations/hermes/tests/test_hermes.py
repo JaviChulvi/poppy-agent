@@ -338,9 +338,10 @@ def test_hermes_discovery_reports_protocol_and_api_types(monkeypatch):
     ctx = Context()
     module.register(ctx)
     monkeypatch.setattr(module, "discover", lambda domain: SimpleNamespace(
-        organization={"name": "Example", "domain": "example.com"}, source_url="https://example.com/.well-known/poppy.json", protocol_version="0.4",
+        organization={"name": "Example", "domain": "example.com"}, source_url="https://example.com/.well-known/poppy.json", document_source_url="https://example.com/poppy/0.4.json", protocol_version="0.4",
         interfaces={"agent": {"protocols": [{"type": "ucp"}]}, "apis": [{"type": "mcp"}], "web": {"disabled": True}}))
     data = json.loads(ctx.tools["poppy_discover"]["handler"]({"domain": "example.com"}))
+    assert data["document_source_url"] == "https://example.com/poppy/0.4.json"
     assert data["interfaces"] == {"conversation_protocols": ["ucp"], "api_types": ["mcp"], "web_advertised": True, "web_disabled": True}
 
 
@@ -382,3 +383,74 @@ def test_hermes_search_returns_bounded_complete_results(monkeypatch):
     assert result["success"] and result["truncated"]
     assert [item["domain"] for item in result["results"]] == ["first.example"]
     assert result["next_offset"] == 1
+
+
+def test_search_discover_and_converse_with_local_fixtures(monkeypatch, tmp_path):
+    """Exercise the registered tools and SDK without a model or external services."""
+    import httpx
+    from cryptography.hazmat.primitives import serialization
+    import poppy_agent
+    from poppy_agent.search import search
+    import poppy_hermes as plugin
+    import poppy_hermes.host as hermes
+
+    class Context:
+        def __init__(self):
+            self.tools = {}
+        def register_tool(self, **kwargs):
+            self.tools[kwargs['name']] = kwargs['handler']
+
+    context = Context()
+    plugin.register(context)
+    key = ec.generate_private_key(ec.SECP256R1())
+    key_path = tmp_path / 'key.pem'
+    key_path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                           serialization.NoEncryption()))
+    for name, value in {'POPPY_SEARCH_URL': 'http://localhost', 'POPPY_SINGLE_USER': '1',
+                        'POPPY_CLIENT_ID': 'https://agent.example/agent.json', 'POPPY_KEY_PATH': str(key_path),
+                        'POPPY_KEY_ID': 'key', 'POPPY_USER_ID': 'local',
+                        'POPPY_STATE_DIR': str(tmp_path / 'state')}.items():
+        monkeypatch.setenv(name, value)
+
+    def index(request):
+        assert request.url.path == '/search' and request.url.params['q'] == 'coffee'
+        return httpx.Response(200, json={'results': [{'domain': 'company.example', 'name': 'Coffee Co'}]})
+    monkeypatch.setattr(plugin, 'search', lambda query, **kw: search(query, transport=httpx.MockTransport(index), **kw))
+
+    async def company(request):
+        if request.url.path == '/.well-known/poppy.json':
+            return httpx.Response(200, json={'protocol_version': '1.0',
+                'organization': {'name': 'Coffee Co', 'domain': 'company.example'},
+                'agent': {'protocols': [{'type': 'poppy', 'endpoint': 'https://company.example/conversations'}]}})
+        if request.url.path == '/.well-known/oauth-protected-resource':
+            return httpx.Response(404)
+        assert request.method == 'POST' and request.url.path == '/conversations'
+        assert json.loads(request.content)['message']['text'] == 'Where are your beans from?'
+        return httpx.Response(201, json={'conversation_id': 'cnv_1', 'cursor': 'cur_1',
+            'events': [{'id': 'evt_1', 'type': 'message', 'created_at': '2026-01-01T00:00:00Z',
+                        'message': {'id': 'msg_1', 'role': 'company', 'author': {'type': 'agent'},
+                                    'text': 'Our beans come from Colombia.',
+                                    'source_url': 'https://company.example/beans'}}],
+            'has_more': False, 'working': False, 'closed': False, 'handoff': 'none', 'responder': 'agent'})
+    async def safe_url(url):
+        pass
+    monkeypatch.setattr(poppy_agent, '_assert_safe_url', safe_url)
+    monkeypatch.setattr(poppy_agent, '_safe_client', lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(company)))
+    host = hermes.Host()
+    monkeypatch.setattr(plugin, 'converse', host.call)
+    call = lambda name, params: json.loads(context.tools[name](params))
+    try:
+        result = call('poppy_search', {'query': 'coffee'})
+        domain = result['results'][0]['domain']
+        discovered = call('poppy_discover', {'domain': domain})
+        assert discovered['domain'] == domain
+        assert discovered['document_source_url'] == 'https://company.example/.well-known/poppy.json'
+        reply = call('poppy_conversation', {'action': 'start', 'domain': domain, 'text': 'Where are your beans from?'})
+        assert reply['success'] and not reply['needs_read']
+        message = reply['reply']['events'][0]['message']
+        assert message['text'] == 'Our beans come from Colombia.'
+        assert message['source_url'] == 'https://company.example/beans'
+        assert call('poppy_conversation', {'action': 'discard', 'session': reply['session']})['success']
+    finally:
+        host.loop.call_soon_threadsafe(host.loop.stop)
+        host.thread.join()

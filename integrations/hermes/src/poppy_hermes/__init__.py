@@ -24,6 +24,7 @@ def register(ctx):
                                "name": name[:200] if isinstance(name, str) else None,
                                "protocol_version": result.protocol_version[:40],
                                "source_url": result.source_url,
+                               "document_source_url": result.document_source_url,
                                "interfaces": {"conversation_protocols": types(protocols), "api_types": types(apis),
                                               "web_advertised": isinstance(web, dict),
                                               "web_disabled": isinstance(web, dict) and web.get("disabled") is True}}, ensure_ascii=True)
