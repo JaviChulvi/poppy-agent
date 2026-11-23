@@ -126,9 +126,10 @@ class Response:
 
 class SignedOutConversation:
     """One in-memory Session. The host supplies a published identity and pairwise ID."""
-    def __init__(self, domain, *, client_id, pairwise_user_id, signer, tenant_id="poppy-agent"):
+    def __init__(self, domain, *, client_id, pairwise_user_id, signer, tenant_id="poppy-agent", authorize_destination=None):
         self.domain, self.client_id = domain, client_id
         self.pairwise_user_id, self.signer = pairwise_user_id, signer
+        self.authorize_destination = authorize_destination
         self._lock = asyncio.Lock()
         self.conversation_id = self.cursor = self.uncertain_message_id = None
         self.uncertain_close_id = None
@@ -140,20 +141,27 @@ class SignedOutConversation:
 
     async def __aenter__(self):
         # Discovery and transport are shared with the public discovery entry point.
-        from . import discover_async, _safe_client
+        from . import discover_async, _safe_client, _authorize_url
         company = await discover_async(self.domain)
         document = company.document
         self.http = _safe_client()
         try:
-            if document["organization"]["domain"].lower().rstrip(".") != self.domain.lower().rstrip("."):
-                raise ValueError("Company discovery redirected to a different domain")
+            company_host = document["organization"]["domain"].lower().rstrip(".")
+            if company_host != self.domain.lower().rstrip("."):
+                if self.authorize_destination is None:
+                    raise ValueError("Company discovery redirected to a different domain")
+                await _authorize_url(company.source_url, self.authorize_destination)
             protocol = next((p for p in document.get("agent", {}).get("protocols", []) if p.get("type") == "poppy"), None)
             if not protocol or protocol.get("access") == "signed_in":
                 raise ValueError("Company does not advertise a signed-out Poppy conversation")
             self.endpoint = protocol["endpoint"]
             target = urlsplit(self.endpoint)
-            if target.scheme != "https" or target.hostname != self.domain.lower().rstrip(".") or target.port not in (None, 443) or target.username or target.password or target.query or target.fragment:
+            if target.scheme != "https" or not target.hostname or target.port not in (None, 443) or target.username or target.password or target.query or target.fragment:
                 raise ValueError("Conversation endpoint is not on the company domain")
+            if target.hostname != company_host:
+                if self.authorize_destination is None:
+                    raise ValueError("Conversation endpoint is not on the company domain")
+                await _authorize_url(self.endpoint, self.authorize_destination)
             self.issuer = company.identifier
             if not company.protocol_version.startswith("1."):
                 raise ValueError("Signed-out conversations require Poppy 1.x")

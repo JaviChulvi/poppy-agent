@@ -145,6 +145,51 @@ def test_hermes_fails_closed_without_single_user(monkeypatch):
     host.thread.join()
 
 
+def test_hermes_destination_policy_comes_from_operator_environment(monkeypatch, tmp_path):
+    from cryptography.hazmat.primitives import serialization
+    import poppy_hermes.host as hermes
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    key_path = tmp_path / 'key.pem'
+    key_path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                          serialization.NoEncryption()))
+    for name, value in {'POPPY_SINGLE_USER': '1', 'POPPY_CLIENT_ID': 'https://agent.example/client.json',
+                        'POPPY_KEY_PATH': str(key_path), 'POPPY_KEY_ID': 'key', 'POPPY_USER_ID': 'user',
+                        'POPPY_STATE_DIR': str(tmp_path / 'state'),
+                        'POPPY_CONVERSATION_DESTINATIONS': 'example.com=api.example.net'}.items():
+        monkeypatch.setenv(name, value)
+    policies = []
+    class Conversation:
+        cursor = None
+        def __init__(self, *args, **kwargs):
+            policies.append(kwargs['authorize_destination'])
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *args):
+            pass
+        async def send(self, text, **kwargs):
+            class Reply:
+                events, working, has_more = [], False, False
+                def model_dump(self, **kwargs):
+                    return {'events': []}
+            return Reply()
+    monkeypatch.setattr(hermes, 'SignedOutConversation', Conversation)
+    host = hermes.Host()
+    try:
+        assert host.call('start', domain='example.com', text='hello')['success']
+        assert policies[0]('https://api.example.net/conversations') is True
+        assert policies[0]('https://api.example.net.evil.test/conversations') is False
+        monkeypatch.setenv('POPPY_CONVERSATION_DESTINATIONS', 'other.example=api.example.net')
+        assert host.call('start', domain='example.com', text='hello')['success']
+        assert policies[1] is None
+        monkeypatch.delenv('POPPY_CONVERSATION_DESTINATIONS')
+        assert host.call('start', domain='example.com', text='hello')['success']
+        assert policies[2] is None
+    finally:
+        host.loop.call_soon_threadsafe(host.loop.stop)
+        host.thread.join()
+
+
 def test_oversized_page_keeps_cursor_and_more_pages_need_read(monkeypatch):
     import poppy_hermes.host as hermes
     for name in ("POPPY_CLIENT_ID", "POPPY_KEY_PATH", "POPPY_KEY_ID", "POPPY_USER_ID", "POPPY_SINGLE_USER"):
