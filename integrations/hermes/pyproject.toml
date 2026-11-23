@@ -4,10 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "poppy-hermes"
-version = "0.1.1"
+version = "0.1.2"
 description = "Hermes integration for the Poppy Python SDK"
 requires-python = ">=3.10"
-dependencies = ["poppy-agent>=0.1.1,<0.2"]
+dependencies = ["poppy-agent>=0.1.2,<0.2"]
 
 [project.entry-points."hermes_agent.plugins"]
 poppy = "poppy_hermes:register"
