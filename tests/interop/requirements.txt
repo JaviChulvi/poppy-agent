@@ -1,0 +1,3 @@
+pytest
+uvicorn
+personal-agent-protocol @ git+https://github.com/datalayer/personal-agent-protocol.git@f1e10263d81d5764d962b429d2873da0ff51244c
