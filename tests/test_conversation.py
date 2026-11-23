@@ -8,124 +8,6 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from poppy_agent.conversation import SignedOutConversation
 
 
-def test_hermes_session_can_read_after_receipt_and_freezes_after_unknown(monkeypatch, tmp_path):
-    from cryptography.hazmat.primitives import serialization
-    from poppy_agent import hermes
-    from poppy_agent.conversation import OutcomeUnknown
-    key = ec.generate_private_key(ec.SECP256R1())
-    key_path = tmp_path / "key.pem"
-    key_path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
-    state = tmp_path / "state"
-    for name, value in {"POPPY_SINGLE_USER": "1", "POPPY_CLIENT_ID": "https://agent.example/agent.json",
-                        "POPPY_KEY_PATH": str(key_path), "POPPY_KEY_ID": "key", "POPPY_USER_ID": "local-user",
-                        "POPPY_STATE_DIR": str(state)}.items():
-        monkeypatch.setenv(name, value)
-    class Receipt:
-        working = False
-        def model_dump(self, **kwargs):
-            return {"working": False}
-    class Page:
-        events = [{"message": "answer"}]
-        def model_dump(self, **kwargs):
-            return {"events": self.events}
-    class Conversation:
-        conversation_id = None
-        cursor = None
-        uncertain_message_id = None
-        def __init__(self, *args, **kwargs):
-            pass
-        async def __aenter__(self):
-            return self
-        async def __aexit__(self, *args):
-            pass
-        async def send(self, text, **kwargs):
-            if text == "uncertain":
-                self.uncertain_message_id = "msg-1"
-                raise OutcomeUnknown("msg-1")
-            self.conversation_id = "conversation"
-            return Receipt()
-        async def read_events(self, **kwargs):
-            return Page()
-    monkeypatch.setattr(hermes, "SignedOutConversation", Conversation)
-    host = hermes.Host()
-    started = host.call("start", domain="company.example", text="hello")
-    assert started["success"] and started["needs_read"]
-    session = started["session"]
-    assert host.call("read", session=session)["reply"]["events"]
-    assert host.call("send", session=session, text="uncertain")["error"] == "outcome_unknown"
-    assert host.call("send", session=session, text="again")["error"] == "outcome_unknown"
-    assert host.call("read", session=session)["reply"]["events"]
-    assert host.call("close", session=session)["success"]
-    host.loop.call_soon_threadsafe(host.loop.stop)
-    host.thread.join()
-
-
-def test_hermes_fails_closed_without_single_user(monkeypatch):
-    from poppy_agent import hermes
-    monkeypatch.delenv("POPPY_SINGLE_USER", raising=False)
-    host = hermes.Host()
-    assert host.call("start", domain="company.example", text="hello")["error"] == "identity_not_configured"
-    host.loop.call_soon_threadsafe(host.loop.stop)
-    host.thread.join()
-
-
-def test_oversized_page_keeps_cursor_and_more_pages_need_read(monkeypatch):
-    from poppy_agent import hermes
-    for name in ("POPPY_CLIENT_ID", "POPPY_KEY_PATH", "POPPY_KEY_ID", "POPPY_USER_ID", "POPPY_SINGLE_USER"):
-        monkeypatch.setenv(name, "1")
-    class Page:
-        events = [{"text": "x" * 17000}]
-        has_more = True
-        working = False
-        def model_dump(self, **kwargs):
-            return {"events": self.events}
-    class Conversation:
-        cursor = "before"
-        conversation_id = "conversation"
-        async def read_events(self, **kwargs):
-            self.cursor = "after"
-            return Page()
-    host = hermes.Host()
-    conversation = Conversation()
-    host.sessions["session"] = conversation
-    assert host.call("read", session="session")["error"] == "response_too_large"
-    assert conversation.cursor == "before"
-    assert host.call("send", session="session", text="next")["error"] == "response_unavailable"
-    Page.events = [{"text": "small"}]
-    assert host.call("read", session="session")["needs_read"] is True
-    assert conversation.output_pending is False
-    host.loop.call_soon_threadsafe(host.loop.stop)
-    host.thread.join()
-
-
-def test_hermes_serialization_failure_preserves_cursor_and_blocks_send(monkeypatch):
-    from poppy_agent import hermes
-    for name in ("POPPY_CLIENT_ID", "POPPY_KEY_PATH", "POPPY_KEY_ID", "POPPY_USER_ID", "POPPY_SINGLE_USER"):
-        monkeypatch.setenv(name, "1")
-    class Page:
-        events = []
-        def model_dump(self, **kwargs):
-            raise ValueError("untrusted detail")
-    class Conversation:
-        cursor = "before"
-        conversation_id = "conversation"
-        async def read_events(self, **kwargs):
-            self.cursor = "after"
-            return Page()
-    host = hermes.Host()
-    conversation = Conversation()
-    host.sessions["session"] = conversation
-    try:
-        result = host.call("read", session="session")
-        assert result["error"] == "response_unavailable" and "untrusted" not in str(result)
-        assert conversation.cursor == "before"
-        assert host.call("send", session="session", text="next")["error"] == "response_unavailable"
-    finally:
-        host.loop.call_soon_threadsafe(host.loop.stop)
-        host.thread.join()
-
-
-
 def _verify_es256(token, public_key):
     """Verify JOSE's raw ECDSA signature with cryptography, independently of the signer."""
     import base64
@@ -379,26 +261,6 @@ def test_concurrent_sends_start_one_conversation(monkeypatch):
     assert paths == ['/conversations', '/conversations/cnv/messages']
 
 
-def test_hermes_redacts_untrusted_protocol_error(monkeypatch):
-    from poppy_agent import hermes
-    from poppy_agent.conversation import ProtocolError
-    for name in ('POPPY_CLIENT_ID', 'POPPY_KEY_PATH', 'POPPY_KEY_ID', 'POPPY_USER_ID', 'POPPY_SINGLE_USER'):
-        monkeypatch.setenv(name, '1')
-    class Conversation:
-        cursor, conversation_id = None, 'cnv'
-        async def read_events(self, **kwargs):
-            raise ProtocolError('secret-content')
-    host = hermes.Host()
-    try:
-        host.sessions['session'] = Conversation()
-        result = host.call('read', session='session')
-        assert result['error'] == 'protocol_error'
-        assert 'secret-content' not in str(result)
-    finally:
-        host.loop.call_soon_threadsafe(host.loop.stop)
-        host.thread.join()
-
-
 def test_expired_cursor_restarts_and_deduplicates_previously_delivered_events(monkeypatch):
     key = ec.generate_private_key(ec.SECP256R1())
     event = {'id': 'evt_1', 'type': 'message', 'created_at': '2026-01-01T00:00:00Z',
@@ -532,28 +394,6 @@ def test_compressed_conversation_response_is_rejected(monkeypatch):
     asyncio.run(exercise())
 
 
-def test_hermes_reports_rate_limit_without_blocking(monkeypatch):
-    from poppy_agent import hermes
-    from poppy_agent.conversation import RetryLater
-
-    for name in ('POPPY_CLIENT_ID', 'POPPY_KEY_PATH', 'POPPY_KEY_ID', 'POPPY_USER_ID', 'POPPY_SINGLE_USER'):
-        monkeypatch.setenv(name, '1')
-
-    class Conversation:
-        conversation_id = 'cnv'
-        cursor = None
-        async def read_events(self, **kwargs):
-            raise RetryLater(30)
-
-    host = hermes.Host()
-    host.sessions['session'] = Conversation()
-    try:
-        reply = host.call('read', session='session')
-        assert reply['error'] == 'retry_later' and reply['retry_after'] == 30
-    finally:
-        host.loop.call_soon_threadsafe(host.loop.stop)
-        host.thread.join()
-
 @pytest.mark.parametrize('code', ['cursor_expired', 'invalid_cursor'])
 def test_post_cursor_error_keeps_message_outcome_unknown(monkeypatch, code):
     from poppy_agent.conversation import OutcomeUnknown
@@ -588,56 +428,6 @@ def test_cursor_recovery_with_null_cursor_does_not_reuse_expired_cursor(monkeypa
             await conversation.read_events(wait=0)
     asyncio.run(exercise())
     assert queries == ['expired', None, None]
-
-
-def test_hermes_concurrent_sessions_and_start_limit(monkeypatch):
-    from poppy_agent import hermes
-    for name in ('POPPY_CLIENT_ID', 'POPPY_KEY_PATH', 'POPPY_KEY_ID', 'POPPY_USER_ID', 'POPPY_SINGLE_USER'):
-        monkeypatch.setenv(name, '1')
-    host = hermes.Host()
-    async def exercise():
-        entered = asyncio.Event()
-        release = asyncio.Event()
-        active = []
-        async def call_locked(action, *, domain=None, text=None, session=None):
-            active.append(session or asyncio.current_task())
-            if len(active) == 2:
-                entered.set()
-            await release.wait()
-            return {'success': True}
-        host._call_locked = call_locked
-        first = asyncio.create_task(host._call('read', session='one'))
-        second = asyncio.create_task(host._call('read', session='two'))
-        await asyncio.wait_for(entered.wait(), 1)
-        release.set()
-        await asyncio.gather(first, second)
-        release.clear()
-        entered.clear()
-        active.clear()
-        host.sessions['same'] = object()
-        first = asyncio.create_task(host._call('read', session='same'))
-        await asyncio.sleep(0)
-        second = asyncio.create_task(host._call('read', session='same'))
-        await asyncio.sleep(0)
-        assert len(active) == 1 and not entered.is_set()
-        release.set()
-        await asyncio.gather(first, second)
-        del host.sessions['same']
-        release.clear()
-        entered.clear()
-        active.clear()
-        tasks = [asyncio.create_task(host._call('start')) for _ in range(32)]
-        await asyncio.wait_for(entered.wait(), 1)
-        await asyncio.sleep(0)
-        assert (await host._call('start'))['error'] == 'session_limit'
-        release.set()
-        await asyncio.gather(*tasks)
-        assert not host.starting
-    try:
-        asyncio.run_coroutine_threadsafe(exercise(), host.loop).result(timeout=5)
-    finally:
-        host.loop.call_soon_threadsafe(host.loop.stop)
-        host.thread.join()
 
 
 @pytest.mark.parametrize('status,content', [(410, b'not json'), (410, b'{"error":"other"}'),

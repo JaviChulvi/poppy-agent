@@ -132,33 +132,6 @@ def test_search_preserves_security_scheme_names_but_redacts_credentials():
     assert operation["security"] == [{"token": [], "api_key": ["read"]}]
 
 
-def test_hermes_search_returns_bounded_complete_results(monkeypatch):
-    import importlib.util
-    from pathlib import Path
-    spec = importlib.util.spec_from_file_location("hermes_search_bounds", Path(__file__).parents[1] / "hermes/poppy/__init__.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    class Context:
-        def __init__(self):
-            self.tools = {}
-        def register_tool(self, **kwargs):
-            self.tools[kwargs["name"]] = kwargs["handler"]
-    ctx = Context()
-    module.register(ctx)
-    monkeypatch.setenv("POPPY_SEARCH_URL", "http://localhost")
-    monkeypatch.setattr(module, "search", lambda *args, **kwargs: {"results": [
-        {"domain": "first.example", "description": "x" * 9000},
-        {"domain": "second.example", "description": "x" * 9000},
-        {"domain": "third.example"},
-    ]})
-    encoded = ctx.tools["poppy_search"]({"query": "coffee"})
-    result = json.loads(encoded)
-    assert len(encoded) <= 16000
-    assert result["success"] and result["truncated"]
-    assert [item["domain"] for item in result["results"]] == ["first.example"]
-    assert result["next_offset"] == 1
-
-
 def test_search_passes_offset_and_preserves_truncation():
     def handler(request):
         assert request.url.params["offset"] == "2"

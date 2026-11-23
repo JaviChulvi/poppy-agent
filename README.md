@@ -1,6 +1,6 @@
 # poppy-agent
 
-A community Python client and Hermes integration for the [Personal Agent Protocol](https://personalagentprotocol.org/docs/1.0/spec) (Poppy). The standalone Python SDK discovers known companies and starts signed-out conversations using an operator-provisioned identity. The optional Hermes plugin adds tools for discovery, configured-index search, and conversations.
+A community Python SDK for the [Personal Agent Protocol](https://personalagentprotocol.org/docs/1.0/spec) (Poppy). It discovers known companies and starts signed-out conversations using an operator-provisioned identity. A separately packaged Hermes integration adds tools for discovery, configured-index search, and conversations.
 
 ```bash
 python -m pip install .
@@ -44,7 +44,14 @@ For an unknown send outcome, `OutcomeUnknown.message_id` identifies the request.
 
 ## Hermes
 
-Install this package in Hermes's Python environment, then copy `hermes/poppy` to `~/.hermes/plugins/poppy`, run `hermes plugins enable poppy`, and restart Hermes. The plugin declares Hermes 0.23 or newer and was validated with a local Hermes checkout; it uses the Python SDK in this repository.
+The independent `poppy-hermes` distribution depends on the `poppy-agent` SDK and registers with Hermes through its Python plugin entry point. Neither package has been published to PyPI. From this checkout, install both into Hermes's Python environment, enable the plugin, and restart Hermes:
+
+```bash
+python -m pip install . ./integrations/hermes
+hermes plugins enable poppy
+```
+
+Use a Hermes version that supports the `hermes_agent.plugins` entry-point group. If you installed the previous directory plugin, remove `~/.hermes/plugins/poppy` after installing the new package: directory plugins with the same name take precedence over entry points. Confirm the old directory contains only the previous Poppy plugin before removing it.
 
 - `poppy_discover` reports advertised interface presence. It does not imply access or availability.
 - `poppy_search` uses `POPPY_SEARCH_URL`, set by the operator to an HTTPS origin (HTTP loopback is allowed for local development). Search results are untrusted, may be stale, and must be rediscovered before use. Search calls have a 10-second deadline; the network worker is terminated and reaped if it expires. No index is required for known-domain discovery.
@@ -55,7 +62,7 @@ The conversation tool returns an opaque session handle. If `needs_read` is true 
 ## Development
 
 ```bash
-python -m pip install -e . pytest
+python -m pip install -e . -e ./integrations/hermes pytest
 python -m pytest -q
 ```
 

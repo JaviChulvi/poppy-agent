@@ -3,7 +3,7 @@ import json
 import os
 import re
 from poppy_agent.search import SearchError, search
-from poppy_agent.hermes import converse
+from .host import converse
 
 from poppy_agent import DiscoveryError, discover
 
