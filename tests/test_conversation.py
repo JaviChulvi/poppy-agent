@@ -553,3 +553,102 @@ def test_close_rejection_and_unresolved_send(monkeypatch):
             with pytest.raises(OutcomeUnknown):
                 await conversation.close(request_id='close_2')
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize('operation', ['create', 'send', 'read', 'close'])
+def test_session_ended_retries_same_request_in_new_session(monkeypatch, operation):
+    import base64
+    key = ec.generate_private_key(ec.SECP256R1())
+    calls = []
+    async def handler(request):
+        claims = request.headers['poppy-session'].split('.')[1]
+        sid = json.loads(base64.urlsafe_b64decode(claims + '=' * (-len(claims) % 4)))['sid']
+        calls.append((request.method, str(request.url), request.content, sid))
+        if (operation == 'create' and len(calls) == 1) or (operation != 'create' and len(calls) == 2):
+            return httpx.Response(400, json={'error': 'session_ended'})
+        return httpx.Response(200 if request.method == 'GET' else (201 if request.url.path == '/conversations' else 202),
+                              json=_page(cursor='cursor'))
+    _install_company(monkeypatch, handler)
+    async def exercise():
+        async with _conversation(key) as conversation:
+            if operation != 'create':
+                await conversation.send('start', wait=0, message_id='start')
+            if operation == 'read':
+                await conversation.read_events(wait=0)
+            elif operation == 'close':
+                await conversation.close(request_id='close_1')
+                assert conversation.uncertain_close_id is None
+            else:
+                await conversation.send('hello', wait=0, message_id='fixed')
+            assert conversation.conversation_id == 'cnv'
+            assert conversation.cursor == 'cursor'
+            assert conversation.uncertain_message_id is None
+    asyncio.run(exercise())
+    before, after = calls[-2:]
+    assert before[:3] == after[:3]
+    assert before[3] != after[3]
+
+
+def test_session_recovery_unknown_send_preserves_id(monkeypatch):
+    from poppy_agent.conversation import OutcomeUnknown
+    key = ec.generate_private_key(ec.SECP256R1())
+    calls = []
+    async def handler(request):
+        calls.append(request.content)
+        if len(calls) == 1:
+            return httpx.Response(400, json={'error': 'session_ended'})
+        if len(calls) == 2:
+            raise httpx.ReadTimeout('lost response', request=request)
+        return httpx.Response(201, json=_page())
+    _install_company(monkeypatch, handler)
+    async def exercise():
+        async with _conversation(key) as conversation:
+            with pytest.raises(OutcomeUnknown):
+                await conversation.send('hello', wait=0, message_id='fixed')
+            assert conversation.uncertain_message_id == 'fixed'
+            await conversation.send('hello', wait=0, message_id='fixed')
+    asyncio.run(exercise())
+    assert len(calls) == 3 and calls[0] == calls[1] == calls[2]
+
+
+def test_session_ended_retry_stops_after_second_rejection(monkeypatch):
+    from poppy_agent.conversation import ProtocolError
+    key = ec.generate_private_key(ec.SECP256R1())
+    calls = []
+    async def handler(request):
+        calls.append(request)
+        return httpx.Response(400, json={'error': 'session_ended'})
+    _install_company(monkeypatch, handler)
+    async def exercise():
+        async with _conversation(key) as conversation:
+            with pytest.raises(ProtocolError) as exc:
+                await conversation.send('hello', wait=0, message_id='fixed')
+            assert exc.value.code == 'session_ended'
+            assert conversation.uncertain_message_id is None
+    asyncio.run(exercise())
+    assert len(calls) == 2
+
+
+def test_session_recovery_unknown_close_preserves_id(monkeypatch):
+    from poppy_agent.conversation import CloseOutcomeUnknown
+    key = ec.generate_private_key(ec.SECP256R1())
+    closes = []
+    async def handler(request):
+        if not request.url.path.endswith('/close'):
+            return httpx.Response(201, json=_page())
+        closes.append(request.content)
+        if len(closes) == 1:
+            return httpx.Response(400, json={'error': 'session_ended'})
+        if len(closes) == 2:
+            raise httpx.ReadTimeout('lost response', request=request)
+        return httpx.Response(202, json={'conversation_id': 'cnv'})
+    _install_company(monkeypatch, handler)
+    async def exercise():
+        async with _conversation(key) as conversation:
+            await conversation.send('start', wait=0)
+            with pytest.raises(CloseOutcomeUnknown):
+                await conversation.close(request_id='close_1')
+            assert conversation.uncertain_close_id == 'close_1'
+            await conversation.close(request_id='close_1')
+    asyncio.run(exercise())
+    assert closes == [b'{"id":"close_1"}'] * 3
