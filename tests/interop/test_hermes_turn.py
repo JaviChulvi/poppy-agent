@@ -27,7 +27,8 @@ def response(name=None, args=None, content=None):
         message=SimpleNamespace(content=content, tool_calls=calls))])
 
 
-def test_real_hermes_turn_searches_and_converses(tmp_path, monkeypatch):
+@pytest.fixture
+def index():
     requests = []
     class Index(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -42,6 +43,16 @@ def test_real_hermes_turn_searches_and_converses(tmp_path, monkeypatch):
     server = ThreadingHTTPServer(('127.0.0.1', 0), Index)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
+    try:
+        yield server, requests
+    finally:
+        server.shutdown()
+        thread.join()
+        server.server_close()
+
+
+def test_real_hermes_turn_searches_and_converses(tmp_path, monkeypatch, index):
+    server, requests = index
     home = tmp_path / 'hermes'
     home.mkdir()
     (home / 'config.yaml').write_text('plugins:\n  enabled: [poppy]\n')
@@ -134,6 +145,3 @@ def test_real_hermes_turn_searches_and_converses(tmp_path, monkeypatch):
             host._host.thread.join()
             host._host = None
         plugins._reset_plugin_managers_for_tests()
-        server.shutdown()
-        thread.join()
-        server.server_close()
