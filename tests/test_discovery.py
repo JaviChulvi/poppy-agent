@@ -67,6 +67,98 @@ def test_sync_call_from_running_loop():
         asyncio.run(run())
 
 
+def test_429_blocks_same_metadata_url_across_sync_and_async_calls(monkeypatch):
+    monkeypatch.setattr('poppy_agent._rate_limits', {})
+    seen = []
+    def handler(request):
+        seen.append(str(request.url))
+        if request.url.host == 'example.com':
+            return httpx.Response(429, headers={'Retry-After': '60'})
+        if request.url.path.endswith('oauth-protected-resource'):
+            return httpx.Response(404)
+        return httpx.Response(200, json={'protocol_version': '1.0', 'organization': {'name': 'Other', 'domain': 'other.example'}, 'web': {}})
+    monkeypatch.setattr('poppy_agent._safe_client', client_for(handler))
+    for call in (lambda: discover('example.com'), lambda: asyncio.run(discover_async('EXAMPLE.COM'))):
+        with pytest.raises(DiscoveryError) as error:
+            call()
+        assert error.value.code == 'http_error'
+        assert error.value.status_code == 429
+        assert 1 <= error.value.retry_after <= 60
+    assert seen == ['https://example.com/.well-known/poppy.json']
+    async def concurrent_attempts():
+        return await asyncio.gather(*(discover_async('example.com') for _ in range(10)), return_exceptions=True)
+    errors = asyncio.run(concurrent_attempts())
+    assert all(isinstance(error, DiscoveryError) and error.status_code == 429 for error in errors)
+    assert seen == ['https://example.com/.well-known/poppy.json']
+    assert discover('other.example').organization['name'] == 'Other'
+
+
+@pytest.mark.parametrize('header,expected', [('0', 0), ('not-a-date', None), ('9' * 20, None)])
+def test_429_untrusted_retry_after_is_safe(monkeypatch, header, expected):
+    monkeypatch.setattr('poppy_agent._rate_limits', {})
+    seen = []
+    def handler(request):
+        seen.append(request.url)
+        return httpx.Response(429, headers={'Retry-After': header})
+    monkeypatch.setattr('poppy_agent._safe_client', client_for(handler))
+    for _ in range(2):
+        with pytest.raises(DiscoveryError) as error:
+            discover('example.com')
+        assert error.value.status_code == 429
+        assert error.value.retry_after == expected
+    assert len(seen) == (1 if header.isdigit() and header != '0' else 2)
+
+
+def test_429_http_date_and_expired_entry(monkeypatch):
+    import time
+    from datetime import datetime, timedelta, timezone
+    from email.utils import format_datetime
+    import poppy_agent
+    monkeypatch.setattr('poppy_agent._rate_limits', {})
+    date = format_datetime(datetime.now(timezone.utc) + timedelta(seconds=120), usegmt=True)
+    monkeypatch.setattr('poppy_agent._safe_client', client_for(lambda request: httpx.Response(429, headers={'Retry-After': date})))
+    with pytest.raises(DiscoveryError) as error:
+        discover('example.com')
+    assert 118 <= error.value.retry_after <= 120
+    poppy_agent._rate_limits['https://example.com/.well-known/poppy.json'] = time.monotonic() - 1
+    assert poppy_agent._rate_limited('https://example.com/.well-known/poppy.json') == 0
+    assert not poppy_agent._rate_limits
+
+
+def test_rate_limit_arriving_during_authorization_blocks_send(monkeypatch):
+    import poppy_agent
+    monkeypatch.setattr('poppy_agent._rate_limits', {})
+    seen = []
+    monkeypatch.setattr('poppy_agent._safe_client', client_for(lambda request: seen.append(request.url) or httpx.Response(200)))
+    def authorize(url):
+        poppy_agent._rate_limited(url, 60)
+        return True
+    with pytest.raises(DiscoveryError) as error:
+        discover('example.com', authorize_url=authorize)
+    assert error.value.status_code == 429
+    assert not seen
+
+
+def test_ucp_profile_rate_limit_is_scoped_to_profile_url(monkeypatch):
+    monkeypatch.setattr('poppy_agent._rate_limits', {})
+    seen = []
+    def handler(request):
+        seen.append(request.url.path)
+        if request.url.path.endswith('poppy.json'):
+            return httpx.Response(200, json={'protocol_version': '1.0', 'organization': {'name': 'Example', 'domain': 'example.com'},
+                                             'extensions': {'ucp': [{'version': '1'}]}, 'web': {}})
+        if request.url.path.endswith('oauth-protected-resource'):
+            return httpx.Response(404)
+        return httpx.Response(429, headers={'Retry-After': '60'})
+    monkeypatch.setattr('poppy_agent._safe_client', client_for(handler))
+    for _ in range(2):
+        with pytest.raises(DiscoveryError) as error:
+            asyncio.run(discover_ucp_async('example.com'))
+        assert error.value.status_code == 429
+    assert seen.count('/.well-known/ucp') == 1
+    assert seen.count('/.well-known/poppy.json') == 2
+
+
 def test_ucp_profile_uses_validated_company_host_and_authorization(monkeypatch):
     seen = []
     def handler(request):
