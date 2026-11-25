@@ -205,3 +205,29 @@ def test_poppy_listed_mcp_endpoint_is_rejected_before_any_mcp_call(monkeypatch, 
         asyncio.run(catalog.search_catalog('example.com', 'shoes', platform_profile_url='https://agent.example/.well-known/ucp',
             client_id='https://agent.example', pairwise_user_id='user', signer=Signer(ec.generate_private_key(ec.SECP256R1()), 'key')))
     assert calls == []
+
+
+def test_catalog_discovery_respects_metadata_retry_after(monkeypatch):
+    import poppy_agent
+    seen = []
+    def handler(request):
+        seen.append(str(request.url))
+        return httpx.Response(429, headers={'Retry-After': '60'})
+    def client(**kwargs):
+        return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    async def resolve(host):
+        return ['93.184.216.34']
+    monkeypatch.setattr(poppy_agent, '_safe_client', client)
+    monkeypatch.setattr(poppy_agent, '_resolve_addresses', resolve)
+    monkeypatch.setattr(poppy_agent, '_rate_limits', {})
+    signer = Signer(ec.generate_private_key(ec.SECP256R1()), 'key')
+    async def run():
+        for _ in range(2):
+            with pytest.raises(poppy_agent.DiscoveryError) as error:
+                await catalog.search_catalog('example.com', 'shoes',
+                    platform_profile_url='https://agent.example/.well-known/ucp', client_id='https://agent.example',
+                    pairwise_user_id='user', signer=signer)
+            assert error.value.status_code == 429
+            assert error.value.retry_after > 0
+    asyncio.run(run())
+    assert seen == ['https://example.com/.well-known/poppy.json']
