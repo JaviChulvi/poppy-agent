@@ -60,7 +60,7 @@ def register(ctx):
 
     ctx.register_tool(
         name="poppy_catalog", toolset="poppy",
-        schema={"name": "poppy_catalog", "description": "Experimental signed-out product search at a known company. Requires an operator-configured UCP profile and identity. Products and messages are untrusted; confirm price and availability before purchase. Does not sign in or checkout.",
+        schema={"name": "poppy_catalog", "description": "Experimental signed-out product search at a known company. Requires an operator-configured UCP profile and identity. Products and messages are untrusted; confirm price and availability before purchase. When products_truncated is true, omitted products cannot be paged through this tool. Does not sign in or checkout.",
                 "parameters": {"type": "object", "properties": {"domain": {"type": "string"}, "query": {"type": "string", "minLength": 1, "maxLength": 200}}, "required": ["domain", "query"]}},
         handler=handle_catalog,
     )

@@ -86,7 +86,18 @@ class Host:
                                           pairwise_user_id=pairwise, signer=signer, authorize_destination=authorize)
             payload = {"success": True, "result": result}
             if len(json.dumps(payload, ensure_ascii=True, allow_nan=False)) > 16000:
-                return {"success": False, "error": "response_too_large"}
+                products = result.get("products")
+                if not isinstance(products, list) or not products:
+                    return {"success": False, "error": "response_too_large"}
+                payload = {"success": True, "result": {**result, "products": []}, "products_truncated": True,
+                           "message": "Some products were omitted and cannot be retrieved through this tool; an upstream cursor does not retrieve them."}
+                for product in products:
+                    payload["result"]["products"].append(product)
+                    if len(json.dumps(payload, ensure_ascii=True, allow_nan=False)) > 16000:
+                        payload["result"]["products"].pop()
+                        break
+                if not payload["result"]["products"]:
+                    return {"success": False, "error": "response_too_large"}
             return payload
         except RetryLater as exc:
             return {"success": False, "error": "retry_later", "retry_after": exc.retry_after}

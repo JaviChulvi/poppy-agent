@@ -525,3 +525,28 @@ def test_catalog_preserves_rate_limit(monkeypatch, delay, expected):
     finally:
         host.loop.call_soon_threadsafe(host.loop.stop)
         host.thread.join()
+
+
+def test_catalog_truncates_complete_products_preserving_messages_and_actions(monkeypatch):
+    import poppy_hermes.host as hermes
+    result = {'ucp': {'version': '2026-08-25'}, 'messages': [{'content': 'Check availability'}],
+              'actions': [{'type': 'review'}], 'next_cursor': 'upstream-next', 'products': [{'id': str(i), 'description': 'x' * 8500} for i in range(10)]}
+    async def search(*args, **kwargs): return result
+    monkeypatch.setattr(hermes, 'search_catalog', search)
+    monkeypatch.setattr(hermes, '_identity', lambda *args: (None, None, None))
+    for name in ('POPPY_CLIENT_ID', 'POPPY_KEY_PATH', 'POPPY_KEY_ID', 'POPPY_USER_ID', 'POPPY_UCP_PROFILE_URL'):
+        monkeypatch.setenv(name, 'configured')
+    monkeypatch.setenv('POPPY_SINGLE_USER', '1')
+    host = hermes.Host()
+    try:
+        output = host.catalog('shop.example', 'socks')
+        assert output['success'] and output['products_truncated']
+        assert output['result']['products'] == result['products'][:1]
+        assert output['result']['messages'] == result['messages']
+        assert output['result']['actions'] == result['actions']
+        assert 'cannot be retrieved' in output['message']
+        assert output['result']['next_cursor'] == 'upstream-next'
+        assert len(json.dumps(output, ensure_ascii=True)) <= 16000
+    finally:
+        host.loop.call_soon_threadsafe(host.loop.stop)
+        host.thread.join()
