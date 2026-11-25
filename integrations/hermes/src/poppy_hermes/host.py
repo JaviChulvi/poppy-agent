@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
+from poppy_agent import DiscoveryError
 from poppy_agent.catalog import search_catalog
 from poppy_agent.conversation import CloseOutcomeUnknown, OutcomeUnknown, ProtocolError, RetryLater, Signer, SignedOutConversation
 
@@ -101,6 +102,10 @@ class Host:
             return payload
         except RetryLater as exc:
             return {"success": False, "error": "retry_later", "retry_after": exc.retry_after}
+        except DiscoveryError as exc:
+            if getattr(exc, "status_code", None) == 429:
+                return {"success": False, "error": "retry_later", "retry_after": exc.retry_after}
+            return {"success": False, "error": "catalog_failed", "message": "Catalog search failed."}
         except Exception:
             return {"success": False, "error": "catalog_failed", "message": "Catalog search failed."}
         finally:

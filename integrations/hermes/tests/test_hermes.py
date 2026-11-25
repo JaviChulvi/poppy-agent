@@ -30,6 +30,16 @@ def test_installed_hermes_requires_sdk_with_catalog():
     assert version("poppy-agent") in dependency.specifier
 
 
+def test_installed_hermes_requires_sdk_with_search_filter():
+    from importlib.metadata import requires, version
+    from packaging.requirements import Requirement
+
+    dependency = next(Requirement(item) for item in requires("poppy-hermes")
+                      if Requirement(item).name == "poppy-agent")
+    assert "0.1.2" not in dependency.specifier
+    assert version("poppy-agent") in dependency.specifier
+
+
 def test_hermes_session_can_read_after_receipt_and_freezes_after_unknown(monkeypatch, tmp_path):
     from cryptography.hazmat.primitives import serialization
     import poppy_hermes.host as hermes
@@ -547,6 +557,49 @@ def test_catalog_truncates_complete_products_preserving_messages_and_actions(mon
         assert 'cannot be retrieved' in output['message']
         assert output['result']['next_cursor'] == 'upstream-next'
         assert len(json.dumps(output, ensure_ascii=True)) <= 16000
+    finally:
+        host.loop.call_soon_threadsafe(host.loop.stop)
+        host.thread.join()
+
+
+def test_hermes_search_forwards_and_reports_agent_protocol(monkeypatch):
+    import poppy_hermes as module
+    class Context:
+        tools = {}
+        def register_tool(self, **kwargs):
+            self.tools[kwargs['name']] = kwargs
+    ctx = Context()
+    module.register(ctx)
+    monkeypatch.setenv('POPPY_SEARCH_URL', 'http://localhost')
+    calls = []
+    monkeypatch.setattr(module, 'search', lambda query, **kwargs: calls.append(kwargs) or {
+        'results': [], 'applied_filters': {'agent_protocol': 'ucp'}})
+    tool = ctx.tools['poppy_search']
+    assert 'agent_protocol' in tool['schema']['parameters']['properties']
+    result = json.loads(tool['handler']({'query': 'coffee', 'agent_protocol': 'ucp'}))
+    assert calls[0]['agent_protocol'] == 'ucp'
+    assert result['applied_filters'] == {'agent_protocol': 'ucp'}
+
+
+@pytest.mark.parametrize("status,delay,expected", [(429, 12, 'retry_later'), (429, None, 'retry_later'), (503, 12, 'catalog_failed')])
+def test_catalog_maps_discovery_rate_limit_without_exposing_errors(monkeypatch, status, delay, expected):
+    import poppy_hermes.host as hermes
+    async def search(*args, **kwargs):
+        error = DiscoveryError('remote_error', 'secret business detail')
+        error.status_code, error.retry_after = status, delay
+        raise error
+    monkeypatch.setattr(hermes, 'search_catalog', search)
+    monkeypatch.setattr(hermes, '_identity', lambda *args: (None, None, None))
+    for name in ('POPPY_CLIENT_ID', 'POPPY_KEY_PATH', 'POPPY_KEY_ID', 'POPPY_USER_ID', 'POPPY_UCP_PROFILE_URL'):
+        monkeypatch.setenv(name, 'configured')
+    monkeypatch.setenv('POPPY_SINGLE_USER', '1')
+    host = hermes.Host()
+    try:
+        output = host.catalog('shop.example', 'shoes')
+        assert output['error'] == expected
+        assert 'secret' not in json.dumps(output)
+        if status == 429:
+            assert output['retry_after'] == delay
     finally:
         host.loop.call_soon_threadsafe(host.loop.stop)
         host.thread.join()

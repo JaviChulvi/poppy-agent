@@ -138,3 +138,20 @@ def test_search_passes_offset_and_preserves_truncation():
         return httpx.Response(200, json={"results": [{"domain": "example.com", "details_truncated": True}], "truncated": True, "next_offset": 3})
     result = search("coffee", base_url="http://localhost:8080", offset=2, transport=httpx.MockTransport(handler))
     assert result == {"results": [{"domain": "example.com", "details_truncated": True}], "truncated": True, "next_offset": 3}
+
+
+def test_agent_protocol_filter_requires_service_acknowledgement():
+    def handler(request):
+        assert request.url.params['agent_protocol'] == 'ucp'
+        return httpx.Response(200, json={'results': [], 'applied_filters': {'agent_protocol': 'ucp'}})
+    result = search('coffee', base_url='http://localhost', agent_protocol='ucp', transport=httpx.MockTransport(handler))
+    assert result['applied_filters'] == {'agent_protocol': 'ucp'}
+    for payload in ({'results': []}, {'results': [], 'applied_filters': {'agent_protocol': 'poppy'}}):
+        with pytest.raises(SearchError):
+            search('coffee', base_url='http://localhost', agent_protocol='ucp', transport=httpx.MockTransport(lambda _: httpx.Response(200, json=payload)))
+
+
+@pytest.mark.parametrize('value', ['', '   ', 'x' * 201, 123])
+def test_invalid_agent_protocol(value):
+    with pytest.raises(SearchError):
+        search('coffee', base_url='http://localhost', agent_protocol=value)

@@ -29,12 +29,12 @@ The SDK can also query an operator-configured Poppy Search service without Herme
 ```python
 from poppy_agent.search import search
 
-result = search("sportswear", base_url="http://127.0.0.1:8000")
+result = search("sportswear", base_url="http://127.0.0.1:8000", agent_protocol="poppy")
 for company in result["results"]:
     print(company["domain"], company.get("homepage"))
 ```
 
-Search results are untrusted and may be stale. Rediscover a company before interacting. The client requests a bounded compact view; `details_truncated` means some company details were omitted, and `truncated` with `next_offset` lets you fetch the next page using `offset=`. Older services that ignore the compact-view request can still reject oversized responses. The service URL is configured by the host; HTTPS is required except for local loopback.
+The optional `agent_protocol` filter matches an exact advertised agent protocol type (for example, `poppy` or `ucp`), distinct from an API type. The client requires the service to acknowledge the filter and fails if an older service ignores it. Keep the same filter when paginating. Search results are untrusted and may be stale. Rediscover a company before interacting. The client requests a bounded compact view; `details_truncated` means some company details were omitted, and `truncated` with `next_offset` lets you fetch the next page using `offset=`. Older services that ignore the compact-view request can still reject oversized responses. The service URL is configured by the host; HTTPS is required except for local loopback.
 
 ## Signed-out conversations
 
