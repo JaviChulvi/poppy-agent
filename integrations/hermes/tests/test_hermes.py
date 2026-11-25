@@ -19,6 +19,16 @@ def test_installed_entry_point_registers_all_tools():
     assert set(tools) == {"poppy_discover", "poppy_search", "poppy_conversation"}
 
 
+def test_installed_hermes_requires_sdk_with_search_filter():
+    from importlib.metadata import requires, version
+    from packaging.requirements import Requirement
+
+    dependency = next(Requirement(item) for item in requires("poppy-hermes")
+                      if Requirement(item).name == "poppy-agent")
+    assert "0.1.2" not in dependency.specifier
+    assert version("poppy-agent") in dependency.specifier
+
+
 def test_hermes_session_can_read_after_receipt_and_freezes_after_unknown(monkeypatch, tmp_path):
     from cryptography.hazmat.primitives import serialization
     import poppy_hermes.host as hermes
