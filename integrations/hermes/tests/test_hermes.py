@@ -585,9 +585,7 @@ def test_hermes_search_forwards_and_reports_agent_protocol(monkeypatch):
 def test_catalog_maps_discovery_rate_limit_without_exposing_errors(monkeypatch, status, delay, expected):
     import poppy_hermes.host as hermes
     async def search(*args, **kwargs):
-        error = DiscoveryError('remote_error', 'secret business detail')
-        error.status_code, error.retry_after = status, delay
-        raise error
+        raise DiscoveryError('remote_error', 'secret business detail', status_code=status, retry_after=delay)
     monkeypatch.setattr(hermes, 'search_catalog', search)
     monkeypatch.setattr(hermes, '_identity', lambda *args: (None, None, None))
     for name in ('POPPY_CLIENT_ID', 'POPPY_KEY_PATH', 'POPPY_KEY_ID', 'POPPY_USER_ID', 'POPPY_UCP_PROFILE_URL'):

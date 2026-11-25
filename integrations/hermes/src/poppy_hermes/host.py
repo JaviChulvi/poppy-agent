@@ -103,7 +103,7 @@ class Host:
         except RetryLater as exc:
             return {"success": False, "error": "retry_later", "retry_after": exc.retry_after}
         except DiscoveryError as exc:
-            if getattr(exc, "status_code", None) == 429:
+            if exc.status_code == 429:
                 return {"success": False, "error": "retry_later", "retry_after": exc.retry_after}
             return {"success": False, "error": "catalog_failed", "message": "Catalog search failed."}
         except Exception:
