@@ -150,14 +150,18 @@ async def search_catalog(domain, query, *, platform_profile_url, client_id, pair
             raise ProtocolError("Catalog MCP service is not supported")
         endpoint = services[0]["endpoint"]
         target = urlsplit(endpoint)
-        if target.scheme != "https" or not target.hostname or target.username is not None or target.password is not None or target.port not in (None, 443) or target.query or target.fragment:
+        if (target.scheme != "https" or not target.hostname or target.username is not None or target.password is not None
+                or target.port not in (None, 443) or target.query or target.fragment
+                or "%" in target.path or any(segment in (".", "..") for segment in target.path.split("/"))):
             raise ProtocolError("Invalid catalog endpoint")
         url = str(httpx.URL(endpoint))
         apis = company.document.get("apis", [])
         for api in apis:
             if isinstance(api, dict) and api.get("type") == "mcp":
-                listed = urlsplit(api["url"])
-                if (listed.scheme, listed.hostname, listed.port or 443, unquote(listed.path).rstrip("/")) == (target.scheme, target.hostname, target.port or 443, unquote(target.path).rstrip("/")):
+                listed_url = httpx.URL(api["url"])
+                listed = urlsplit(str(listed_url.copy_with(path=listed_url.path)))
+                same_origin = (listed.scheme, listed.hostname, listed.port or 443) == (target.scheme, target.hostname, target.port or 443)
+                if same_origin and ("%" in listed_url.path or unquote(listed.path).rstrip("/") == target.path.rstrip("/")):
                     raise ProtocolError("Poppy-listed MCP endpoints require MCP 2025-06-18 or later")
         if target.hostname != company_host:
             if authorize_destination is None:

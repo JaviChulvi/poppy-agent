@@ -169,14 +169,24 @@ def test_poppy_04_rejects_rsa_identity(monkeypatch):
             pairwise_user_id='user', signer=signer))
 
 
-@pytest.mark.parametrize('listed_url', ['https://example.com:443/mcp', 'https://example.com/%6dcp/', 'https://example.com/mcp?variant=1'])
-def test_poppy_listed_mcp_endpoint_is_rejected_before_any_mcp_call(monkeypatch, listed_url):
+@pytest.mark.parametrize(('listed_url', 'endpoint'), [
+    ('https://example.com:443/mcp', 'https://example.com/mcp'),
+    ('https://example.com/%6dcp/', 'https://example.com/mcp'),
+    ('https://example.com/mcp?variant=1', 'https://example.com/mcp'),
+    ('https://example.com/mcp', 'https://example.com/foo/../mcp'),
+    ('https://example.com/mcp', 'https://example.com/foo/%2e%2e/mcp'),
+    ('https://example.com/mcp', 'https://example.com/foo/%252e%252e/mcp'),
+    ('https://example.com/foo/../mcp', 'https://example.com/mcp'),
+    ('https://example.com/foo/%2e%2e/mcp', 'https://example.com/mcp'),
+    ('https://example.com/foo/%252e%252e/mcp', 'https://example.com/mcp'),
+])
+def test_poppy_listed_mcp_endpoint_is_rejected_before_any_mcp_call(monkeypatch, listed_url, endpoint):
     from types import SimpleNamespace
     entry = {'version': catalog.VERSION, 'spec': catalog.SPEC, 'schema': catalog.SCHEMA}
     extension = {'version': catalog.VERSION, 'spec': catalog.EXTENSION_SPEC, 'schema': catalog.EXTENSION_SCHEMA, 'extends': [catalog.CAPABILITY]}
     caps = {catalog.CAPABILITY: [entry], catalog.EXTENSION: [extension]}
     service = {'version': catalog.VERSION, 'transport': 'mcp', 'schema': catalog.SERVICE_SCHEMA}
-    business = {'ucp': {'version': catalog.VERSION, 'capabilities': caps, 'services': {'dev.ucp.shopping': [dict(service, endpoint='https://example.com/mcp')]}}}
+    business = {'ucp': {'version': catalog.VERSION, 'capabilities': caps, 'services': {'dev.ucp.shopping': [dict(service, endpoint=endpoint)]}}}
     platform = {'ucp': {'version': catalog.VERSION, 'capabilities': caps, 'services': {'dev.ucp.shopping': [service]}}}
     company = SimpleNamespace(protocol_version='1.0', organization={'domain': 'example.com'}, document={'apis': [{'type': 'mcp', 'url': listed_url}]})
     calls = []
@@ -191,7 +201,7 @@ def test_poppy_listed_mcp_endpoint_is_rejected_before_any_mcp_call(monkeypatch, 
     monkeypatch.setattr(catalog, '_ucp_profile', profile)
     monkeypatch.setattr(catalog, '_fetch', fetch)
     monkeypatch.setattr(catalog, '_safe_client', client)
-    with pytest.raises(ProtocolError, match='2025-06-18'):
+    with pytest.raises(ProtocolError, match='2025-06-18|Invalid catalog endpoint'):
         asyncio.run(catalog.search_catalog('example.com', 'shoes', platform_profile_url='https://agent.example/.well-known/ucp',
             client_id='https://agent.example', pairwise_user_id='user', signer=Signer(ec.generate_private_key(ec.SECP256R1()), 'key')))
     assert calls == []
