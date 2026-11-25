@@ -427,3 +427,22 @@ def test_hermes_search_returns_bounded_complete_results(monkeypatch):
     assert result["success"] and result["truncated"]
     assert [item["domain"] for item in result["results"]] == ["first.example"]
     assert result["next_offset"] == 1
+
+
+def test_hermes_search_forwards_and_reports_agent_protocol(monkeypatch):
+    import poppy_hermes as module
+    class Context:
+        tools = {}
+        def register_tool(self, **kwargs):
+            self.tools[kwargs['name']] = kwargs
+    ctx = Context()
+    module.register(ctx)
+    monkeypatch.setenv('POPPY_SEARCH_URL', 'http://localhost')
+    calls = []
+    monkeypatch.setattr(module, 'search', lambda query, **kwargs: calls.append(kwargs) or {
+        'results': [], 'applied_filters': {'agent_protocol': 'ucp'}})
+    tool = ctx.tools['poppy_search']
+    assert 'agent_protocol' in tool['schema']['parameters']['properties']
+    result = json.loads(tool['handler']({'query': 'coffee', 'agent_protocol': 'ucp'}))
+    assert calls[0]['agent_protocol'] == 'ucp'
+    assert result['applied_filters'] == {'agent_protocol': 'ucp'}
