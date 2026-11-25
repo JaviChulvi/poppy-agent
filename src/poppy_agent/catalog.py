@@ -116,6 +116,11 @@ async def search_catalog(domain, query, *, platform_profile_url, client_id, pair
     poppy_version = "0.4" if company.protocol_version == "0.4" else "1.0"
     if poppy_version == "0.4" and not (isinstance(signer.key, ec.EllipticCurvePrivateKey) and isinstance(signer.key.curve, ec.SECP256R1)):
         raise ValueError("Poppy 0.4 catalog search requires a P-256 identity key")
+    # Task exclusions require the host's judgment before the request is made.
+    # Until this client exposes that decision, do not bypass advertised coverage.
+    coverage = company.document.get("tasks" if poppy_version == "1.0" else "excluded_tasks")
+    if coverage:
+        raise ProtocolError("Catalog search does not yet support advertised task coverage")
     company_host = company.organization["domain"].lower().rstrip(".")
     if company_host != domain.lower().rstrip("."):
         if authorize_destination is None:

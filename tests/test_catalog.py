@@ -12,6 +12,24 @@ from poppy_agent import catalog
 from poppy_agent.conversation import ProtocolError, Signer
 
 
+@pytest.mark.parametrize(('version', 'coverage'), [
+    ('1.0', {'tasks': {'endpoint': 'https://example.com/tasks'}}),
+    ('0.4', {'excluded_tasks': {'url': 'https://example.com/excluded'}}),
+])
+def test_catalog_does_not_bypass_advertised_task_coverage(version, coverage, monkeypatch):
+    from types import SimpleNamespace
+
+    async def discover(_):
+        return SimpleNamespace(protocol_version=version, document=coverage)
+
+    monkeypatch.setattr(catalog, 'discover_async', discover)
+    signer = Signer(ec.generate_private_key(ec.SECP256R1()), 'key')
+    with pytest.raises(ProtocolError, match='task coverage'):
+        asyncio.run(catalog.search_catalog('example.com', 'shoes',
+            platform_profile_url='https://agent.example/.well-known/ucp', client_id='https://agent.example',
+            pairwise_user_id='user', signer=signer))
+
+
 @pytest.mark.parametrize('version', ['0.4', '1.0', '1.0-rsa'])
 @pytest.mark.parametrize('mode', ['sse', 'http_error', 'rpc_error', 'session_ended', 'session_ended_flat', 'rate_limit', 'rate_limit_date', 'rate_limit_invalid'])
 def test_sdk_discovery_authorization_and_mcp_stream(mode, version, monkeypatch):
