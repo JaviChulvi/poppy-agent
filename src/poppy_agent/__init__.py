@@ -3,10 +3,15 @@
 import asyncio
 import ipaddress
 import json
+import math
 import re
 import socket
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, Callable
 from urllib.parse import urljoin, urlsplit
 
@@ -17,10 +22,46 @@ import httpx
 class DiscoveryError(Exception):
     """A safe error from discovery; ``code`` is suitable for programmatic use."""
 
-    def __init__(self, code: str, message: str):
+    def __init__(self, code: str, message: str, *, status_code: int | None = None, retry_after: int | None = None):
         super().__init__(message)
         self.code = code
         self.message = message
+        self.status_code = status_code
+        self.retry_after = retry_after
+
+
+_rate_limits: dict[str, float] = {}
+_rate_lock = threading.Lock()
+_rate_checks = 0
+
+
+def _rate_limited(url, retry_after=None):
+    global _rate_checks
+    with _rate_lock:
+        now = time.monotonic()
+        _rate_checks += 1
+        if _rate_checks % 256 == 0:
+            for key, deadline in list(_rate_limits.items()):
+                if deadline <= now:
+                    del _rate_limits[key]
+        if _rate_limits.get(url, now) <= now:
+            _rate_limits.pop(url, None)
+        if retry_after is not None:
+            _rate_limits[url] = max(_rate_limits.get(url, 0), now + retry_after)
+        deadline = _rate_limits.get(url, now)
+    remaining = max(0, deadline - now)
+    return math.ceil(remaining) if math.isfinite(remaining) else None
+
+
+def _retry_delay(value):
+    try:
+        if re.fullmatch(r'[0-9]+', value):
+            digits = value.lstrip('0') or '0'
+            return int(digits) if len(digits) <= 10 else math.inf
+        when = parsedate_to_datetime(value)
+        return max(0, (when - datetime.now(timezone.utc)).total_seconds())
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 @dataclass
@@ -105,6 +146,9 @@ async def _fetch(client, url, authorize_url, *, redirects=False, optional=False)
             url = str(httpx.URL(url))
         except (httpx.InvalidURL, ValueError) as exc:
             raise DiscoveryError("invalid_url", "Expected a public HTTPS URL") from exc
+        remaining = _rate_limited(url)
+        if remaining is None or remaining > 0:
+            raise DiscoveryError("http_error", "Metadata request failed", status_code=429, retry_after=remaining)
         try:
             await asyncio.wait_for(_assert_safe_url(url), timeout=15)
         except asyncio.TimeoutError as exc:
@@ -123,7 +167,14 @@ async def _fetch(client, url, authorize_url, *, redirects=False, optional=False)
 
 async def _fetch_response(client, url, *, redirects, optional):
     try:
+        remaining = _rate_limited(url)
+        if remaining is None or remaining > 0:
+            raise DiscoveryError("http_error", "Metadata request failed", status_code=429, retry_after=remaining)
         async with client.stream("GET", url, headers={"Accept-Encoding": "identity"}) as response:
+            if response.status_code == 429:
+                delay = _retry_delay(response.headers.get('retry-after', ''))
+                remaining = _rate_limited(url, delay) if delay is not None else None
+                raise DiscoveryError("http_error", "Metadata request failed", status_code=429, retry_after=remaining)
             if response.is_redirect:
                 if not redirects or not response.headers.get("location"):
                     raise DiscoveryError("invalid_redirect", "Unexpected redirect")
