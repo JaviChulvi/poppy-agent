@@ -13,9 +13,10 @@ from poppy_agent.conversation import ProtocolError, Signer
 
 
 @pytest.mark.parametrize('version', ['0.4', '1.0', '1.0-rsa'])
-@pytest.mark.parametrize('mode', ['sse', 'http_error', 'rpc_error', 'session_ended', 'session_ended_flat'])
+@pytest.mark.parametrize('mode', ['sse', 'http_error', 'rpc_error', 'session_ended', 'session_ended_flat', 'rate_limit', 'rate_limit_date', 'rate_limit_invalid'])
 def test_sdk_discovery_authorization_and_mcp_stream(mode, version, monkeypatch):
     import poppy_agent
+    monkeypatch.setattr(catalog, '_rate_deadlines', {})
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048) if version == '1.0-rsa' else ec.generate_private_key(ec.SECP256R1())
     version = version.removesuffix('-rsa')
     capability = {'version': catalog.VERSION, 'spec': catalog.SPEC, 'schema': catalog.SCHEMA}
@@ -47,6 +48,11 @@ def test_sdk_discovery_authorization_and_mcp_stream(mode, version, monkeypatch):
         if req.url.host == 'agent.example':
             return httpx.Response(200, json=platform)
         message = json.loads(req.content)
+        if message['method'] == 'initialize' and mode.startswith('rate_limit'):
+            from datetime import datetime, timedelta, timezone
+            from email.utils import format_datetime
+            value = format_datetime(datetime.now(timezone.utc) + timedelta(seconds=60), usegmt=True) if mode == 'rate_limit_date' else 'invalid' if mode == 'rate_limit_invalid' else '60'
+            return httpx.Response(429, headers={'Retry-After': value})
         if message['method'] == 'initialize':
             return httpx.Response(200, headers={'Mcp-Session-Id': 'session'}, json={'jsonrpc': '2.0', 'id': 1, 'result': {'protocolVersion': '2025-03-26'}})
         if message['method'] == 'notifications/initialized':
@@ -76,15 +82,24 @@ def test_sdk_discovery_authorization_and_mcp_stream(mode, version, monkeypatch):
         assert not any(req.url.host == 'partner.example' for req in seen)
         allowed = []
         kwargs['authorize_destination'] = lambda url: allowed.append(url) or True
-        if mode in ('sse', 'session_ended', 'session_ended_flat'):
+        if mode.startswith('rate_limit'):
+            from poppy_agent.conversation import RetryLater
+            for _ in range(2):
+                with pytest.raises(RetryLater) as error:
+                    await catalog.search_catalog('example.com', 'shoes', **kwargs)
+                assert error.value.retry_after is None if mode == 'rate_limit_invalid' else error.value.retry_after > 0
+        elif mode in ('sse', 'session_ended', 'session_ended_flat'):
             result = await catalog.search_catalog('example.com', 'shoes', **kwargs)
             assert result['products'][0]['id'] == 'shoe'
         else:
             with pytest.raises(ProtocolError):
                 await catalog.search_catalog('example.com', 'shoes', **kwargs)
-        assert allowed == ['https://partner.example/mcp']
+        assert allowed == ['https://partner.example/mcp'] * (2 if mode.startswith('rate_limit') else 1)
     asyncio.run(run())
     requests = [r for r in seen if r.url.host == 'partner.example']
+    if mode.startswith('rate_limit'):
+        assert len(requests) == 1
+        return
     assert len(requests) == (4 if mode in ('session_ended', 'session_ended_flat') else 3)
     if mode in ('session_ended', 'session_ended_flat'):
         first = json.loads(base64.urlsafe_b64decode(searches[0].headers['poppy-session'].split('.')[1] + '=='))
@@ -152,3 +167,31 @@ def test_poppy_04_rejects_rsa_identity(monkeypatch):
         asyncio.run(catalog.search_catalog('example.com', 'shoes',
             platform_profile_url='https://agent.example/.well-known/ucp', client_id='https://agent.example',
             pairwise_user_id='user', signer=signer))
+
+
+@pytest.mark.parametrize('listed_url', ['https://example.com:443/mcp', 'https://example.com/%6dcp/', 'https://example.com/mcp?variant=1'])
+def test_poppy_listed_mcp_endpoint_is_rejected_before_any_mcp_call(monkeypatch, listed_url):
+    from types import SimpleNamespace
+    entry = {'version': catalog.VERSION, 'spec': catalog.SPEC, 'schema': catalog.SCHEMA}
+    extension = {'version': catalog.VERSION, 'spec': catalog.EXTENSION_SPEC, 'schema': catalog.EXTENSION_SCHEMA, 'extends': [catalog.CAPABILITY]}
+    caps = {catalog.CAPABILITY: [entry], catalog.EXTENSION: [extension]}
+    service = {'version': catalog.VERSION, 'transport': 'mcp', 'schema': catalog.SERVICE_SCHEMA}
+    business = {'ucp': {'version': catalog.VERSION, 'capabilities': caps, 'services': {'dev.ucp.shopping': [dict(service, endpoint='https://example.com/mcp')]}}}
+    platform = {'ucp': {'version': catalog.VERSION, 'capabilities': caps, 'services': {'dev.ucp.shopping': [service]}}}
+    company = SimpleNamespace(protocol_version='1.0', organization={'domain': 'example.com'}, document={'apis': [{'type': 'mcp', 'url': listed_url}]})
+    calls = []
+    def handler(request):
+        calls.append(str(request.url))
+        return httpx.Response(200, json=platform)
+    def client(): return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    async def discover(_): return company
+    async def profile(*_): return business
+    async def fetch(*_): return platform, 'https://agent.example/.well-known/ucp'
+    monkeypatch.setattr(catalog, 'discover_async', discover)
+    monkeypatch.setattr(catalog, '_ucp_profile', profile)
+    monkeypatch.setattr(catalog, '_fetch', fetch)
+    monkeypatch.setattr(catalog, '_safe_client', client)
+    with pytest.raises(ProtocolError, match='2025-06-18'):
+        asyncio.run(catalog.search_catalog('example.com', 'shoes', platform_profile_url='https://agent.example/.well-known/ucp',
+            client_id='https://agent.example', pairwise_user_id='user', signer=Signer(ec.generate_private_key(ec.SECP256R1()), 'key')))
+    assert calls == []

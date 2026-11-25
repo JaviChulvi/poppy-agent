@@ -5,11 +5,15 @@ import concurrent.futures
 import base64
 import hashlib
 import json
+import math
+import re
 import secrets
 import time
 import threading
 import uuid
-from urllib.parse import urldefrag, urljoin, urlsplit
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from urllib.parse import unquote, urldefrag, urljoin, urlsplit
 
 import httpx
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -17,7 +21,7 @@ from jsonschema import Draft202012Validator, ValidationError
 from referencing import Registry, Resource
 
 from . import _assert_safe_url, _authorize_url, _fetch, _safe_client, _ucp_profile, discover_async
-from .conversation import ProtocolError, _json
+from .conversation import ProtocolError, RetryLater, _json
 
 VERSION = "2026-08-25"
 CAPABILITY = "dev.ucp.shopping.catalog.search"
@@ -30,6 +34,8 @@ SERVICE_SCHEMA = f"https://ucp.dev/{VERSION}/services/shopping/mcp.openrpc.json"
 _schema_cache = None
 _schema_guard = threading.Lock()
 _schema_pending = None
+_rate_guard = threading.Lock()
+_rate_deadlines = {}
 
 
 def _entry(profile, name, *, extension=False):
@@ -147,6 +153,12 @@ async def search_catalog(domain, query, *, platform_profile_url, client_id, pair
         if target.scheme != "https" or not target.hostname or target.username is not None or target.password is not None or target.port not in (None, 443) or target.query or target.fragment:
             raise ProtocolError("Invalid catalog endpoint")
         url = str(httpx.URL(endpoint))
+        apis = company.document.get("apis", [])
+        for api in apis:
+            if isinstance(api, dict) and api.get("type") == "mcp":
+                listed = urlsplit(api["url"])
+                if (listed.scheme, listed.hostname, listed.port or 443, unquote(listed.path).rstrip("/")) == (target.scheme, target.hostname, target.port or 443, unquote(target.path).rstrip("/")):
+                    raise ProtocolError("Poppy-listed MCP endpoints require MCP 2025-06-18 or later")
         if target.hostname != company_host:
             if authorize_destination is None:
                 raise ProtocolError("Catalog endpoint is not on the company domain")
@@ -171,6 +183,12 @@ async def search_catalog(domain, query, *, platform_profile_url, client_id, pair
         mcp_session = None
 
         async def call_once(message):
+            with _rate_guard:
+                remaining = _rate_deadlines.get(target.hostname, 0) - time.monotonic()
+                if remaining <= 0:
+                    _rate_deadlines.pop(target.hostname, None)
+            if remaining > 0:
+                raise RetryLater(remaining)
             body_bytes = _json(message)
             digest = base64.b64encode(hashlib.sha256(body_bytes).digest()).decode("ascii")
             headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
@@ -184,6 +202,19 @@ async def search_catalog(domain, query, *, platform_profile_url, client_id, pair
             if message.get("method") != "initialize":
                 headers["MCP-Protocol-Version"] = "2025-03-26"
             async with client.stream("POST", url, content=body_bytes, headers=headers, follow_redirects=False, timeout=20) as response:
+                if response.status_code == 429:
+                    value = response.headers.get("retry-after", "")
+                    try:
+                        if re.fullmatch(r"[0-9]+", value):
+                            delay = int(value) if len(value) <= 10 else math.inf
+                        else:
+                            delay = max(0, (parsedate_to_datetime(value) - datetime.now(timezone.utc)).total_seconds())
+                    except (TypeError, ValueError, OverflowError):
+                        delay = math.inf
+                    with _rate_guard:
+                        deadline = max(_rate_deadlines.get(target.hostname, 0), time.monotonic() + delay)
+                        _rate_deadlines[target.hostname] = deadline
+                    raise RetryLater(max(0, deadline - time.monotonic()))
                 if response.status_code not in (200, 202, 400):
                     raise ProtocolError("Catalog request rejected", status_code=response.status_code)
                 if response.headers.get("content-encoding", "identity").lower() != "identity":
