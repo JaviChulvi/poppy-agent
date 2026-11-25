@@ -16,7 +16,7 @@ def test_installed_entry_point_registers_all_tools():
             tools[kwargs["name"]] = kwargs
 
     entry.load()(Context())
-    assert set(tools) == {"poppy_discover", "poppy_search", "poppy_conversation"}
+    assert set(tools) == {"poppy_discover", "poppy_search", "poppy_conversation", "poppy_catalog"}
 
 
 def test_hermes_session_can_read_after_receipt_and_freezes_after_unknown(monkeypatch, tmp_path):
@@ -427,3 +427,72 @@ def test_hermes_search_returns_bounded_complete_results(monkeypatch):
     assert result["success"] and result["truncated"]
     assert [item["domain"] for item in result["results"]] == ["first.example"]
     assert result["next_offset"] == 1
+
+
+def test_catalog_uses_operator_identity_and_separate_destination_policy(monkeypatch, tmp_path):
+    from cryptography.hazmat.primitives import serialization
+    import poppy_hermes.host as hermes
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    path = tmp_path / 'key.pem'
+    path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    for name, value in {'POPPY_SINGLE_USER': '1', 'POPPY_CLIENT_ID': 'https://agent.example/client.json',
+                        'POPPY_KEY_PATH': str(path), 'POPPY_KEY_ID': 'key', 'POPPY_USER_ID': 'user',
+                        'POPPY_STATE_DIR': str(tmp_path / 'state'), 'POPPY_UCP_PROFILE_URL': 'https://agent.example/.well-known/ucp',
+                        'POPPY_CONVERSATION_DESTINATIONS': 'shop.example=conversation.example',
+                        'POPPY_CATALOG_DESTINATIONS': 'shop.example=catalog.example'}.items():
+        monkeypatch.setenv(name, value)
+    calls = []
+    async def search(domain, query, **kwargs):
+        calls.append((domain, query, kwargs, await kwargs['pairwise_user_id']('issuer')))
+        return {'products': [{'name': 'shoe'}]}
+    monkeypatch.setattr(hermes, 'search_catalog', search)
+    host = hermes.Host()
+    try:
+        assert host.catalog('shop.example', 'shoe')['success']
+        assert host.catalog('shop.example', 'shoe')['success']
+        _, _, kwargs, first_id = calls[0]
+        assert calls[1][3] == first_id
+        assert kwargs['client_id'] == 'https://agent.example/client.json'
+        assert kwargs['platform_profile_url'] == 'https://agent.example/.well-known/ucp'
+        assert kwargs['authorize_destination']('https://catalog.example/mcp')
+        assert not kwargs['authorize_destination']('https://conversation.example/mcp')
+        assert not kwargs['authorize_destination']('https://catalog.example.evil/mcp')
+        monkeypatch.delenv('POPPY_CATALOG_DESTINATIONS')
+        assert host.catalog('shop.example', 'shoe')['success']
+        assert calls[-1][2]['authorize_destination'] is None
+        monkeypatch.delenv('POPPY_SINGLE_USER')
+        assert host.catalog('shop.example', 'shoe')['error'] == 'identity_not_configured'
+        assert len(calls) == 3
+    finally:
+        host.loop.call_soon_threadsafe(host.loop.stop)
+        host.thread.join()
+
+
+def test_catalog_tool_bounds_output_and_model_inputs(monkeypatch):
+    import poppy_hermes as module
+    import poppy_hermes.host as hermes
+    class Context:
+        def __init__(self): self.tools = {}
+        def register_tool(self, **kwargs): self.tools[kwargs['name']] = kwargs['handler']
+    ctx = Context()
+    module.register(ctx)
+    calls = []
+    monkeypatch.setattr(module, 'catalog', lambda *args: calls.append(args) or {'success': True})
+    handler = ctx.tools['poppy_catalog']
+    assert json.loads(handler({'domain': 'shop.example', 'query': 'shoes', 'client_id': 'attacker'}))['success']
+    assert calls == [('shop.example', 'shoes')]
+    assert json.loads(handler({'domain': 'shop.example', 'query': ''}))['error'] == 'invalid_input'
+
+    async def search(*args, **kwargs): return {'products': ['x' * 16000]}
+    monkeypatch.setattr(hermes, 'search_catalog', search)
+    monkeypatch.setattr(hermes, '_identity', lambda *args: (None, None, None))
+    for name in ('POPPY_CLIENT_ID', 'POPPY_KEY_PATH', 'POPPY_KEY_ID', 'POPPY_USER_ID', 'POPPY_UCP_PROFILE_URL'):
+        monkeypatch.setenv(name, 'configured')
+    monkeypatch.setenv('POPPY_SINGLE_USER', '1')
+    host = hermes.Host()
+    try:
+        assert host.catalog('shop.example', 'shoes')['error'] == 'response_too_large'
+    finally:
+        host.loop.call_soon_threadsafe(host.loop.stop)
+        host.thread.join()

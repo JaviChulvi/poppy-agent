@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
+from poppy_agent.catalog import search_catalog
 from poppy_agent.conversation import CloseOutcomeUnknown, OutcomeUnknown, ProtocolError, RetryLater, Signer, SignedOutConversation
 
 
@@ -23,6 +24,33 @@ def _pairwise_user_id(path, user_id, issuer):
         return db.execute("SELECT value FROM pairwise_ids WHERE user_id = ? AND issuer = ?", (user_id, issuer)).fetchone()[0]
 
 
+def _identity(domain, client_id, key_path, key_id, user_id, destination_setting):
+    signer = Signer(load_pem_private_key(Path(key_path).read_bytes(), password=None), key_id)
+    root = Path(os.environ.get("POPPY_STATE_DIR", str(Path.home() / ".local/state/poppy-agent")))
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    root_stat = root.lstat()
+    if not stat.S_ISDIR(root_stat.st_mode) or root_stat.st_uid != os.getuid() or root_stat.st_mode & 0o077:
+        raise ValueError("State directory is not private")
+    db = root / "pairwise.sqlite3"
+    descriptor = os.open(db, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise ValueError("State database is not private")
+    finally:
+        os.close(descriptor)
+    async def pairwise(issuer):
+        return _pairwise_user_id(db, user_id, issuer)
+    allowed_hosts = set()
+    for entry in os.environ.get(destination_setting, "").split(","):
+        company, separator, destination = entry.strip().lower().partition("=")
+        if separator and company.rstrip(".") == domain.lower().rstrip(".") and destination:
+            allowed_hosts.add(destination.rstrip("."))
+    def authorize_destination(url):
+        return urlsplit(url).hostname.lower().rstrip(".") in allowed_hosts
+    return signer, pairwise, authorize_destination if allowed_hosts else None
+
+
 class Host:
     """Own live sessions on one loop; opaque handles expire when Hermes restarts."""
     def __init__(self):
@@ -32,9 +60,40 @@ class Host:
         self.sessions = {}
         self.session_locks = {}
         self.starting = set()
+        self.catalog_tasks = set()
 
     def call(self, action, **params):
         return asyncio.run_coroutine_threadsafe(self._call(action, **params), self.loop).result()
+
+    def catalog(self, domain, query):
+        return asyncio.run_coroutine_threadsafe(self._catalog(domain, query), self.loop).result()
+
+    async def _catalog(self, domain, query):
+        client_id = os.environ.get("POPPY_CLIENT_ID")
+        key_path = os.environ.get("POPPY_KEY_PATH")
+        key_id = os.environ.get("POPPY_KEY_ID")
+        user_id = os.environ.get("POPPY_USER_ID")
+        profile_url = os.environ.get("POPPY_UCP_PROFILE_URL")
+        if os.environ.get("POPPY_SINGLE_USER") != "1" or not all((client_id, key_path, key_id, user_id, profile_url)):
+            return {"success": False, "error": "identity_not_configured"}
+        if len(self.catalog_tasks) >= 4:
+            return {"success": False, "error": "catalog_busy"}
+        task = asyncio.current_task()
+        self.catalog_tasks.add(task)
+        try:
+            signer, pairwise, authorize = _identity(domain, client_id, key_path, key_id, user_id, "POPPY_CATALOG_DESTINATIONS")
+            result = await search_catalog(domain, query, platform_profile_url=profile_url, client_id=client_id,
+                                          pairwise_user_id=pairwise, signer=signer, authorize_destination=authorize)
+            payload = {"success": True, "result": result}
+            if len(json.dumps(payload, ensure_ascii=True, allow_nan=False)) > 16000:
+                return {"success": False, "error": "response_too_large"}
+            return payload
+        except RetryLater:
+            return {"success": False, "error": "retry_later"}
+        except Exception:
+            return {"success": False, "error": "catalog_failed", "message": "Catalog search failed."}
+        finally:
+            self.catalog_tasks.discard(task)
 
     async def _call(self, action, *, domain=None, text=None, session=None):
         if action == "start":
@@ -69,32 +128,11 @@ class Host:
         handle = session
         try:
             if action == "start":
-                signer = Signer(load_pem_private_key(Path(key_path).read_bytes(), password=None), key_id)
-                root = Path(os.environ.get("POPPY_STATE_DIR", str(Path.home() / ".local/state/poppy-agent")))
-                root.mkdir(mode=0o700, parents=True, exist_ok=True)
-                root_stat = root.lstat()
-                if not stat.S_ISDIR(root_stat.st_mode) or root_stat.st_uid != os.getuid() or root_stat.st_mode & 0o077:
-                    raise ValueError("State directory is not private")
-                db = root / "pairwise.sqlite3"
-                descriptor = os.open(db, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
-                try:
-                    info = os.fstat(descriptor)
-                    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-                        raise ValueError("State database is not private")
-                finally:
-                    os.close(descriptor)
-                async def pairwise(issuer):
-                    return _pairwise_user_id(db, user_id, issuer)
-                allowed_hosts = set()
-                for entry in os.environ.get("POPPY_CONVERSATION_DESTINATIONS", "").split(","):
-                    company, separator, destination = entry.strip().lower().partition("=")
-                    if separator and company.rstrip(".") == domain.lower().rstrip(".") and destination:
-                        allowed_hosts.add(destination.rstrip("."))
-                def authorize_destination(url):
-                    return urlsplit(url).hostname.lower().rstrip(".") in allowed_hosts
+                signer, pairwise, authorize_destination = _identity(
+                    domain, client_id, key_path, key_id, user_id, "POPPY_CONVERSATION_DESTINATIONS")
                 conversation = SignedOutConversation(domain, client_id=client_id, pairwise_user_id=pairwise,
                                                      signer=signer, tenant_id="hermes",
-                                                     authorize_destination=authorize_destination if allowed_hosts else None)
+                                                     authorize_destination=authorize_destination)
                 await conversation.__aenter__()
                 handle = secrets.token_urlsafe(24)
                 self.sessions[handle] = conversation
@@ -177,3 +215,11 @@ def converse(action, **params):
         if _host is None:
             _host = Host()
     return _host.call(action, **params)
+
+
+def catalog(domain, query):
+    global _host
+    with _lock:
+        if _host is None:
+            _host = Host()
+    return _host.catalog(domain, query)
