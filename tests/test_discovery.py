@@ -246,6 +246,19 @@ def test_policy_covers_selected_version_and_resource_metadata(monkeypatch):
     assert result.document_source_url == seen[1]
 
 
+def test_null_version_url_cannot_select_unsupported_document(monkeypatch):
+    def handler(request):
+        if request.url.path == "/.well-known/poppy.json":
+            return httpx.Response(200, json={"protocol_version": "2.0",
+                "supported_versions": {"1.0": None},
+                "organization": {"name": "Example", "domain": "example.com"}, "web": {}})
+        return httpx.Response(404)
+    monkeypatch.setattr("poppy_agent._safe_client", client_for(handler))
+    with pytest.raises(DiscoveryError) as error:
+        discover("example.com")
+    assert error.value.code == "invalid_document"
+
+
 def test_empty_issuer_is_rejected(monkeypatch):
     def handler(request):
         if request.url.path == "/.well-known/poppy.json":
