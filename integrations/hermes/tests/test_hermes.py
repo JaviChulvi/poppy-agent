@@ -1,5 +1,6 @@
 import asyncio
 import json
+import pytest
 
 from cryptography.hazmat.primitives.asymmetric import ec
 from poppy_agent import DiscoveryError
@@ -17,6 +18,16 @@ def test_installed_entry_point_registers_all_tools():
 
     entry.load()(Context())
     assert set(tools) == {"poppy_discover", "poppy_search", "poppy_conversation", "poppy_catalog"}
+
+
+def test_installed_hermes_requires_sdk_with_catalog():
+    from importlib.metadata import requires, version
+    from packaging.requirements import Requirement
+
+    dependency = next(Requirement(item) for item in requires("poppy-hermes")
+                      if Requirement(item).name == "poppy-agent")
+    assert "0.1.3" not in dependency.specifier
+    assert version("poppy-agent") in dependency.specifier
 
 
 def test_hermes_session_can_read_after_receipt_and_freezes_after_unknown(monkeypatch, tmp_path):
@@ -493,6 +504,24 @@ def test_catalog_tool_bounds_output_and_model_inputs(monkeypatch):
     host = hermes.Host()
     try:
         assert host.catalog('shop.example', 'shoes')['error'] == 'response_too_large'
+    finally:
+        host.loop.call_soon_threadsafe(host.loop.stop)
+        host.thread.join()
+
+
+@pytest.mark.parametrize("delay,expected", [(2.2, 3), (float("inf"), None)])
+def test_catalog_preserves_rate_limit(monkeypatch, delay, expected):
+    import poppy_hermes.host as hermes
+    async def search(*args, **kwargs):
+        raise hermes.RetryLater(delay)
+    monkeypatch.setattr(hermes, 'search_catalog', search)
+    monkeypatch.setattr(hermes, '_identity', lambda *args: (None, None, None))
+    for name in ('POPPY_CLIENT_ID', 'POPPY_KEY_PATH', 'POPPY_KEY_ID', 'POPPY_USER_ID', 'POPPY_UCP_PROFILE_URL'):
+        monkeypatch.setenv(name, 'configured')
+    monkeypatch.setenv('POPPY_SINGLE_USER', '1')
+    host = hermes.Host()
+    try:
+        assert host.catalog('shop.example', 'shoes') == {'success': False, 'error': 'retry_later', 'retry_after': expected}
     finally:
         host.loop.call_soon_threadsafe(host.loop.stop)
         host.thread.join()

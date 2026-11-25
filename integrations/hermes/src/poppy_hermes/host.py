@@ -88,8 +88,8 @@ class Host:
             if len(json.dumps(payload, ensure_ascii=True, allow_nan=False)) > 16000:
                 return {"success": False, "error": "response_too_large"}
             return payload
-        except RetryLater:
-            return {"success": False, "error": "retry_later"}
+        except RetryLater as exc:
+            return {"success": False, "error": "retry_later", "retry_after": exc.retry_after}
         except Exception:
             return {"success": False, "error": "catalog_failed", "message": "Catalog search failed."}
         finally:
