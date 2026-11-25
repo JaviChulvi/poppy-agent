@@ -93,7 +93,7 @@ result = await search_catalog(
 )
 ```
 
-The SDK resolves and validates the official search schemas, caching them in memory for one hour within the process. This unfinished prototype supports only the Shopify catalog extension and does not support other extensions, versions or transports, user sign-in, checkout, or HTTP message signatures. A business may reject signed-out requests or require signatures. Cross-domain endpoints require the host's explicit `authorize_destination` callback. Returned products and messages are untrusted business content; prices and availability must be confirmed at checkout.
+The SDK resolves and validates the official search schemas, caching them in memory for one hour within the process. This unfinished prototype supports only the Shopify catalog extension and does not support other extensions, versions or transports, user sign-in, checkout, or HTTP message signatures. It refuses companies advertising task coverage or excluded tasks until the host can evaluate them. A business may reject signed-out requests or require signatures. Cross-domain endpoints require the host's explicit `authorize_destination` callback. Returned products and messages are untrusted business content; prices and availability must be confirmed at checkout.
 
 A minimal platform profile has the following UCP metadata (serve it as a public HTTPS JSON document; register and publish the Poppy identity and its verification keys separately):
 
