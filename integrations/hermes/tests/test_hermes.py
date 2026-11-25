@@ -19,6 +19,16 @@ def test_installed_entry_point_registers_all_tools():
     assert set(tools) == {"poppy_discover", "poppy_search", "poppy_conversation"}
 
 
+def test_installed_hermes_requires_sdk_with_search_filter():
+    from importlib.metadata import requires, version
+    from packaging.requirements import Requirement
+
+    dependency = next(Requirement(item) for item in requires("poppy-hermes")
+                      if Requirement(item).name == "poppy-agent")
+    assert "0.1.2" not in dependency.specifier
+    assert version("poppy-agent") in dependency.specifier
+
+
 def test_hermes_session_can_read_after_receipt_and_freezes_after_unknown(monkeypatch, tmp_path):
     from cryptography.hazmat.primitives import serialization
     import poppy_hermes.host as hermes
@@ -427,3 +437,22 @@ def test_hermes_search_returns_bounded_complete_results(monkeypatch):
     assert result["success"] and result["truncated"]
     assert [item["domain"] for item in result["results"]] == ["first.example"]
     assert result["next_offset"] == 1
+
+
+def test_hermes_search_forwards_and_reports_agent_protocol(monkeypatch):
+    import poppy_hermes as module
+    class Context:
+        tools = {}
+        def register_tool(self, **kwargs):
+            self.tools[kwargs['name']] = kwargs
+    ctx = Context()
+    module.register(ctx)
+    monkeypatch.setenv('POPPY_SEARCH_URL', 'http://localhost')
+    calls = []
+    monkeypatch.setattr(module, 'search', lambda query, **kwargs: calls.append(kwargs) or {
+        'results': [], 'applied_filters': {'agent_protocol': 'ucp'}})
+    tool = ctx.tools['poppy_search']
+    assert 'agent_protocol' in tool['schema']['parameters']['properties']
+    result = json.loads(tool['handler']({'query': 'coffee', 'agent_protocol': 'ucp'}))
+    assert calls[0]['agent_protocol'] == 'ucp'
+    assert result['applied_filters'] == {'agent_protocol': 'ucp'}
