@@ -232,7 +232,7 @@ async def discover_async(domain: str, *, authorize_url: Callable[[str], bool] | 
         _validate_document(document, host)
         initial_issuer = document.get("auth", {}).get("issuer")
         versions = document.get("supported_versions", {})
-        if not isinstance(versions, dict):
+        if not isinstance(versions, dict) or any(not isinstance(url, str) for url in versions.values()):
             raise DiscoveryError("invalid_document", "Invalid supported versions")
         candidates = [(document["protocol_version"], None)] + list(versions.items())
         compatible = []
