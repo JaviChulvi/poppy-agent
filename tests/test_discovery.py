@@ -42,6 +42,16 @@ def test_validates_discovery(version):
     assert result.to_dict()["input_domain"] == "example.com"
 
 
+@pytest.mark.parametrize("status", [403, 404, 500, 503])
+def test_http_errors_expose_status_code(monkeypatch, status):
+    monkeypatch.setattr("poppy_agent._safe_client", client_for(lambda request: httpx.Response(status)))
+    with pytest.raises(DiscoveryError) as error:
+        discover("example.com")
+    assert error.value.code == "http_error"
+    assert error.value.status_code == status
+    assert error.value.retry_after is None
+
+
 def test_invalid_and_private_domains():
     for domain in (None, "127.0.0.1"):
         with pytest.raises(DiscoveryError) as error:
