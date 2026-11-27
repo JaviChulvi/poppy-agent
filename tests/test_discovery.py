@@ -569,6 +569,19 @@ def test_transport_keeps_slow_viable_address_and_cleans_up(monkeypatch):
         assert sum(item.closed for item in streams) == 1
         assert not result.closed
 
+        class FailingStream(Stream):
+            async def aclose(self):
+                self.closed = True
+                raise RuntimeError('close failed')
+        streams = [FailingStream(), FailingStream()]
+        release.clear()
+        task = asyncio.create_task(backend.connect_tcp('example.com', 443, 1))
+        await asyncio.sleep(0.3)
+        release.set()
+        with pytest.raises(RuntimeError, match='close failed'):
+            await task
+        assert all(item.closed for item in streams)
+
         cancelled.clear()
         monkeypatch.setattr(backend.backend, 'connect_tcp', race)
         task = asyncio.create_task(backend.connect_tcp('example.com', 443, 1))
@@ -579,18 +592,20 @@ def test_transport_keeps_slow_viable_address_and_cleans_up(monkeypatch):
         assert cancelled.is_set()
 
         cleanup_started = asyncio.Event()
+        finish_cleanup = asyncio.Event()
         async def slow_cleanup(host, *args):
             if host == '8.8.8.8':
                 try:
                     await asyncio.sleep(10)
                 finally:
                     cleanup_started.set()
-                    await asyncio.sleep(10)
+                    await finish_cleanup.wait()
             return stream
         monkeypatch.setattr(backend.backend, 'connect_tcp', slow_cleanup)
         task = asyncio.create_task(backend.connect_tcp('example.com', 443, 1))
         await cleanup_started.wait()
         task.cancel()
+        finish_cleanup.set()
         with pytest.raises(asyncio.CancelledError):
             await task
         assert stream.closed

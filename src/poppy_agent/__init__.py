@@ -159,16 +159,24 @@ class _PublicBackend(httpcore.AsyncNetworkBackend):
         finally:
             for task in pending:
                 task.cancel()
-            closed = set()
+            async def cleanup():
+                results = await asyncio.gather(*tasks, return_exceptions=True)
+                streams = [result for result in results if not isinstance(result, BaseException)
+                           and (not succeeded or result is not winner)]
+                errors = await asyncio.gather(*(stream.aclose() for stream in streams), return_exceptions=True)
+                for error in errors:
+                    if isinstance(error, BaseException):
+                        raise error
+
+            cleanup_task = asyncio.create_task(cleanup())
             try:
-                for result in await asyncio.gather(*tasks, return_exceptions=True):
-                    if not isinstance(result, BaseException) and (not succeeded or result is not winner):
-                        await result.aclose()
-                        closed.add(id(result))
+                await asyncio.shield(cleanup_task)
             except BaseException:
-                for result in await asyncio.gather(*tasks, return_exceptions=True):
-                    if not isinstance(result, BaseException) and id(result) not in closed:
-                        await result.aclose()
+                try:
+                    await cleanup_task
+                finally:
+                    if succeeded:
+                        await winner.aclose()
                 raise
 
     async def connect_unix_socket(self, *args, **kwargs):
