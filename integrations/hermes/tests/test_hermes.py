@@ -25,7 +25,7 @@ def test_installed_hermes_requires_sdk_with_search_filter():
 
     dependency = next(Requirement(item) for item in requires("poppy-hermes")
                       if Requirement(item).name == "poppy-agent")
-    assert "0.1.2" not in dependency.specifier
+    assert "0.1.3" not in dependency.specifier
     assert version("poppy-agent") in dependency.specifier
 
 
@@ -456,3 +456,83 @@ def test_hermes_search_forwards_and_reports_agent_protocol(monkeypatch):
     result = json.loads(tool['handler']({'query': 'coffee', 'agent_protocol': 'ucp'}))
     assert calls[0]['agent_protocol'] == 'ucp'
     assert result['applied_filters'] == {'agent_protocol': 'ucp'}
+
+
+def test_hermes_filter_only_uses_sdk_validation(monkeypatch):
+    import httpx
+    import poppy_hermes as module
+    from poppy_agent.search import search
+    class Context:
+        def __init__(self):
+            self.tools = {}
+        def register_tool(self, **kwargs):
+            self.tools[kwargs['name']] = kwargs
+    ctx = Context()
+    module.register(ctx)
+    monkeypatch.setenv('POPPY_SEARCH_URL', 'http://localhost')
+    requests = []
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(200, json={'results': [], 'applied_filters': {'agent_protocol': 'ucp'}})
+    monkeypatch.setattr(module, 'search', lambda *args, **kwargs: search(*args, **kwargs, transport=httpx.MockTransport(handler)))
+    tool = ctx.tools['poppy_search']
+    assert {'required': ['agent_protocol']} in tool['schema']['parameters']['anyOf']
+    result = json.loads(tool['handler']({'agent_protocol': 'ucp', 'offset': 2}))
+    assert result['success'] and result['applied_filters'] == {'agent_protocol': 'ucp'}
+    assert 'q' not in requests[0].url.params and requests[0].url.params['offset'] == '2'
+    assert json.loads(tool['handler']({}))['error'] == 'search_failed'
+    assert len(requests) == 1
+
+
+def test_pairwise_database_contention_does_not_block_host_loop(monkeypatch, tmp_path):
+    import concurrent.futures
+    import sqlite3
+    import threading
+    from cryptography.hazmat.primitives import serialization
+    import poppy_hermes.host as hermes
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    key_path = tmp_path / 'key.pem'
+    key_path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    state = tmp_path / 'state'
+    state.mkdir(mode=0o700)
+    db = state / 'pairwise.sqlite3'
+    db.touch(mode=0o600)
+    for name, value in {'POPPY_SINGLE_USER': '1', 'POPPY_CLIENT_ID': 'https://agent.example/agent.json',
+                        'POPPY_KEY_PATH': str(key_path), 'POPPY_KEY_ID': 'key', 'POPPY_USER_ID': 'local-user',
+                        'POPPY_STATE_DIR': str(state)}.items():
+        monkeypatch.setenv(name, value)
+    entered = threading.Event()
+    ids = []
+    class Conversation:
+        def __init__(self, *args, pairwise_user_id, **kwargs):
+            self.pairwise = pairwise_user_id
+        async def __aenter__(self):
+            entered.set()
+            ids.append(await self.pairwise('https://company.example'))
+            return self
+        async def send(self, *args, **kwargs):
+            class Reply:
+                def model_dump(self, **kwargs):
+                    return {}
+            return Reply()
+    monkeypatch.setattr(hermes, 'SignedOutConversation', Conversation)
+    host = hermes.Host()
+    connection = sqlite3.connect(db)
+    connection.execute('BEGIN EXCLUSIVE')
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+            starts = [executor.submit(host.call, 'start', domain='company.example', text='hello') for _ in range(2)]
+            assert entered.wait(2)
+            async def progress():
+                return 'progress'
+            assert asyncio.run_coroutine_threadsafe(progress(), host.loop).result(timeout=1) == 'progress'
+            connection.commit()
+            assert all(start.result(timeout=5)['success'] for start in starts)
+        assert ids[0] == ids[1] and ids[0] != 'local-user'
+        assert hermes._pairwise_user_id(db, 'local-user', 'https://company.example') == ids[0]
+        assert db.stat().st_mode & 0o077 == 0 and state.stat().st_mode & 0o077 == 0
+    finally:
+        connection.close()
+        host.loop.call_soon_threadsafe(host.loop.stop)
+        host.thread.join()
