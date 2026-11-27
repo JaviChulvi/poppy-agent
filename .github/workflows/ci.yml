@@ -1,0 +1,57 @@
+name: Distribution tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  distributions:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.10', '3.11', '3.12', '3.13', '3.14']
+        distribution: [wheel, sdist]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Build both distributions
+        run: |
+          python -m pip install build
+          python -m build --outdir "$RUNNER_TEMP/dist" .
+          python -m build --outdir "$RUNNER_TEMP/dist" integrations/hermes
+      - name: Install and test SDK alone
+        shell: bash
+        run: |
+          python -m venv "$RUNNER_TEMP/test-env"
+          python="$RUNNER_TEMP/test-env/bin/python"
+          "$python" -m pip install pytest packaging setuptools wheel
+          if [[ '${{ matrix.distribution }}' == wheel ]]; then
+            sdk=("$RUNNER_TEMP"/dist/poppy_agent-*.whl)
+          else
+            sdk=("$RUNNER_TEMP"/dist/poppy_agent-*.tar.gz)
+          fi
+          "$python" -m pip install --no-build-isolation "${sdk[0]}"
+          cd "$RUNNER_TEMP"
+          "$python" -c 'import importlib.util; import poppy_agent; assert importlib.util.find_spec("poppy_hermes") is None; print(poppy_agent.__file__)'
+          "$python" -m pip check
+          "$python" -m pytest --import-mode=importlib -q "$GITHUB_WORKSPACE/tests"
+      - name: Install and test Hermes with the local SDK
+        shell: bash
+        run: |
+          python="$RUNNER_TEMP/test-env/bin/python"
+          if [[ '${{ matrix.distribution }}' == wheel ]]; then
+            hermes=("$RUNNER_TEMP"/dist/poppy_hermes-*.whl)
+          else
+            hermes=("$RUNNER_TEMP"/dist/poppy_hermes-*.tar.gz)
+          fi
+          "$python" -m pip install --no-index --no-build-isolation "${hermes[0]}"
+          "$python" -m pip check
+          cd "$RUNNER_TEMP"
+          "$python" -m pytest --import-mode=importlib -q "$GITHUB_WORKSPACE/tests" "$GITHUB_WORKSPACE/integrations/hermes/tests"
