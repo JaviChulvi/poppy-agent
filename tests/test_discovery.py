@@ -50,6 +50,7 @@ def test_http_errors_expose_status_code(monkeypatch, status):
     assert error.value.code == "http_error"
     assert error.value.status_code == status
     assert error.value.retry_after is None
+    assert error.value.rate_limit_url is None
 
 
 def test_invalid_and_private_domains():
@@ -117,6 +118,7 @@ def test_429_untrusted_retry_after_is_safe(monkeypatch, header, expected):
             discover('example.com')
         assert error.value.status_code == 429
         assert error.value.retry_after == expected
+        assert error.value.rate_limit_url == "https://example.com/.well-known/poppy.json"
     assert len(seen) == (1 if header.isdigit() and header != '0' else 2)
 
 
@@ -429,3 +431,74 @@ def test_authorization_delay_is_outside_network_timeout(monkeypatch):
         time.sleep(0.05)
         return True
     assert discover("example.com", authorize_url=authorize).protocol_version == "1.0"
+
+
+def test_transport_tries_next_address_within_timeout(monkeypatch):
+    import httpcore
+    from poppy_agent import _PublicBackend
+
+    async def run():
+        monkeypatch.setattr('poppy_agent._resolve_addresses', lambda host: asyncio.sleep(0, result=['2001:4860:4860::8888', '8.8.8.8']))
+        backend = _PublicBackend()
+        calls = []
+        async def connect(host, port, timeout, local_address, socket_options):
+            calls.append((host, timeout))
+            if len(calls) == 1:
+                await asyncio.sleep(timeout)
+                raise httpcore.ConnectTimeout()
+            return 'connected'
+        monkeypatch.setattr(backend.backend, 'connect_tcp', connect)
+        assert await backend.connect_tcp('example.com', 443, 0.1) == 'connected'
+        assert [call[0] for call in calls] == ['2001:4860:4860::8888', '8.8.8.8']
+        assert 0 < calls[1][1] <= 0.05
+    asyncio.run(run())
+
+
+def test_transport_all_fail_and_cancellation(monkeypatch):
+    import httpcore
+    from poppy_agent import _PublicBackend
+
+    async def run():
+        monkeypatch.setattr('poppy_agent._resolve_addresses', lambda host: asyncio.sleep(0, result=['8.8.8.8', '1.1.1.1']))
+        backend = _PublicBackend()
+        calls = []
+        async def fail(host, *args):
+            calls.append(host)
+            raise httpcore.ConnectTimeout()
+        monkeypatch.setattr(backend.backend, 'connect_tcp', fail)
+        with pytest.raises(httpcore.ConnectTimeout):
+            await backend.connect_tcp('example.com', 443, 1)
+        assert len(calls) == 2
+        async def cancel(host, *args):
+            raise asyncio.CancelledError()
+        monkeypatch.setattr(backend.backend, 'connect_tcp', cancel)
+        with pytest.raises(asyncio.CancelledError):
+            await backend.connect_tcp('example.com', 443, 1)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('field', ['document', 'map'])
+def test_oversized_version_is_safe_error(monkeypatch, field):
+    huge = '1' * 5000 + '.0'
+    document = {'protocol_version': huge if field == 'document' else '1.0',
+                'organization': {'name': 'Example', 'domain': 'example.com'}, 'web': {}}
+    if field == 'map':
+        document['supported_versions'] = {huge: 'https://example.com/version'}
+    monkeypatch.setattr('poppy_agent._safe_client', client_for(lambda request: httpx.Response(200, json=document)))
+    with pytest.raises(DiscoveryError) as error:
+        discover('example.com')
+    assert error.value.code == 'invalid_document'
+
+
+def test_rate_limit_url_after_redirect(monkeypatch):
+    monkeypatch.setattr('poppy_agent._rate_limits', {})
+    def handler(request):
+        if request.url.host == 'example.com':
+            return httpx.Response(302, headers={'location': 'https://other.example/.well-known/poppy.json'})
+        return httpx.Response(429, headers={'Retry-After': '60'})
+    monkeypatch.setattr('poppy_agent._safe_client', client_for(handler))
+    for _ in range(2):
+        with pytest.raises(DiscoveryError) as error:
+            discover('example.com')
+        assert error.value.rate_limit_url == 'https://other.example/.well-known/poppy.json'
+        assert error.value.rate_limit_url not in str(error.value)

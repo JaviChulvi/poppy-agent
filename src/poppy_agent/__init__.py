@@ -22,12 +22,13 @@ import httpx
 class DiscoveryError(Exception):
     """A safe error from discovery; ``code`` is suitable for programmatic use."""
 
-    def __init__(self, code: str, message: str, *, status_code: int | None = None, retry_after: int | None = None):
+    def __init__(self, code: str, message: str, *, status_code: int | None = None, retry_after: int | None = None, rate_limit_url: str | None = None):
         super().__init__(message)
         self.code = code
         self.message = message
         self.status_code = status_code
         self.retry_after = retry_after
+        self.rate_limit_url = rate_limit_url
 
 
 _rate_limits: dict[str, float] = {}
@@ -117,12 +118,15 @@ class _PublicBackend(httpcore.AsyncNetworkBackend):
         self.backend = httpcore.AnyIOBackend()
 
     async def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+        deadline = time.monotonic() + timeout if timeout is not None else None
         addresses = await _resolve_addresses(host)
         last_error = None
-        for address in addresses:
+        for index, address in enumerate(addresses):
+            remaining = max(0, deadline - time.monotonic()) if deadline is not None else None
+            attempt_timeout = remaining / (len(addresses) - index) if remaining is not None else None
             try:
-                return await self.backend.connect_tcp(address, port, timeout, local_address, socket_options)
-            except httpcore.ConnectError as exc:
+                return await self.backend.connect_tcp(address, port, attempt_timeout, local_address, socket_options)
+            except (httpcore.ConnectError, httpcore.ConnectTimeout) as exc:
                 last_error = exc
         raise last_error
 
@@ -148,7 +152,7 @@ async def _fetch(client, url, authorize_url, *, redirects=False, optional=False)
             raise DiscoveryError("invalid_url", "Expected a public HTTPS URL") from exc
         remaining = _rate_limited(url)
         if remaining is None or remaining > 0:
-            raise DiscoveryError("http_error", "Metadata request failed", status_code=429, retry_after=remaining)
+            raise DiscoveryError("http_error", "Metadata request failed", status_code=429, retry_after=remaining, rate_limit_url=url)
         try:
             await asyncio.wait_for(_assert_safe_url(url), timeout=15)
         except asyncio.TimeoutError as exc:
@@ -169,12 +173,12 @@ async def _fetch_response(client, url, *, redirects, optional):
     try:
         remaining = _rate_limited(url)
         if remaining is None or remaining > 0:
-            raise DiscoveryError("http_error", "Metadata request failed", status_code=429, retry_after=remaining)
+            raise DiscoveryError("http_error", "Metadata request failed", status_code=429, retry_after=remaining, rate_limit_url=url)
         async with client.stream("GET", url, headers={"Accept-Encoding": "identity"}) as response:
             if response.status_code == 429:
                 delay = _retry_delay(response.headers.get('retry-after', ''))
                 remaining = _rate_limited(url, delay) if delay is not None else None
-                raise DiscoveryError("http_error", "Metadata request failed", status_code=429, retry_after=remaining)
+                raise DiscoveryError("http_error", "Metadata request failed", status_code=429, retry_after=remaining, rate_limit_url=url)
             if response.is_redirect:
                 if not redirects or not response.headers.get("location"):
                     raise DiscoveryError("invalid_redirect", "Unexpected redirect")
@@ -211,7 +215,10 @@ async def _fetch_response(client, url, *, redirects, optional):
 def _version(value):
     if not isinstance(value, str) or not re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", value):
         raise DiscoveryError("invalid_document", "Invalid protocol version")
-    return tuple(map(int, value.split(".")))
+    try:
+        return tuple(map(int, value.split(".")))
+    except ValueError as exc:
+        raise DiscoveryError("invalid_document", "Invalid protocol version") from exc
 
 
 def _validate_document(document, host):
