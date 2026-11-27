@@ -1,6 +1,6 @@
 # poppy-agent
 
-A community Python SDK for the [Personal Agent Protocol](https://personalagentprotocol.org/docs/1.0/spec) (Poppy). It discovers known companies and starts signed-out conversations using an operator-provisioned identity. A separately packaged Hermes integration adds tools for discovery, configured-index search, and conversations.
+A community Python SDK for the [Personal Agent Protocol](https://personalagentprotocol.org/docs/1.0/spec) (Poppy). It discovers known companies and starts signed-out conversations using an operator-provisioned identity. A separately packaged Hermes integration adds tools for discovery, configured-index search, conversations, and experimental catalog search.
 
 ```bash
 python -m pip install .
@@ -111,6 +111,6 @@ A minimal platform profile has the following UCP metadata (serve it as a public 
 }
 ```
 
-The first schema load fetches up to 100 documents with a 30-second deadline; concurrent loads in the same process share the result. For Poppy 0.4, this client requires a P-256 identity key; Poppy 1.0 also accepts RSA. The implementation has been tested with simulated Poppy 0.4 and 1.0 requests, not against a live Poppy-verifying service. It is a Python SDK API and is not wired into Hermes.
+The first schema load fetches up to 100 documents with a 30-second deadline; concurrent loads in the same process share the result. For Poppy 0.4, this client requires a P-256 identity key; Poppy 1.0 also accepts RSA. The implementation has been tested with simulated Poppy 0.4 and 1.0 requests, not against a live Poppy-verifying service. It is available through the Python SDK and the experimental `poppy_catalog` Hermes tool.
 
 Catalog endpoints with percent escapes or dot segments are rejected, as are MCP endpoints also listed in the company’s Poppy `apis` because this client only implements MCP 2025-03-26; listed APIs require 2025-06-18 or later. A `429` raises `RetryLater` with the remaining delay and blocks further requests to that endpoint host in this process. Discovery and profile fetches use the metadata rate-limit handling described above and raise `DiscoveryError` on `429`. The operator must coordinate rate limits across processes and restarts; malformed or missing `Retry-After` blocks that host for the lifetime of the process.

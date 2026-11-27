@@ -1,6 +1,6 @@
 # poppy-hermes
 
-A separately packaged Hermes plugin for the community [Poppy Python SDK](https://github.com/JaviChulvi/poppy-agent). It provides tools to discover known companies, search an operator-configured index, and conduct signed-out conversations. It is not an official Poppy implementation.
+A separately packaged Hermes plugin for the community [Poppy Python SDK](https://github.com/JaviChulvi/poppy-agent). It provides tools to discover known companies, search an operator-configured index, conduct signed-out conversations, and search supported catalogs experimentally. It is not an official Poppy implementation.
 
 Neither distribution has been published to PyPI yet. From a checkout, install both packages in the Python environment used by Hermes, enable the plugin, and restart Hermes:
 
