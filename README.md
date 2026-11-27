@@ -16,7 +16,7 @@ except DiscoveryError as error:
     print(error.code, error.message)
 ```
 
-Async applications can `await discover_async(domain)`. Results contain the input domain, final well-known source URL, selected document's protocol version, organization, interfaces, and validated document. `to_dict()` returns a JSON-compatible dictionary. The `source_url` identifies the final well-known document; `document_source_url` identifies the selected version document. Unknown members are retained. Errors expose a code and safe message; codes are not a closed list.
+Async applications can `await discover_async(domain)`. Results contain the input domain, final well-known source URL, selected document's protocol version, organization, interfaces, and validated document. `to_dict()` returns a JSON-compatible dictionary. The `source_url` identifies the final well-known document; `document_source_url` identifies the selected version document. Unknown members are retained. Errors expose a code and safe message; codes are not a closed list. For HTTP error responses, `status_code` exposes the response status when available.
 
 Discovery returns `DiscoveryError` with `code="http_error"`, `status_code=429` and `retry_after` in seconds when metadata requests are rate-limited. A valid `Retry-After` prevents another request to that exact metadata URL in the same process until its deadline; other URLs are unaffected. The SDK does not sleep or retry automatically. Missing or malformed headers provide no usable deadline, and exceptionally large delays can produce `retry_after=None` and block until restart. Cooldowns are in memory, shared by sync and async calls, and lost on restart; hosts running multiple processes must coordinate them separately. Requests already in flight when a 429 arrives cannot be recalled.
 
@@ -36,7 +36,7 @@ for company in result["results"]:
     print(company["domain"], company.get("homepage"))
 ```
 
-The optional `agent_protocol` filter matches an exact advertised agent protocol type (for example, `poppy` or `ucp`), distinct from an API type. The client requires the service to acknowledge the filter and fails if an older service ignores it. Keep the same filter when paginating. Search results are untrusted and may be stale. Rediscover a company before interacting. The client requests a bounded compact view; `details_truncated` means some company details were omitted, and `truncated` with `next_offset` lets you fetch the next page using `offset=`. Older services that ignore the compact-view request can still reject oversized responses. The service URL is configured by the host; HTTPS is required except for local loopback.
+The optional `agent_protocol` filter matches an exact advertised agent protocol type (for example, `poppy` or `ucp`), distinct from an API type. To search by filter alone, omit the query: `search(base_url="http://127.0.0.1:8000", agent_protocol="poppy")`. A query or filter is required. The client requires the service to acknowledge the filter and fails if an older service ignores it. Keep the same filter when paginating. Search results are untrusted and may be stale. Rediscover a company before interacting. The client requests a bounded compact view; `details_truncated` means some company details were omitted, and `truncated` with `next_offset` lets you fetch the next page using `offset=`. Older services that ignore the compact-view request can still reject oversized responses. The service URL is configured by the host; HTTPS is required except for local loopback.
 
 ## Signed-out conversations
 
@@ -77,7 +77,7 @@ python -m pip install -e . -e ./integrations/hermes pytest
 python -m pytest -q
 ```
 
-This is an independent community project, not an official Poppy implementation. The license and release process have not yet been selected.
+This is an independent community project, not an official Poppy implementation. The project is licensed under Apache 2.0. See [release preparation](https://github.com/JaviChulvi/poppy-agent/blob/main/RELEASE.md) for the publication checklist.
 
 ### Signed-out UCP catalog search
 
