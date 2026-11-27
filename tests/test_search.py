@@ -151,6 +151,24 @@ def test_agent_protocol_filter_requires_service_acknowledgement():
             search('coffee', base_url='http://localhost', agent_protocol='ucp', transport=httpx.MockTransport(lambda _: httpx.Response(200, json=payload)))
 
 
+def test_filter_only_requires_acknowledgement_and_preserves_pagination():
+    def handler(request):
+        assert 'q' not in request.url.params
+        assert request.url.params['agent_protocol'] == 'ucp'
+        assert request.url.params['offset'] == '2'
+        return httpx.Response(200, json={'results': [{'domain': 'example.com'}],
+                                        'applied_filters': {'agent_protocol': 'ucp'},
+                                        'truncated': True, 'next_offset': 3})
+    result = search(base_url='http://localhost', agent_protocol='ucp', offset=2, limit=1,
+                    transport=httpx.MockTransport(handler))
+    assert result['next_offset'] == 3 and len(result['results']) == 1
+    with pytest.raises(SearchError):
+        search(base_url='http://localhost', agent_protocol='ucp',
+               transport=httpx.MockTransport(lambda _: httpx.Response(200, json={'results': []})))
+    with pytest.raises(SearchError):
+        search(base_url='http://localhost', transport=httpx.MockTransport(lambda _: pytest.fail('unexpected request')))
+
+
 @pytest.mark.parametrize('value', ['', '   ', 'x' * 201, 123])
 def test_invalid_agent_protocol(value):
     with pytest.raises(SearchError):
