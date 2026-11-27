@@ -215,6 +215,8 @@ async def _fetch_response(client, url, *, redirects, optional):
 def _version(value):
     if not isinstance(value, str) or not re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", value):
         raise DiscoveryError("invalid_document", "Invalid protocol version")
+    if any(len(part) > 4300 for part in value.split(".")):
+        raise DiscoveryError("invalid_document", "Invalid protocol version")
     try:
         return tuple(map(int, value.split(".")))
     except ValueError as exc:
