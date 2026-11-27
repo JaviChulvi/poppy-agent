@@ -123,7 +123,7 @@ class _PublicBackend(httpcore.AsyncNetworkBackend):
         last_error = None
         for index, address in enumerate(addresses):
             remaining = max(0, deadline - time.monotonic()) if deadline is not None else None
-            attempt_timeout = remaining / (len(addresses) - index) if remaining is not None else None
+            attempt_timeout = (remaining if index == len(addresses) - 1 else remaining / 2) if remaining is not None else None
             try:
                 return await self.backend.connect_tcp(address, port, attempt_timeout, local_address, socket_options)
             except (httpcore.ConnectError, httpcore.ConnectTimeout) as exc:

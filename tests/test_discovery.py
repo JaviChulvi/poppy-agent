@@ -502,3 +502,19 @@ def test_rate_limit_url_after_redirect(monkeypatch):
             discover('example.com')
         assert error.value.rate_limit_url == 'https://other.example/.well-known/poppy.json'
         assert error.value.rate_limit_url not in str(error.value)
+
+
+def test_many_addresses_allow_realistic_first_connection(monkeypatch):
+    import httpcore
+    from poppy_agent import _PublicBackend
+
+    async def run():
+        monkeypatch.setattr('poppy_agent._resolve_addresses', lambda host: asyncio.sleep(0, result=[f'8.8.8.{i}' for i in range(1, 21)]))
+        backend = _PublicBackend()
+        async def connect(host, port, timeout, local_address, socket_options):
+            if timeout < 1:
+                raise httpcore.ConnectTimeout()
+            return 'connected'
+        monkeypatch.setattr(backend.backend, 'connect_tcp', connect)
+        assert await backend.connect_tcp('example.com', 443, 10) == 'connected'
+    asyncio.run(run())
