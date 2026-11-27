@@ -577,4 +577,21 @@ def test_transport_keeps_slow_viable_address_and_cleans_up(monkeypatch):
         with pytest.raises(asyncio.CancelledError):
             await task
         assert cancelled.is_set()
+
+        cleanup_started = asyncio.Event()
+        async def slow_cleanup(host, *args):
+            if host == '8.8.8.8':
+                try:
+                    await asyncio.sleep(10)
+                finally:
+                    cleanup_started.set()
+                    await asyncio.sleep(10)
+            return stream
+        monkeypatch.setattr(backend.backend, 'connect_tcp', slow_cleanup)
+        task = asyncio.create_task(backend.connect_tcp('example.com', 443, 1))
+        await cleanup_started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert stream.closed
     asyncio.run(run())

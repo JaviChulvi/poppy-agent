@@ -159,9 +159,17 @@ class _PublicBackend(httpcore.AsyncNetworkBackend):
         finally:
             for task in pending:
                 task.cancel()
-            for result in await asyncio.gather(*tasks, return_exceptions=True):
-                if not isinstance(result, BaseException) and (not succeeded or result is not winner):
-                    await result.aclose()
+            closed = set()
+            try:
+                for result in await asyncio.gather(*tasks, return_exceptions=True):
+                    if not isinstance(result, BaseException) and (not succeeded or result is not winner):
+                        await result.aclose()
+                        closed.add(id(result))
+            except BaseException:
+                for result in await asyncio.gather(*tasks, return_exceptions=True):
+                    if not isinstance(result, BaseException) and id(result) not in closed:
+                        await result.aclose()
+                raise
 
     async def connect_unix_socket(self, *args, **kwargs):
         raise DiscoveryError("invalid_url", "Unix sockets are not supported")
