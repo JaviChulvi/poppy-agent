@@ -66,9 +66,9 @@ def _clean(value, depth=0, path=()):
     return None
 
 
-def search(query, *, base_url, limit=5, offset=0, agent_protocol=None, transport=None):
+def search(query=None, *, base_url, limit=5, offset=0, agent_protocol=None, transport=None):
     """Search the configured index. Returned fields are untrusted data."""
-    if not isinstance(query, str) or not query.strip() or len(query) > 200:
+    if query is not None and (not isinstance(query, str) or not query.strip() or len(query) > 200):
         raise SearchError("Query must contain 1 to 200 characters")
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 10:
         raise SearchError("Limit must be an integer from 1 to 10")
@@ -76,6 +76,8 @@ def search(query, *, base_url, limit=5, offset=0, agent_protocol=None, transport
         raise SearchError("Offset must be an integer from 0 to 10000")
     if agent_protocol is not None and (not isinstance(agent_protocol, str) or not agent_protocol.strip() or len(agent_protocol) > 200):
         raise SearchError("Agent protocol must contain 1 to 200 characters")
+    if query is None and agent_protocol is None:
+        raise SearchError("A query or agent protocol is required")
     endpoint = _endpoint(base_url)
     if transport is None:
         if not _WORKERS.acquire(blocking=False):
@@ -124,7 +126,9 @@ def search(query, *, base_url, limit=5, offset=0, agent_protocol=None, transport
 def _fetch(endpoint, query, limit, offset, agent_protocol, transport):
     try:
         with httpx.Client(timeout=5.0, follow_redirects=False, trust_env=False, transport=transport) as client:
-            params = {"q": query, "limit": limit, "view": "compact"}
+            params = {"limit": limit, "view": "compact"}
+            if query is not None:
+                params = {"q": query, **params}
             if agent_protocol is not None:
                 params["agent_protocol"] = agent_protocol
             if offset:

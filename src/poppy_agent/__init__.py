@@ -182,7 +182,7 @@ async def _fetch_response(client, url, *, redirects, optional):
             if optional and response.status_code == 404:
                 return None, None
             if response.status_code != 200:
-                raise DiscoveryError("http_error", "Metadata request failed")
+                raise DiscoveryError("http_error", "Metadata request failed", status_code=response.status_code)
             if response.headers.get("content-encoding", "identity").lower() != "identity":
                 raise DiscoveryError("invalid_document", "Compressed metadata is not supported")
             body = bytearray()
