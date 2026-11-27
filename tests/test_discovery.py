@@ -93,7 +93,8 @@ def test_429_blocks_same_metadata_url_across_sync_and_async_calls(monkeypatch):
             call()
         assert error.value.code == 'http_error'
         assert error.value.status_code == 429
-        assert 1 <= error.value.retry_after <= 60
+        # Floating-point deadline arithmetic can round the remaining delay just above 60.
+        assert 1 <= error.value.retry_after <= 61
     assert seen == ['https://example.com/.well-known/poppy.json']
     async def concurrent_attempts():
         return await asyncio.gather(*(discover_async('example.com') for _ in range(10)), return_exceptions=True)
