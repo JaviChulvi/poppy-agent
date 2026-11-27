@@ -450,7 +450,7 @@ def test_transport_tries_next_address_within_timeout(monkeypatch):
         monkeypatch.setattr(backend.backend, 'connect_tcp', connect)
         assert await backend.connect_tcp('example.com', 443, 0.1) == 'connected'
         assert [call[0] for call in calls] == ['2001:4860:4860::8888', '8.8.8.8']
-        assert 0 < calls[1][1] <= 0.05
+        assert 0 < calls[1][1] <= 0.1
     asyncio.run(run())
 
 
@@ -517,4 +517,64 @@ def test_many_addresses_allow_realistic_first_connection(monkeypatch):
             return 'connected'
         monkeypatch.setattr(backend.backend, 'connect_tcp', connect)
         assert await backend.connect_tcp('example.com', 443, 10) == 'connected'
+    asyncio.run(run())
+
+
+def test_transport_keeps_slow_viable_address_and_cleans_up(monkeypatch):
+    import httpcore
+    from poppy_agent import _PublicBackend
+
+    async def run():
+        monkeypatch.setattr('poppy_agent._resolve_addresses', lambda host: asyncio.sleep(0, result=['8.8.8.8', '1.1.1.1']))
+        backend = _PublicBackend()
+        class Stream:
+            closed = False
+            async def aclose(self):
+                self.closed = True
+        stream = Stream()
+        calls = []
+        async def connect(host, port, timeout, local_address, socket_options):
+            calls.append((host, timeout, local_address, socket_options))
+            if host == '8.8.8.8':
+                await asyncio.sleep(0.06)
+                return stream
+            raise httpcore.ConnectError()
+        monkeypatch.setattr(backend.backend, 'connect_tcp', connect)
+        assert await backend.connect_tcp('example.com', 443, 0.1, 'local', ['option']) is stream
+        assert not stream.closed
+        assert len(calls) == 2 and calls[0][2:] == ('local', ['option'])
+
+        cancelled = asyncio.Event()
+        async def race(host, *args):
+            if host == '8.8.8.8':
+                try:
+                    await asyncio.sleep(10)
+                finally:
+                    cancelled.set()
+            return stream
+        monkeypatch.setattr(backend.backend, 'connect_tcp', race)
+        assert await backend.connect_tcp('example.com', 443, 1) is stream
+        assert cancelled.is_set() and not stream.closed
+
+        release = asyncio.Event()
+        streams = [Stream(), Stream()]
+        async def simultaneous(host, *args):
+            await release.wait()
+            return streams[host == '1.1.1.1']
+        monkeypatch.setattr(backend.backend, 'connect_tcp', simultaneous)
+        task = asyncio.create_task(backend.connect_tcp('example.com', 443, 1))
+        await asyncio.sleep(0.3)
+        release.set()
+        result = await task
+        assert sum(item.closed for item in streams) == 1
+        assert not result.closed
+
+        cancelled.clear()
+        monkeypatch.setattr(backend.backend, 'connect_tcp', race)
+        task = asyncio.create_task(backend.connect_tcp('example.com', 443, 1))
+        await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert cancelled.is_set()
     asyncio.run(run())

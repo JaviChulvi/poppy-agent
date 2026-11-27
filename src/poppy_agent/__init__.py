@@ -119,16 +119,49 @@ class _PublicBackend(httpcore.AsyncNetworkBackend):
 
     async def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
         deadline = time.monotonic() + timeout if timeout is not None else None
-        addresses = await _resolve_addresses(host)
+        try:
+            addresses = await asyncio.wait_for(_resolve_addresses(host), timeout=timeout)
+        except asyncio.TimeoutError as exc:
+            raise httpcore.ConnectTimeout() from exc
+        pending = set()
+        tasks = set()
+        winner = None
+        succeeded = False
         last_error = None
-        for index, address in enumerate(addresses):
-            remaining = max(0, deadline - time.monotonic()) if deadline is not None else None
-            attempt_timeout = (remaining if index == len(addresses) - 1 else remaining / 2) if remaining is not None else None
-            try:
-                return await self.backend.connect_tcp(address, port, attempt_timeout, local_address, socket_options)
-            except (httpcore.ConnectError, httpcore.ConnectTimeout) as exc:
-                last_error = exc
-        raise last_error
+        next_address = iter(addresses)
+        delay = min(0.25, timeout / 2) if timeout is not None else 0.25
+        try:
+            while True:
+                remaining = max(0, deadline - time.monotonic()) if deadline is not None else None
+                if remaining == 0:
+                    raise httpcore.ConnectTimeout()
+                address = next(next_address, None)
+                if address is not None:
+                    task = asyncio.create_task(self.backend.connect_tcp(
+                        address, port, remaining, local_address, socket_options))
+                    pending.add(task)
+                    tasks.add(task)
+                if not pending:
+                    raise last_error
+                wait = min(delay, remaining) if address is not None and remaining is not None else delay if address is not None else remaining
+                done, pending = await asyncio.wait(pending, timeout=wait, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    try:
+                        stream = task.result()
+                    except (httpcore.ConnectError, httpcore.ConnectTimeout) as exc:
+                        last_error = exc
+                    else:
+                        if winner is None:
+                            winner = stream
+                if winner is not None:
+                    succeeded = True
+                    return winner
+        finally:
+            for task in pending:
+                task.cancel()
+            for result in await asyncio.gather(*tasks, return_exceptions=True):
+                if not isinstance(result, BaseException) and (not succeeded or result is not winner):
+                    await result.aclose()
 
     async def connect_unix_socket(self, *args, **kwargs):
         raise DiscoveryError("invalid_url", "Unix sockets are not supported")
