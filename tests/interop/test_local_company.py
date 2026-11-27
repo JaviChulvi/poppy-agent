@@ -90,7 +90,7 @@ def test_signed_out_conversation_over_tls(monkeypatch, tmp_path, wait):
                     _, session = verify(token, delegated)
                     assert dlg_header['kid'] == 'identity-key'
                     assert delegation['iss'] == session['iss'] == 'https://agent.example/agent.json'
-                    assert delegation['iat'] <= now.timestamp() < delegation['exp']
+                    assert delegation['iat'] <= datetime.now(timezone.utc).timestamp() < delegation['exp']
                     assert session['aud'] == 'https://company.example' and session['sub'] == 'test-user'
                     assert session['htm'] == method and session['htu'] == 'https://company.example' + path
                     assert headers['poppy-version'] == '1.0'
@@ -169,7 +169,7 @@ def test_signed_out_conversation_over_tls(monkeypatch, tmp_path, wait):
         finally:
             server.close()
             await server.wait_closed()
-        assert not errors
+            assert not errors, errors
         assert len(requests) == 4
         assert requests[0][2] == {'id': 'message_1', 'message': {'author': {'type': 'agent'}, 'text': 'Hello'}}
         assert requests[2][2] == {'id': 'message_2', 'message': {'author': {'type': 'agent'},
