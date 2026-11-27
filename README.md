@@ -76,4 +76,4 @@ python -m pip install -e . -e ./integrations/hermes pytest
 python -m pytest -q
 ```
 
-This is an independent community project, not an official Poppy implementation. The license and release process have not yet been selected.
+This is an independent community project, not an official Poppy implementation. The project is licensed under Apache 2.0. The release process has not yet been selected.

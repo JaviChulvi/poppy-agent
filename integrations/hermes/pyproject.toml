@@ -1,13 +1,19 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "poppy-hermes"
 version = "0.1.3"
 description = "Hermes integration for the Poppy Python SDK"
+readme = "README.md"
 requires-python = ">=3.10"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 dependencies = ["poppy-agent>=0.1.3,<0.2"]
+
+[project.urls]
+Repository = "https://github.com/JaviChulvi/poppy-agent"
 
 [project.entry-points."hermes_agent.plugins"]
 poppy = "poppy_hermes:register"
