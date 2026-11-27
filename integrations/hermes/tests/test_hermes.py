@@ -503,12 +503,18 @@ def test_pairwise_database_contention_does_not_block_host_loop(monkeypatch, tmp_
                         'POPPY_STATE_DIR': str(state)}.items():
         monkeypatch.setenv(name, value)
     entered = threading.Event()
+    store_id = hermes._pairwise_user_id
+
+    def notify_when_storing(*args):
+        entered.set()
+        return store_id(*args)
+
+    monkeypatch.setattr(hermes, '_pairwise_user_id', notify_when_storing)
     ids = []
     class Conversation:
         def __init__(self, *args, pairwise_user_id, **kwargs):
             self.pairwise = pairwise_user_id
         async def __aenter__(self):
-            entered.set()
             ids.append(await self.pairwise('https://company.example'))
             return self
         async def send(self, *args, **kwargs):
