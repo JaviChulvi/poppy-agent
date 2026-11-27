@@ -5,7 +5,7 @@ This checklist prepares the independent `poppy-agent` SDK and `poppy-hermes` int
 ## Before building
 
 1. Choose and review the exact commit to release, including any pending changes. Run the distribution CI on that commit; the [distribution verification PR](https://github.com/JaviChulvi/poppy-agent/pull/19) adds wheel and source-install tests across Python versions. Ensure that it has been merged and its checks pass before relying on it.
-2. Check the current names and versions in both `pyproject.toml` files. Both are `0.1.3` at the time of writing; this is not an instruction to release that version. Choose unused versions after deciding which changes to include. Ensure the Hermes dependency range includes the SDK version being released and any SDK features it uses. Update stale statements about publication in both READMEs as part of the release commit.
+2. Check the current names and versions in both `pyproject.toml` files. Choose unused versions after deciding which changes to include. Ensure the Hermes dependency range includes the SDK version being released and any SDK features it uses. Update stale statements about publication in both READMEs as part of the release commit.
 3. Check name availability and ownership separately on [PyPI](https://pypi.org/) and [TestPyPI](https://test.pypi.org/). A name that is currently absent is not reserved. A TestPyPI project and account are separate from PyPI.
 4. Review the artifact contents and metadata, including both READMEs, the license files, Python requirements, dependency ranges, and `hermes_agent.plugins` entry point. Confirm the repository link will be accessible to the intended audience; publication and repository visibility are separate decisions.
 

@@ -84,7 +84,7 @@ class Host:
                 finally:
                     os.close(descriptor)
                 async def pairwise(issuer):
-                    return _pairwise_user_id(db, user_id, issuer)
+                    return await asyncio.to_thread(_pairwise_user_id, db, user_id, issuer)
                 allowed_hosts = set()
                 for entry in os.environ.get("POPPY_CONVERSATION_DESTINATIONS", "").split(","):
                     company, separator, destination = entry.strip().lower().partition("=")
