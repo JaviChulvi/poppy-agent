@@ -515,7 +515,7 @@ async def _continue_conversation(root, path, domain, reference, complete, send_f
 
 
 async def _continue_locked(root, path, domain, reference, complete, lock_fd, send_follow_up=False):
-    from poppy_agent.conversation import ProtocolError, SignedOutConversation
+    from poppy_agent.conversation import ProtocolError, RetryLater, SignedOutConversation
     from .continuation import claim
 
     if not reference:
@@ -536,6 +536,8 @@ async def _continue_locked(root, path, domain, reference, complete, lock_fd, sen
                 print('Local reference deleted; the company conversation was not closed.')
             return
         data = receipt.data
+        if data.get('retry_at', 0) > time.time():
+            raise DirectConsoleError('The company asked this conversation to wait. Try the private read again after the retry interval.')
         if send_follow_up and data.get('follow_up_pending'):
             raise DirectConsoleError('A previous follow-up is unresolved. Do not resend; continue with a private read to check for its message.')
         if send_follow_up and (not data.get('follow_up_ready') or data.get('closed_observed')
@@ -702,9 +704,16 @@ async def _continue_locked(root, path, domain, reference, complete, lock_fd, sen
                     page = (await conversation.send(draft, wait=10, message_id=message_id) if send_follow_up
                             else await conversation.read_events(wait=10, allow_cursor_replay=False))
                 except BaseException as exc:
+                    if isinstance(exc, RetryLater):
+                        if send_follow_up:
+                            data.pop('follow_up_pending', None)
+                        if exc.retry_after is not None:
+                            data['retry_at'] = time.time() + exc.retry_after
+                        receipt.update(data)
+                        delay = f' after {exc.retry_after} seconds' if exc.retry_after is not None else ' later'
+                        raise DirectConsoleError('The company rate-limited this request. Repeat the private read' + delay + '.') from None
                     if send_follow_up:
-                        from poppy_agent.conversation import _POST_REJECTIONS
-                        if isinstance(exc, ProtocolError) and (exc.status_code, exc.code) in _POST_REJECTIONS:
+                        if isinstance(exc, ProtocolError):
                             data.pop('follow_up_pending', None)
                             receipt.update(data)
                             print('The company refused the follow-up. Continue with a private read before trying another message.', flush=True)

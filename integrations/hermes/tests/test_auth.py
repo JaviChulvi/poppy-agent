@@ -931,7 +931,7 @@ def test_private_follow_up_requires_prior_completed_bound_read(monkeypatch, tmp_
         asyncio.run(auth.run('continue-conversation', 'example.com', [], reference='reference', send_follow_up=True))
 
 
-@pytest.mark.parametrize('mode', ['success', 'decline', 'uncertain', 'original', 'original_with_newline', 'rejected'])
+@pytest.mark.parametrize('mode', ['success', 'decline', 'uncertain', 'original', 'original_with_newline', 'rejected', 'preflight_rate_limit'])
 def test_private_follow_up_reviews_and_pins_exact_agent_request(monkeypatch, tmp_path, capsys, mode):
     from contextlib import contextmanager
     from copy import deepcopy
@@ -988,6 +988,7 @@ def test_private_follow_up_reviews_and_pins_exact_agent_request(monkeypatch, tmp
             assert receipt.data.get('follow_up_pending')
             sent.append(body)
             if mode == 'uncertain': raise sdk.OutcomeUnknown(message_id)
+            if mode == 'preflight_rate_limit': raise sdk.RetryLater(60)
             if mode == 'rejected': raise sdk.ProtocolError('closed', status_code=409, code='conversation_closed')
             return SimpleNamespace(working=False, has_more=False, closed=False, events=[],
                                    model_dump=lambda **kw: {'events': [], 'working': False})
@@ -1010,7 +1011,10 @@ def test_private_follow_up_reviews_and_pins_exact_agent_request(monkeypatch, tmp
     def answer(prompt):
         return ('NO' if mode == 'decline' else 'SEND') if 'SEND' in prompt else ('find order' if mode.startswith('original') else 'Please check the order again.')
     monkeypatch.setattr('builtins.input', answer)
-    if mode.startswith('original'):
+    if mode == 'preflight_rate_limit':
+        with pytest.raises(ValueError, match='60 seconds'):
+            asyncio.run(auth.run('continue-conversation', 'example.com', [], reference='reference', send_follow_up=True))
+    elif mode.startswith('original'):
         with pytest.raises(ValueError, match='Invalid follow-up'):
             asyncio.run(auth.run('continue-conversation', 'example.com', [], reference='reference', send_follow_up=True))
     elif mode == 'rejected':
@@ -1029,6 +1033,11 @@ def test_private_follow_up_reviews_and_pins_exact_agent_request(monkeypatch, tmp
             assert receipt.data.get('follow_up_pending')
             with pytest.raises(ValueError):
                 asyncio.run(auth.run('continue-conversation', 'example.com', [], reference='reference', send_follow_up=True))
+            assert len(sent) == 1
+        elif mode == 'preflight_rate_limit':
+            assert not receipt.data.get('follow_up_pending') and not receipt.data['follow_up_ready']
+            with pytest.raises(ValueError, match='wait'):
+                asyncio.run(auth.run('continue-conversation', 'example.com', [], reference='reference'))
             assert len(sent) == 1
         elif mode == 'rejected':
             assert not receipt.data.get('follow_up_pending') and not receipt.data['follow_up_ready']
