@@ -31,10 +31,21 @@ def test_catalog_does_not_bypass_advertised_task_coverage(version, coverage, mon
 
 
 @pytest.mark.parametrize('version', ['0.4', '1.0', '1.0-rsa'])
-@pytest.mark.parametrize('mode', ['sse', 'http_error', 'rpc_error', 'session_ended', 'session_ended_flat', 'rate_limit', 'rate_limit_date', 'rate_limit_invalid'])
+@pytest.mark.parametrize('mode', ['sse', 'sse_cr_fragmented', 'sse_large', 'prior_rate', 'invalid_init', 'init_cancelled', 'cleanup_failure', 'http_error', 'rpc_error', 'session_ended', 'session_ended_flat', 'rate_limit', 'rate_limit_date', 'rate_limit_invalid'])
 def test_sdk_discovery_authorization_and_mcp_stream(mode, version, monkeypatch):
     import poppy_agent
-    monkeypatch.setattr(catalog, '_rate_deadlines', {})
+    monkeypatch.setattr(poppy_agent, '_rate_limits', {})
+    scanned = []
+    if mode == 'sse_large':
+        compiled = catalog._SSE_LINE_END
+        class Counting:
+            def search(self, data, offset):
+                match = compiled.search(data, offset)
+                scanned.append((match.start() + 1 if match else len(data)) - offset)
+                return match
+        monkeypatch.setattr(catalog, '_SSE_LINE_END', Counting())
+    if mode == 'prior_rate':
+        poppy_agent._rate_limited('https://partner.example', 60)
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048) if version == '1.0-rsa' else ec.generate_private_key(ec.SECP256R1())
     version = version.removesuffix('-rsa')
     capability = {'version': catalog.VERSION, 'spec': catalog.SPEC, 'schema': catalog.SCHEMA}
@@ -65,12 +76,23 @@ def test_sdk_discovery_authorization_and_mcp_stream(mode, version, monkeypatch):
             return httpx.Response(200, json=business)
         if req.url.host == 'agent.example':
             return httpx.Response(200, json=platform)
+        if req.method == 'DELETE':
+            assert req.headers['mcp-session-id'] == 'session'
+            return httpx.Response(503 if mode == 'cleanup_failure' else 204)
         message = json.loads(req.content)
         if message['method'] == 'initialize' and mode.startswith('rate_limit'):
             from datetime import datetime, timedelta, timezone
             from email.utils import format_datetime
             value = format_datetime(datetime.now(timezone.utc) + timedelta(seconds=60), usegmt=True) if mode == 'rate_limit_date' else 'invalid' if mode == 'rate_limit_invalid' else '60'
             return httpx.Response(429, headers={'Retry-After': value})
+        if message['method'] == 'initialize' and mode == 'init_cancelled':
+            class Cancelled(httpx.AsyncByteStream):
+                async def __aiter__(self):
+                    raise asyncio.CancelledError()
+                    yield b''
+            return httpx.Response(200, headers={'Mcp-Session-Id': 'session'}, stream=Cancelled())
+        if message['method'] == 'initialize' and mode == 'invalid_init':
+            return httpx.Response(200, headers={'Mcp-Session-Id': 'session'}, content=b'invalid')
         if message['method'] == 'initialize':
             return httpx.Response(200, headers={'Mcp-Session-Id': 'session'}, json={'jsonrpc': '2.0', 'id': 1, 'result': {'protocolVersion': '2025-03-26'}})
         if message['method'] == 'notifications/initialized':
@@ -84,6 +106,15 @@ def test_sdk_discovery_authorization_and_mcp_stream(mode, version, monkeypatch):
         if mode == 'rpc_error':
             return httpx.Response(200, json={'jsonrpc': '2.0', 'id': 2, 'error': {'code': -32603}})
         result = {'jsonrpc': '2.0', 'id': 2, 'result': {'structuredContent': {'ucp': {'version': catalog.VERSION, 'capabilities': {catalog.CAPABILITY: [{'version': catalog.VERSION}], catalog.EXTENSION: [{'version': catalog.VERSION}]}}, 'products': [{'id': 'shoe'}]}}}
+        if mode in ('sse_cr_fragmented', 'sse_large'):
+            if mode == 'sse_large':
+                result['result']['structuredContent']['padding'] = 'x' * 100000
+            class Fragments(httpx.AsyncByteStream):
+                async def __aiter__(self):
+                    payload = b'\xef\xbb\xbfdata: ' + json.dumps(result).encode() + b'\r\r'
+                    for offset in range(0, len(payload), 7):
+                        yield payload[offset:offset + 7]
+            return httpx.Response(200, headers={'Content-Type': 'text/event-stream'}, stream=Fragments())
         return httpx.Response(200, headers={'Content-Type': 'text/event-stream'}, content=('event: message\ndata: ' + json.dumps(result) + '\n\n').encode())
     def client(**kwargs): return httpx.AsyncClient(transport=httpx.MockTransport(handle))
     async def resolve(host): return ['93.184.216.34']
@@ -100,23 +131,34 @@ def test_sdk_discovery_authorization_and_mcp_stream(mode, version, monkeypatch):
         assert not any(req.url.host == 'partner.example' for req in seen)
         allowed = []
         kwargs['authorize_destination'] = lambda url: allowed.append(url) or True
-        if mode.startswith('rate_limit'):
+        if mode.startswith('rate_limit') or mode == 'prior_rate':
             from poppy_agent.conversation import RetryLater
             for _ in range(2):
                 with pytest.raises(RetryLater) as error:
                     await catalog.search_catalog('example.com', 'shoes', **kwargs)
                 assert error.value.retry_after is None if mode == 'rate_limit_invalid' else error.value.retry_after > 0
-        elif mode in ('sse', 'session_ended', 'session_ended_flat'):
+        elif mode in ('sse', 'sse_cr_fragmented', 'sse_large', 'session_ended', 'session_ended_flat'):
             result = await catalog.search_catalog('example.com', 'shoes', **kwargs)
             assert result['products'][0]['id'] == 'shoe'
         else:
-            with pytest.raises(ProtocolError):
+            with pytest.raises(asyncio.CancelledError if mode == 'init_cancelled' else ProtocolError):
                 await catalog.search_catalog('example.com', 'shoes', **kwargs)
-        assert allowed == ['https://partner.example/mcp'] * (2 if mode.startswith('rate_limit') else 1)
+        assert allowed == ['https://partner.example/mcp'] * (2 if mode.startswith('rate_limit') or mode == 'prior_rate' else 1)
     asyncio.run(run())
     assert any(str(r.url) == 'https://agent.example/profiles/agent%20one.json?version=1&mode=public' for r in seen)
-    requests = [r for r in seen if r.url.host == 'partner.example']
+    cleanup = [r for r in seen if r.url.host == 'partner.example' and r.method == 'DELETE']
+    requests = [r for r in seen if r.url.host == 'partner.example' and r.method == 'POST']
+    if mode == 'prior_rate':
+        assert not requests and not cleanup
+        return
+    if mode == 'sse_large':
+        assert sum(scanned) < 102000
     if mode.startswith('rate_limit'):
+        assert poppy_agent._rate_limited('https://partner.example') is None if mode == 'rate_limit_invalid' else poppy_agent._rate_limited('https://partner.example') > 0
+        assert len(requests) == 1
+        return
+    assert len(cleanup) == 1
+    if mode in ('invalid_init', 'init_cancelled'):
         assert len(requests) == 1
         return
     assert len(requests) == (4 if mode in ('session_ended', 'session_ended_flat') else 3)
