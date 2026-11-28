@@ -71,6 +71,8 @@ def test_genuine_direct_flow_with_loopback_browser(monkeypatch, tmp_path, capsys
             async with httpx.AsyncClient(trust_env=False) as other_browser:
                 rejected = await other_browser.get(server.redirect_uri, params={'state': values['state'][0], 'iss': company.identifier, 'code': 'attacker-code'})
                 assert rejected.status_code == 400 and not task.done()
+            wrong_state = await browser.get(server.redirect_uri, params={'state': 'wrong', 'iss': company.identifier, 'error': 'access_denied'})
+            assert wrong_state.status_code == 400 and not task.done()
             response = await browser.get(server.redirect_uri, params={'state': values['state'][0], 'iss': company.identifier, 'code': 'fixture-code'})
             assert response.status_code == 303 and response.headers['location'] == '/done'
             await task

@@ -114,10 +114,12 @@ async def _direct_sign_in(company, client_id, signer, pairwise, authorize, root,
         details = await flow.start(scopes)
         await _assert_safe_url(details['authorization_url'])
         listener.authorization_url = details['authorization_url']
+        async def complete(callback):
+            issued_at = time.time()
+            return await flow.finish(callback, provenance=browser_binding), issued_at
+        listener.complete = complete
         print('Open this local URL in your own browser:', listener.launch_url, flush=True)
-        callback = await asyncio.wait_for(listener.callback, timeout=min(180, details['expires_in'] or 180))
-        issued_at = time.time()
-        tokens = await flow.finish(callback, provenance=browser_binding)
+        tokens, issued_at = await asyncio.wait_for(listener.callback, timeout=min(180, details['expires_in'] or 180))
         tokens.bind_user(await pairwise(company.identifier))
         _write(root, path, _pack(tokens, domain, issued_at=issued_at))
         print('Connected')

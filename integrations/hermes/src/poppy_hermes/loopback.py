@@ -3,6 +3,7 @@ import asyncio
 import secrets
 from http.cookies import CookieError, SimpleCookie
 from urllib.parse import urlsplit
+from poppy_agent.oauth import OAuthError
 
 
 class DirectLoopback:
@@ -12,6 +13,8 @@ class DirectLoopback:
         self.cookie = secrets.token_urlsafe(32)
         self.authorization_url = None
         self.opened = False
+        self.claimed = False
+        self.complete = None
         self.callback = asyncio.get_running_loop().create_future()
 
     async def open(self, port):
@@ -55,13 +58,25 @@ class DirectLoopback:
                     raise ValueError('invalid authorization URL')
                 extra = [('Location', location), ('Set-Cookie', f'{self.cookie_name}={self.cookie}; HttpOnly; SameSite=Lax; Path=/; Max-Age=180')]
                 status, body = '302 Found', b'Continue in your browser.'
-            elif path.path == '/callback' and self.opened and not self.callback.done():
+            elif path.path == '/callback' and self.opened and not self.claimed and not self.callback.done() and self.complete:
                 cookies = SimpleCookie()
                 cookies.load(headers.get('cookie', ''))
                 proof = cookies.get(self.cookie_name)
                 if proof is None or not secrets.compare_digest(proof.value, self.cookie):
                     raise ValueError('browser binding missing')
-                self.callback.set_result(self.redirect_uri + ('?' + path.query if path.query else ''))
+                self.claimed = True
+                callback_url = self.redirect_uri + ('?' + path.query if path.query else '')
+                try:
+                    result = await self.complete(callback_url)
+                except OAuthError as exc:
+                    if exc.code == 'invalid_authorization_response':
+                        self.claimed = False
+                        raise ValueError('invalid callback') from None
+                    self.callback.set_exception(exc)
+                except Exception as exc:
+                    self.callback.set_exception(exc)
+                else:
+                    self.callback.set_result(result)
                 extra = [('Location', '/done'), ('Set-Cookie', f'{self.cookie_name}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0')]
                 status, body = '303 See Other', b'Return to your terminal.'
             elif path.path == '/done':
