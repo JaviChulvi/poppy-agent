@@ -931,7 +931,7 @@ def test_private_follow_up_requires_prior_completed_bound_read(monkeypatch, tmp_
         asyncio.run(auth.run('continue-conversation', 'example.com', [], reference='reference', send_follow_up=True))
 
 
-@pytest.mark.parametrize('mode', ['success', 'decline', 'uncertain', 'original', 'rejected'])
+@pytest.mark.parametrize('mode', ['success', 'decline', 'uncertain', 'original', 'original_with_newline', 'rejected'])
 def test_private_follow_up_reviews_and_pins_exact_agent_request(monkeypatch, tmp_path, capsys, mode):
     from contextlib import contextmanager
     from copy import deepcopy
@@ -940,14 +940,14 @@ def test_private_follow_up_reviews_and_pins_exact_agent_request(monkeypatch, tmp
     import poppy_agent.conversation as sdk
     import poppy_hermes.continuation as receipts
 
-    monkeypatch.setattr(sys, 'stdin', io.StringIO('find order\n' if mode == 'original' else 'Please check the order again.\nThank you.\n'))
+    monkeypatch.setattr(sys, 'stdin', io.StringIO('find order\n' if mode.startswith('original') else 'Please check the order again.\nThank you.\n'))
     monkeypatch.setenv('POPPY_STATE_DIR', str(tmp_path))
     monkeypatch.setenv('POPPY_USER_ID', 'user')
     monkeypatch.setenv('POPPY_CLIENT_ID', 'client')
     monkeypatch.setattr(os, 'isatty', lambda _: True)
     monkeypatch.setattr(auth, '_identity', lambda *a, **kw: ('client', None, None, None))
     receipt = SimpleNamespace(data={'checkpoint': {'account_key': 'bound', 'cursor': 'cur'},
-        'follow_up_ready': True, 'authorization': {'scope': 'orders:read', 'task': 'find order',
+        'follow_up_ready': True, 'authorization': {'scope': 'orders:read', 'task': 'find order\n' if mode == 'original_with_newline' else 'find order',
         'event_id': 'event', 'error': 'insufficient_scope'}})
     updates, sent = [], []
     def update(value):
@@ -1008,9 +1008,9 @@ def test_private_follow_up_reviews_and_pins_exact_agent_request(monkeypatch, tmp
     stored['grant_instance'] = 'bound'
     auth._write(root, path, stored)
     def answer(prompt):
-        return ('NO' if mode == 'decline' else 'SEND') if 'SEND' in prompt else ('find order' if mode == 'original' else 'Please check the order again.')
+        return ('NO' if mode == 'decline' else 'SEND') if 'SEND' in prompt else ('find order' if mode.startswith('original') else 'Please check the order again.')
     monkeypatch.setattr('builtins.input', answer)
-    if mode == 'original':
+    if mode.startswith('original'):
         with pytest.raises(ValueError, match='Invalid follow-up'):
             asyncio.run(auth.run('continue-conversation', 'example.com', [], reference='reference', send_follow_up=True))
     elif mode == 'rejected':
@@ -1021,7 +1021,7 @@ def test_private_follow_up_reviews_and_pins_exact_agent_request(monkeypatch, tmp
             asyncio.run(auth.run('continue-conversation', 'example.com', [], reference='reference', send_follow_up=True))
     else:
         asyncio.run(auth.run('continue-conversation', 'example.com', [], reference='reference', send_follow_up=True))
-    if mode in ('decline', 'original'):
+    if mode in ('decline', 'original', 'original_with_newline'):
         assert not sent and not updates
     else:
         assert len(sent) == 1
@@ -1120,3 +1120,13 @@ def _private_read_fixture(monkeypatch, tmp_path, pages):
     auth._write(root, path, stored)
     monkeypatch.setattr('builtins.input', lambda _: 'READ')
     return lambda: asyncio.run(auth.run('continue-conversation', 'example.com', [], reference='reference')), receipt, consumed
+
+def test_private_read_delivers_large_valid_company_page(monkeypatch, tmp_path, capsys):
+    message = 'x' * 40000
+    event = {'type': 'message', 'message': {'role': 'company', 'author': {'type': 'agent'}, 'text': message}}
+    run, receipt, _ = _private_read_fixture(monkeypatch, tmp_path, [
+        {'closed': False, 'working': False, 'has_more': False, 'events': [event]},
+    ])
+    run()
+    assert message in capsys.readouterr().out
+    assert receipt.data['follow_up_ready']

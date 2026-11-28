@@ -612,7 +612,9 @@ async def _continue_locked(root, path, domain, reference, complete, lock_fd, sen
                 print('Paste a NEW, unchanged message drafted by your personal agent. You will review and approve it before it is sent.')
                 draft = _words()
                 receipt = recheck()
-                if (not draft or draft.rstrip('\n') == authorization.get('task') or len(draft) > 10000
+                original_task = authorization.get('task')
+                if (not draft.strip() or isinstance(original_task, str) and draft.rstrip('\n') == original_task.rstrip('\n')
+                        or len(draft) > 10000
                         or any((ord(c) < 32 and c not in '\n\t') or ord(c) == 127 for c in draft)):
                     raise ValueError('Invalid follow-up message')
                 message_id = secrets.token_urlsafe(24)
@@ -712,7 +714,8 @@ async def _continue_locked(root, path, domain, reference, complete, lock_fd, sen
                         print('The company no longer accepts this cursor. No earlier history was fetched; new review is required.')
                     raise
                 output = json.dumps(page.model_dump(mode='json', exclude_none=True), ensure_ascii=True)
-                if len(output) > 30000:
+                # The SDK bounds wire pages to 1 MiB. Allow JSON escaping for terminal display.
+                if len(output) > 7 * 1024 * 1024:
                     raise ValueError('Conversation response is too large to display safely')
                 print('Private conversation result:', output, flush=True)
                 requests = [event for event in getattr(page, 'events', []) if event.get('type') == 'authorization']
