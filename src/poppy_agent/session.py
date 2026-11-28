@@ -40,6 +40,8 @@ class SignedOutSession:
         if not isinstance(self.user_id, str) or not self.user_id:
             raise ValueError('Pairwise user ID is required')
         self.sid = secrets.token_urlsafe(24)
+        self._coverage_sid = None
+        self.selected_version = self.company.protocol_version
         self.delegation = self.signer.delegate(self.client_id)
         self.http = _safe_client()
         return self
@@ -49,59 +51,111 @@ class SignedOutSession:
 
     async def request(self, method, url, *, params=None, authorize_url=None):
         """Send an explicitly approved GET, without following redirects or sending access tokens."""
+        return await self._request(method, url, params=params, authorize_url=authorize_url, coverage=False)
+
+    async def _request(self, method, url, *, params=None, authorize_url=None, coverage=False, recover=True):
         if method != 'GET' or authorize_url is None:
             raise ValueError('An explicitly authorized GET is required')
+        try:
+            if params is not None and '?' in url:
+                raise ValueError('Use either URL query or params, not both')
+            url = str(httpx.URL(url, params=params)) if params is not None else str(httpx.URL(url))
+        except (httpx.InvalidURL, TypeError) as exc:
+            raise ValueError('Invalid request URL') from exc
         async with self._lock:
-            await _assert_safe_url(url)
-            await _authorize_url(url, authorize_url)
-            host = urlsplit(url).hostname.lower().rstrip('.')
-            if host != self.company_host:
+            if not coverage and self._coverage_sid != self.sid:
+                raise ProtocolError('Task coverage must be checked for this session', code='coverage_required')
+            return await self._request_locked(method, url, authorize_url, recover)
+
+    async def _request_locked(self, method, url, authorize_url, recover):
+        await _assert_safe_url(url)
+        await _authorize_url(url, authorize_url)
+        host = urlsplit(url).hostname.lower().rstrip('.')
+        if host != self.company_host:
+            if self.authorize_destination is None:
+                raise ValueError('Destination is not on the company domain')
+            await _authorize_url(url, self.authorize_destination)
+        parts = urlsplit(url)
+        origin = f'{parts.scheme}://{parts.netloc}'
+        remaining = _rate_limited(origin)
+        if remaining is None or remaining > 0:
+            raise RetryLater(float('inf') if remaining is None else remaining)
+        if time.time() >= self.delegation.expires - 30:
+            self.delegation = self.signer.delegate(self.client_id)
+        headers = {'Accept-Encoding': 'identity', 'Poppy-Version': '1.0',
+                   'Poppy-Session': self.delegation.session(self.client_id, self.company.identifier,
+                                                            self.sid, self.user_id, method, url)}
+        async def fetch():
+            async with self.http.stream(method, url, headers=headers,
+                                        follow_redirects=False, timeout=20) as response:
+                if response.status_code == 429:
+                    delay = _retry_delay(response.headers.get('retry-after', ''))
+                    delay = 60 if delay is None else delay
+                    remaining = _rate_limited(origin, delay)
+                    raise RetryLater(float('inf') if remaining is None else remaining)
+                if response.headers.get('content-encoding', 'identity').lower().strip() != 'identity':
+                    raise ProtocolError('Compressed response is not supported', status_code=response.status_code)
+                content = bytearray()
+                async for chunk in response.aiter_bytes():
+                    content.extend(chunk)
+                    if len(content) > 1024 * 1024:
+                        raise ProtocolError('Response too large')
+                if 300 <= response.status_code < 400:
+                    raise ProtocolError('Redirect refused', status_code=response.status_code)
+                try:
+                    data = json.loads(content)
+                except (ValueError, UnicodeDecodeError) as exc:
+                    raise ProtocolError('Invalid JSON response', status_code=response.status_code) from exc
+                return SessionResponse(response.status_code, data)
+        try:
+            result = await asyncio.wait_for(fetch(), timeout=20)
+        except (httpx.HTTPError, asyncio.TimeoutError) as exc:
+            raise ProtocolError('Company request failed') from exc
+        error = result.data.get('error') if result.status_code == 400 and isinstance(result.data, dict) else None
+        if error not in ('session_ended', 'version_unsupported'):
+            return result
+        self._coverage_sid = None
+        if not recover:
+            raise ProtocolError('Company rejected retry', status_code=400, code=error)
+        if error == 'version_unsupported':
+            company = await discover_async(self.domain)
+            if (company.identifier != self.company.identifier or company.protocol_version == self.selected_version
+                    or not company.protocol_version.startswith('1.')):
+                raise ProtocolError('Company version is unsupported', status_code=400, code=error)
+            host = company.organization['domain'].lower().rstrip('.')
+            if host != self.domain.lower().rstrip('.'):
                 if self.authorize_destination is None:
-                    raise ValueError('Destination is not on the company domain')
-                await _authorize_url(url, self.authorize_destination)
-            remaining = _rate_limited(url)
-            if remaining is None or remaining > 0:
-                raise RetryLater(float('inf') if remaining is None else remaining)
-            if time.time() >= self.delegation.expires - 30:
-                self.delegation = self.signer.delegate(self.client_id)
-            headers = {'Accept-Encoding': 'identity', 'Poppy-Version': '1.0',
-                       'Poppy-Session': self.delegation.session(self.client_id, self.company.identifier,
-                                                                self.sid, self.user_id, method, url)}
-            async def fetch():
-                async with self.http.stream(method, url, params=params, headers=headers,
-                                            follow_redirects=False, timeout=20) as response:
-                    if response.status_code == 429:
-                        delay = _retry_delay(response.headers.get('retry-after', ''))
-                        if delay is not None:
-                            _rate_limited(url, delay)
-                    if response.headers.get('content-encoding', 'identity').lower().strip() != 'identity':
-                        raise ProtocolError('Compressed response is not supported', status_code=response.status_code)
-                    content = bytearray()
-                    async for chunk in response.aiter_bytes():
-                        content.extend(chunk)
-                        if len(content) > 1024 * 1024:
-                            raise ProtocolError('Response too large')
-                    if 300 <= response.status_code < 400:
-                        raise ProtocolError('Redirect refused', status_code=response.status_code)
-                    try:
-                        data = json.loads(content)
-                    except (ValueError, UnicodeDecodeError) as exc:
-                        raise ProtocolError('Invalid JSON response', status_code=response.status_code) from exc
-                    return SessionResponse(response.status_code, data)
-            try:
-                return await asyncio.wait_for(fetch(), timeout=20)
-            except (httpx.HTTPError, asyncio.TimeoutError) as exc:
-                raise ProtocolError('Company request failed') from exc
+                    raise ValueError('Company discovery redirected to a different domain')
+                await _authorize_url(company.source_url, self.authorize_destination)
+            self.company, self.company_host = company, host
+            self.selected_version = company.protocol_version
+        self.sid = secrets.token_urlsafe(24)
+        self._coverage_sid = None
+        raise ProtocolError('Session changed; check task coverage again', status_code=400, code='coverage_required')
 
     async def task_coverage(self):
         """Fetch untrusted coverage for this session only; None means not advertised."""
         tasks = self.company.document.get('tasks')
         if tasks is None:
+            self._coverage_sid = self.sid
             return None
         if not isinstance(tasks, dict) or not isinstance(tasks.get('endpoint'), str):
             raise ProtocolError('Invalid tasks endpoint')
         endpoint = tasks['endpoint']
-        result = await self.request('GET', endpoint, authorize_url=lambda url: url == endpoint)
+        endpoint = str(httpx.URL(endpoint))
+        try:
+            result = await self._request('GET', endpoint, authorize_url=lambda url: url == endpoint, coverage=True)
+        except ProtocolError as exc:
+            if exc.code != 'coverage_required':
+                raise
+            tasks = self.company.document.get('tasks')
+            if tasks is None:
+                self._coverage_sid = self.sid
+                return None
+            if not isinstance(tasks, dict) or not isinstance(tasks.get('endpoint'), str):
+                raise ProtocolError('Invalid tasks endpoint')
+            endpoint = str(httpx.URL(tasks['endpoint']))
+            result = await self._request('GET', endpoint, authorize_url=lambda url: url == endpoint, coverage=True, recover=False)
         if result.status_code != 200 or not isinstance(result.data, dict):
             raise ProtocolError('Task coverage request failed', status_code=result.status_code)
         data = result.data
@@ -144,4 +198,5 @@ class SignedOutSession:
                     if web or api:
                         valid.append(ref)
                 alternative['references'] = valid
+        self._coverage_sid = self.sid
         return data

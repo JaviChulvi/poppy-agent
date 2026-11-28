@@ -10,6 +10,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from poppy_agent.conversation import ProtocolError, Signer
 from poppy_agent.session import SignedOutSession
 import poppy_agent.session as module
+from poppy_agent import DiscoveryError
 
 
 @pytest.fixture
@@ -91,3 +92,103 @@ async def test_redirect_and_bad_coverage_fail_closed(setup, monkeypatch):
     async with session() as s:
         with pytest.raises(ProtocolError, match='Invalid task coverage'):
             await s.task_coverage()
+
+
+@run_async
+async def test_authorization_uses_final_normalized_url(setup, monkeypatch):
+    seen, decisions = [], []
+    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda req: (seen.append(str(req.url)) or httpx.Response(200, json={})))) )
+    async with session() as s:
+        await s.task_coverage()
+        await s.request('GET', 'https://example.com/public/../admin', params={'q': 'a b'},
+                        authorize_url=lambda url: decisions.append(url) or True)
+        assert decisions == [seen[-1]] == ['https://example.com/admin?q=a+b']
+        with pytest.raises(ValueError):
+            await s.request('GET', 'https://example.com/path?x=1', params={'y': 2}, authorize_url=lambda _: True)
+        with pytest.raises(DiscoveryError):
+            await s.request('GET', 'https://example.com/path', params={'x': 'secret'},
+                            authorize_url=lambda url: url == 'https://example.com/path')
+        assert len(seen) == 2
+
+
+@run_async
+async def test_session_end_requires_new_coverage_before_retried_operation(setup, monkeypatch):
+    calls = []
+    def handler(req):
+        calls.append(str(req.url))
+        if req.url.path == '/operation' and calls.count('https://example.com/operation') == 1:
+            return httpx.Response(400, json={'error': 'session_ended'})
+        return httpx.Response(200, json={'excluded_tasks': [{'task': 'Only if condition'}]})
+    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    async with session() as s:
+        await s.task_coverage()
+        old_sid = s.sid
+        with pytest.raises(ProtocolError) as exc:
+            await s.request('GET', 'https://example.com/operation', authorize_url=lambda _: True)
+        assert exc.value.code == 'coverage_required' and s.sid != old_sid
+        with pytest.raises(ProtocolError) as exc:
+            await s.request('GET', 'https://example.com/operation', authorize_url=lambda _: True)
+        assert exc.value.code == 'coverage_required'
+        assert calls.count('https://example.com/operation') == 1
+        assert (await s.task_coverage())['excluded_tasks'][0]['task'] == 'Only if condition'
+        await s.request('GET', 'https://example.com/operation', authorize_url=lambda _: True)
+
+
+@run_async
+async def test_task_coverage_retries_session_end_once(setup, monkeypatch):
+    calls = []
+    def handler(req):
+        calls.append(req)
+        return httpx.Response(400, json={'error': 'session_ended'}) if len(calls) == 1 else httpx.Response(200, json={})
+    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    async with session() as s:
+        before = s.sid
+        assert await s.task_coverage() == {}
+        assert s.sid != before and len(calls) == 2
+
+
+@run_async
+async def test_429_before_body_and_origin_cooldown(setup, monkeypatch):
+    cooldowns = {}
+    def limit(origin, delay=None):
+        if delay is not None:
+            cooldowns[origin] = delay
+        return cooldowns.get(origin, 0)
+    monkeypatch.setattr(module, '_rate_limited', limit)
+    calls = []
+    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda req: (calls.append(req) or httpx.Response(429, content=b'not json')))))
+    from poppy_agent.conversation import RetryLater
+    async with session() as s:
+        with pytest.raises(RetryLater) as exc:
+            await s.task_coverage()
+        assert exc.value.retry_after == 60
+        with pytest.raises(RetryLater):
+            await s.task_coverage()
+        assert len(calls) == 1 and cooldowns == {'https://example.com': 60}
+
+
+@run_async
+async def test_version_recovery_rediscovery_and_new_task_endpoint(setup, monkeypatch):
+    import copy
+    updated = copy.deepcopy(setup)
+    updated.protocol_version = '1.1'
+    updated.document['tasks']['endpoint'] = 'https://example.com/new-tasks'
+    discoveries, calls = [], []
+    async def discover(_):
+        discoveries.append(1)
+        return setup if len(discoveries) == 1 else updated
+    def handler(req):
+        calls.append(str(req.url))
+        if len(calls) == 1:
+            return httpx.Response(400, json={'error': 'version_unsupported'})
+        return httpx.Response(200, json={'excluded_tasks': [{'task': 'New restriction'}]})
+    monkeypatch.setattr(module, 'discover_async', discover)
+    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    async with session() as s:
+        old_sid = s.sid
+        result = await s.task_coverage()
+        assert s.sid != old_sid and result['excluded_tasks'][0]['task'] == 'New restriction'
+        assert calls == ['https://example.com/tasks', 'https://example.com/new-tasks']
+        assert s.selected_version == '1.1'
