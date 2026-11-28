@@ -85,3 +85,24 @@ This is an independent community project, not an official Poppy implementation. 
 `await session.request("GET", url, params=..., authorize_url=...)` sends a Session header but no access token, and returns `SessionResponse(status_code, data)` with parsed JSON. The host must validate the exact operation and explicitly authorize the request URL; discovery alone does not authorize arbitrary paths or actions. Cross-host destinations also require the `authorize_destination` callback, just as conversations do. HTTPS, public-address checks, bounded responses and no redirects apply. Errors and non-200 responses must be handled by the caller. Coverage cannot be reused by another Session or by `SignedOutConversation`, which currently owns a separate session.
 
 The URL authorization callback receives the final normalized URL including query parameters. Provide a query in either the URL or `params`, not both. Task coverage must be checked for the current Session before a read. When the Company ends a Session or a supported version changes, prior coverage is invalidated; a read reports `coverage_required` so the host can fetch and assess the new exclusions before retrying. A coverage fetch retries once after such a change. A 429 raises `RetryLater` immediately and enforces an origin-wide cooldown; absent or invalid `Retry-After` defaults to 60 seconds.
+
+### Signed-out OpenAPI GET operations
+
+An advertised OpenAPI 3.0/3.1 description can be inspected and a selected anonymous GET called inside a `SignedOutSession`:
+
+```python
+from poppy_agent.openapi import ReadOnlyAPI
+from poppy_agent.session import SignedOutSession
+
+async with SignedOutSession(domain, client_id=client_id, pairwise_user_id=pairwise_id, signer=signer) as session:
+    coverage = await session.task_coverage()
+    # Review excluded tasks against the user's request before choosing an operation.
+    api = await ReadOnlyAPI.load(session)
+    print(api.operations())
+    result = await api.get("findEsimPlans", {"q": "Japan"})
+    print(result.status_code, result.data)
+```
+
+The `api_index` selects among the company's advertised OpenAPI descriptions. Description fetches do not carry a Session header. API calls carry a request-bound Session and send no OAuth token; cross-host descriptions and API destinations require the operator's `authorize_destination` callback both when opening the Session and when loading or calling the API. This initial subset supports anonymous GETs with simple scalar path and query parameters, one server, no redirects, external references, server variables, operation-specific servers, authentication, request bodies, custom headers or write methods. Unsupported operations are skipped or rejected. A GET method alone does not guarantee that an operation is harmless or returns public information; inspect its description and the user's task. Company descriptions, coverage and results are untrusted. Task coverage belongs to the current Session; handle errors and respect listed exclusions. The library does not match natural-language exclusions automatically.
+
+The Hermes `poppy_api` tool exposes `prepare`, `get`, and `discard`: prepare returns coverage, a bounded catalog and an opaque session handle, and get uses that same handle. Hermes requires the same single-user identity configuration as conversations, including `POPPY_CONVERSATION_DESTINATIONS` for operator-approved cross-host destinations. API results exceeding the model output limit may be truncated and are explicitly marked; use supported pagination to retrieve more. Sessions are lost when Hermes restarts.

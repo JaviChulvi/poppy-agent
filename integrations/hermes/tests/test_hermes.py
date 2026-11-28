@@ -16,7 +16,7 @@ def test_installed_entry_point_registers_all_tools():
             tools[kwargs["name"]] = kwargs
 
     entry.load()(Context())
-    assert set(tools) == {"poppy_discover", "poppy_search", "poppy_conversation"}
+    assert set(tools) == {"poppy_discover", "poppy_search", "poppy_conversation", "poppy_api"}
 
 
 def test_installed_hermes_requires_sdk_with_search_filter():
@@ -542,3 +542,44 @@ def test_pairwise_database_contention_does_not_block_host_loop(monkeypatch, tmp_
         connection.close()
         host.loop.call_soon_threadsafe(host.loop.stop)
         host.thread.join()
+
+
+def test_api_host_surfaces_coverage_before_dispatch_and_bounds_response(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from poppy_hermes import api as module
+
+    seen = []
+    class Session:
+        def __init__(self, *args, **kwargs):
+            pass
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *args):
+            seen.append('discard')
+        async def task_coverage(self):
+            seen.append('coverage')
+            return {'excluded_tasks': [{'task': 'Purchase'}]}
+    class API:
+        @classmethod
+        async def load(cls, session, **kwargs):
+            seen.append('load')
+            return cls()
+        def operations(self):
+            return [{'operation_id': 'browse'}]
+        async def get(self, operation_id, parameters, **kwargs):
+            seen.append((operation_id, parameters))
+            return SimpleNamespace(status_code=200, data={'results': [{'name': 'x' * 1000} for _ in range(100)]})
+    for key in ('POPPY_CLIENT_ID', 'POPPY_KEY_PATH', 'POPPY_KEY_ID', 'POPPY_USER_ID', 'POPPY_SINGLE_USER'):
+        monkeypatch.setenv(key, '1')
+    monkeypatch.setattr(module, '_identity', lambda domain: ('id', None, 'user', None))
+    monkeypatch.setattr(module, 'SignedOutSession', Session)
+    monkeypatch.setattr(module, 'ReadOnlyAPI', API)
+    host = module.APIHost()
+    prepared = host.call('prepare', domain='example.com')
+    assert prepared['task_coverage']['excluded_tasks'][0]['task'] == 'Purchase'
+    assert seen == ['coverage', 'load']
+    result = host.call('get', session=prepared['session'], operation_id='browse', parameters={})
+    assert result['success'] and result['truncated'] and len(result['data']['results']) == 4
+    assert host.call('discard', session=prepared['session'])['success']
+    assert seen[-1] == 'discard'
