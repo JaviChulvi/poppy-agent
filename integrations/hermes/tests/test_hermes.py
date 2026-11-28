@@ -299,6 +299,39 @@ def test_handoff_review_rejects_changed_uncertain_id(monkeypatch):
         host.thread.join()
 
 
+def test_read_coverage_review_can_continue_while_handoff_unknown(monkeypatch):
+    import poppy_hermes.host as hermes
+    from poppy_agent.conversation import ProtocolError
+    monkeypatch.setattr(hermes, 'identity_configured', lambda: True)
+    class Page:
+        events = []
+        working = False
+        has_more = False
+        def model_dump(self, **kwargs): return {'events': []}
+    class Conversation:
+        sid = 'sid'
+        cursor = None
+        conversation_id = 'conversation'
+        coverage = {'excluded_tasks': [{'task': 'other'}]}
+        uncertain_handoff = ('request', 'original-id')
+        calls = 0
+        async def read_events(self, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                raise ProtocolError('review', code='coverage_required')
+            return Page()
+        def approve_task_coverage(self, callback, *, task): assert callback(self.coverage)
+    host = hermes.Host(authorize_coverage=lambda *args: True)
+    host.sessions['handle'] = Conversation()
+    try:
+        assert host.call('read', session='handle')['error'] == 'coverage_review_required'
+        assert host.call('execute', session='handle')['success']
+        assert host.sessions['handle'].uncertain_handoff == ('request', 'original-id')
+    finally:
+        host.loop.call_soon_threadsafe(host.loop.stop)
+        host.thread.join()
+
+
 @pytest.mark.parametrize('policy', ['', 'other.example', '*.example.com', 'example.com,', 'example.com,*.evil'])
 def test_handoff_policy_fails_closed_even_on_retry(monkeypatch, policy):
     import poppy_hermes.host as hermes

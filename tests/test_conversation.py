@@ -1494,7 +1494,7 @@ def test_resource_metadata_rate_limit_preserves_delay_and_unknown_outcome(monkey
 
 @pytest.mark.parametrize('action', ['request', 'cancel'])
 @pytest.mark.parametrize('prior_unknown', [False, True])
-@pytest.mark.parametrize('retry_after,expected', [('12', 12), ('bad', 60)])
+@pytest.mark.parametrize('retry_after,expected', [('000000000012', 12), ('bad', 60)])
 def test_handoff_429_reports_delay_and_preserves_prior_uncertainty(monkeypatch, action, prior_unknown, retry_after, expected):
     from poppy_agent.conversation import HandoffOutcomeUnknown, RetryLater
     calls = []
