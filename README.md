@@ -116,6 +116,12 @@ After `coverage = await session.task_coverage()`, the host can select a `skill-m
 
 The URL authorization callback receives the final normalized URL including query parameters. Provide a query in either the URL or `params`, not both. Task coverage must be checked for the current Session before a read. When the Company ends a Session or a supported version changes, prior coverage is invalidated; a read reports `coverage_required` so the host can fetch and assess the new exclusions before retrying. A coverage fetch retries once after such a change. A 429 raises `RetryLater` immediately and enforces an origin-wide cooldown; absent or invalid `Retry-After` defaults to 60 seconds.
 
+### Signed-out website pages
+
+After checking task coverage, `await session.read_page(url, authorize_page=callback)` reads an operator-approved public website page and returns `{url, title, text, truncated}`. The callback must independently authorize each exact normalized URL, including redirects; company content does not authorize requests. The initial URL must use HTTPS on the exact company host. Each same-host hop carries a fresh signed Session header; a separately approved cross-host redirect carries no Session header. No access tokens or cookies are sent. Responses are bounded, untrusted text; scripts are not executed and browser sign-in is not supported.
+
+For this narrow page reader, URLs with queries, fragments, percent-encoded paths, semicolon path parameters, dot segments, backslashes, or ambiguous repeated slashes are rejected. Known protocol, metadata, OAuth, API and browser endpoints are rejected before fetching, including their paths beneath them. A server response can still be unavailable or omit content, so callers must preserve `truncated` and handle errors. This HTTP reader is not a browser join; `web.disabled` applies to browser use, not this page fetch.
+
 ### Signed-out OpenAPI GET operations
 
 An advertised OpenAPI 3.0/3.1 description can be inspected and a selected anonymous GET called inside a `SignedOutSession`:
