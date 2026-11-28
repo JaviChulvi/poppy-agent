@@ -1,5 +1,6 @@
-"""Signed-out sessions for explicitly authorized read-only requests."""
+"""Signed-out sessions for explicitly authorized requests and feedback."""
 import asyncio
+import copy
 import hashlib
 import json
 import posixpath
@@ -11,7 +12,7 @@ from urllib.parse import unquote, urljoin, urlsplit
 
 import httpx
 
-from . import _AddressLookupFailed, _assert_safe_url, _authorize_url, _rate_limited, _retry_delay, _safe_client, discover_async
+from . import FeedbackNotSent, FeedbackOutcomeUnknown, _AddressLookupFailed, _assert_safe_url, _authorize_url, _rate_limited, _retry_delay, _safe_client, discover_async
 from .conversation import ProtocolError, RetryLater
 
 
@@ -40,36 +41,47 @@ def _validate_task_coverage(data, company):
     excluded = data.get('excluded_tasks', [])
     if not isinstance(excluded, list):
         raise ProtocolError('Invalid task coverage')
-    apis = {(a['type'], a['url']) for a in company.document.get('apis', [])
-            if isinstance(a, dict) and isinstance(a.get('type'), str) and isinstance(a.get('url'), str)}
+    apis = _advertised_apis(company)
     for item in excluded:
         if not isinstance(item, dict) or not isinstance(item.get('task'), str):
             raise ProtocolError('Invalid task coverage')
-        alternative = item.get('alternative')
-        if alternative is not None:
-            if not isinstance(alternative, dict):
-                raise ProtocolError('Invalid task alternative')
-            refs = alternative.get('references', [])
-            if not isinstance(refs, list):
-                raise ProtocolError('Invalid task alternative')
-            valid = []
-            for ref in refs:
-                if not isinstance(ref, dict) or not isinstance(ref.get('type'), str) or not isinstance(ref.get('url'), str):
-                    continue
-                kind, url = ref['type'], ref['url']
-                try:
-                    parsed = urlsplit(url)
-                    web = (kind == 'web' and parsed.scheme == 'https' and parsed.hostname
-                           and parsed.username is None and parsed.password is None and parsed.port in (None, 443))
-                except ValueError:
-                    continue
-                api = (kind in ('openapi', 'mcp') and (kind, url) in apis and
-                       isinstance(ref.get('operation_id' if kind == 'openapi' else 'tool'), str))
-                if web or api:
-                    valid.append(ref)
-            alternative['references'] = valid
+        if item.get('alternative') is not None:
+            item['alternative'] = _validate_alternative(item['alternative'], apis)
     return data
 
+
+
+def _advertised_apis(company):
+    return {(a['type'], a['url']) for a in company.document.get('apis', [])
+            if isinstance(a, dict) and isinstance(a.get('type'), str) and isinstance(a.get('url'), str)}
+
+
+def _validate_alternative(alternative, apis):
+    if not isinstance(alternative, dict):
+        raise ProtocolError('Invalid task alternative')
+    refs = alternative.get('references', [])
+    if not isinstance(refs, list):
+        raise ProtocolError('Invalid task alternative')
+    valid = []
+    for ref in refs:
+        if not isinstance(ref, dict) or not isinstance(ref.get('type'), str) or not isinstance(ref.get('url'), str):
+            continue
+        kind, url = ref['type'], ref['url']
+        try:
+            parsed = urlsplit(url)
+            web = (kind == 'web' and parsed.scheme == 'https' and parsed.hostname
+                   and parsed.username is None and parsed.password is None
+                   and not any(ord(c) < 33 or ord(c) == 127 for c in url)
+                   and (parsed.port is None or 0 <= parsed.port <= 65535))
+        except ValueError:
+            continue
+        name = ref.get('operation_id' if kind == 'openapi' else 'tool')
+        api = (kind in ('openapi', 'mcp') and (kind, url) in apis and
+               isinstance(name, str) and bool(name.strip()))
+        if web or api:
+            valid.append(ref)
+    alternative['references'] = valid
+    return alternative
 
 def normalize_page_url(url):
     """Accept only unambiguous HTTPS page paths, before URL normalization."""
@@ -139,7 +151,7 @@ def _page_excluded(url, company, client_id, skill_index):
 
 
 class SignedOutSession:
-    """A host-owned identity and one session; company responses are untrusted data."""
+    """A host-owned signed-out session for authorized reads and explicit feedback."""
 
     def __init__(self, domain, *, client_id, pairwise_user_id, signer, authorize_destination=None):
         self.domain, self.client_id = domain, client_id
@@ -164,6 +176,8 @@ class SignedOutSession:
         self._coverage_unavailable_sid = None
         self._skill_index = None
         self._skill_generation = 0
+        self._feedback_coverage = None
+        self._feedback_reports = {}
         self.selected_version = self.company.protocol_version
         self.delegation = self.signer.delegate(self.client_id)
         self.http = _safe_client()
@@ -171,6 +185,7 @@ class SignedOutSession:
 
     async def __aexit__(self, *_):
         self._skill_index = None
+        self._feedback_coverage = None
         self._skill_generation += 1
         await self.http.aclose()
 
@@ -446,20 +461,23 @@ class SignedOutSession:
         if not recover:
             raise ProtocolError('Company rejected retry', status_code=400, code=error)
         if error == 'version_unsupported':
-            company = await discover_async(self.domain)
-            if (company.identifier != self.company.identifier or company.protocol_version == self.selected_version
-                    or not company.protocol_version.startswith('1.')):
-                raise ProtocolError('Company version is unsupported', status_code=400, code=error)
-            host = company.organization['domain'].lower().rstrip('.')
-            if host != self.domain.lower().rstrip('.'):
-                if self.authorize_destination is None:
-                    raise ValueError('Company discovery redirected to a different domain')
-                await _authorize_url(company.source_url, self.authorize_destination)
-            self.company, self.company_host = company, host
-            self.selected_version = company.protocol_version
+            await self._rediscover_version()
         self.sid = secrets.token_urlsafe(24)
         self._coverage_sid = None
         raise ProtocolError('Session changed; check task coverage again', status_code=400, code='coverage_required')
+
+    async def _rediscover_version(self):
+        company = await discover_async(self.domain)
+        if (company.identifier != self.company.identifier or company.protocol_version == self.selected_version
+                or not company.protocol_version.startswith('1.')):
+            raise ProtocolError('Company version is unsupported', status_code=400, code='version_unsupported')
+        host = company.organization['domain'].lower().rstrip('.')
+        if host != self.domain.lower().rstrip('.'):
+            if self.authorize_destination is None:
+                raise ValueError('Company discovery redirected to a different domain')
+            await _authorize_url(company.source_url, self.authorize_destination)
+        self.company, self.company_host = company, host
+        self.selected_version = company.protocol_version
 
     def continue_without_task_coverage(self):
         """Explicitly continue after no tasks response, for this Session only."""
@@ -471,6 +489,7 @@ class SignedOutSession:
     async def task_coverage(self):
         """Fetch untrusted coverage for this session only; None means not advertised."""
         self._skill_index = None
+        self._feedback_coverage = None
         self._skill_generation += 1
         generation = self._skill_generation
         self._coverage_unavailable_sid = None
@@ -507,7 +526,156 @@ class SignedOutSession:
         self._coverage_sid = self.sid
         if generation == self._skill_generation:
             self._skill_index = (self.sid, endpoint, entries)
+            self._feedback_coverage = (self.sid, copy.deepcopy(data))
         return data
+
+    async def send_feedback(self, task, description, *, authorize_report):
+        """Submit one host-reviewed unmet-task report; never retry an uncertain outcome."""
+        if not callable(authorize_report):
+            raise ValueError('Feedback authorization callback is required')
+        if not isinstance(task, str) or not isinstance(description, str):
+            raise ValueError('Feedback task and description must be text')
+        task, description = task.strip(), description.strip()
+        if (not task or not description or len(task) > 200 or len(description) > 2000
+                or any(ord(c) < 32 and c not in '\n\t' or ord(c) == 127 for c in task + description)):
+            raise ValueError('Invalid feedback task or description')
+        key = ' '.join(task.casefold().split())
+        async with self._lock:
+            snapshot = self._feedback_coverage
+            if snapshot is None or snapshot[0] != self.sid or self._coverage_sid != self.sid:
+                raise ProtocolError('Current task coverage is required', code='coverage_required')
+            coverage = snapshot[1]
+            feedback = coverage.get('feedback')
+            if not isinstance(feedback, dict) or not isinstance(feedback.get('endpoint'), str):
+                raise ValueError('Feedback endpoint not advertised')
+            try:
+                endpoint = str(httpx.URL(feedback['endpoint']))
+            except (httpx.InvalidURL, ValueError) as exc:
+                raise ValueError('Invalid feedback endpoint') from exc
+            if key in {' '.join(item['task'].casefold().split()) for item in coverage.get('excluded_tasks', [])}:
+                raise ValueError('Excluded tasks must not be reported')
+            report_key = (self.sid, key)
+            if report_key in self._feedback_reports:
+                raise ValueError('Feedback was already sent or has an unknown outcome')
+            await _assert_safe_url(endpoint)
+            parts = urlsplit(endpoint)
+            if parts.hostname.lower().rstrip('.') != self.company_host:
+                if self.authorize_destination is None:
+                    raise ValueError('Feedback destination is not authorized')
+                await _authorize_url(endpoint, self.authorize_destination)
+            origin = f'{parts.scheme}://{parts.netloc}'
+            remaining = _rate_limited(origin)
+            if remaining is None or remaining > 0:
+                raise RetryLater(float('inf') if remaining is None else remaining)
+            if self._feedback_coverage is not snapshot or self.sid != snapshot[0] or self._coverage_sid != self.sid:
+                raise ProtocolError('Task coverage changed', code='coverage_required')
+            if time.time() >= self.delegation.expires - 30:
+                self.delegation = self.signer.delegate(self.client_id)
+            try:
+                approved = await asyncio.to_thread(authorize_report, endpoint, task, description, copy.deepcopy(coverage))
+            except Exception as exc:
+                raise FeedbackNotSent('Feedback was not authorized or sent') from exc
+            if approved is not True:
+                raise FeedbackNotSent('Feedback was not authorized or sent')
+            if self._feedback_coverage is not snapshot or self.sid != snapshot[0] or self._coverage_sid != self.sid:
+                raise FeedbackNotSent('Task coverage changed; feedback was not sent')
+            remaining = _rate_limited(origin)
+            if remaining is None or remaining > 0:
+                raise FeedbackNotSent('Rate limit became active; feedback was not sent')
+            if time.time() >= self.delegation.expires - 30:
+                raise FeedbackNotSent('Delegation expired during review; feedback was not sent')
+            try:
+                headers = {'Accept-Encoding': 'identity', 'Poppy-Version': '1.0',
+                           'Poppy-Session': self.delegation.session(self.client_id, self.company.identifier,
+                                                                    self.sid, self.user_id, 'POST', endpoint, None)}
+            except Exception as exc:
+                raise FeedbackNotSent('Feedback could not be signed and was not sent') from exc
+            self._feedback_reports[report_key] = 'unknown'
+            dispatch_started = False
+            rejection = None
+            rejection_status = None
+            async def submit():
+                nonlocal dispatch_started, rejection, rejection_status
+                async with _safe_client() as client:
+                    if (self._feedback_coverage is not snapshot or self.sid != snapshot[0]
+                            or self._coverage_sid != self.sid or time.time() >= self.delegation.expires - 30):
+                        self._feedback_reports.pop(report_key, None)
+                        raise FeedbackNotSent('Feedback review expired before dispatch')
+                    dispatch_started = True
+                    async with client.stream('POST', endpoint, headers=headers, json={'task': task, 'description': description},
+                                             follow_redirects=False, timeout=20) as response:
+                        if response.status_code == 429:
+                            self._feedback_reports.pop(report_key, None)
+                            delay = _retry_delay(response.headers.get('retry-after', ''))
+                            remaining = _rate_limited(origin, 60 if delay is None else delay)
+                            raise RetryLater(float('inf') if remaining is None else remaining)
+                        if response.status_code >= 500 or response.status_code == 408 or response.is_redirect:
+                            raise FeedbackOutcomeUnknown('Feedback outcome is unknown; do not resend automatically')
+                        if 200 <= response.status_code < 300 and response.status_code not in (200, 202):
+                            raise FeedbackOutcomeUnknown('Feedback may have been accepted; its response was unexpected')
+                        if response.status_code not in (200, 202):
+                            rejection = 'feedback_rejected'
+                            rejection_status = response.status_code
+                            if response.status_code == 400 and response.headers.get('content-encoding', 'identity').lower().strip() == 'identity':
+                                error_body = bytearray()
+                                async for chunk in response.aiter_bytes():
+                                    if len(error_body) + len(chunk) > 4096:
+                                        break
+                                    error_body.extend(chunk)
+                                try:
+                                    error = json.loads(error_body).get('error')
+                                except (ValueError, AttributeError, UnicodeDecodeError):
+                                    error = None
+                                if error in ('session_ended', 'version_unsupported'):
+                                    rejection = error
+                            raise ProtocolError('Feedback request rejected', status_code=response.status_code, code='feedback_rejected')
+                        self._feedback_reports[report_key] = 'sent'
+                        if response.headers.get('content-encoding', 'identity').lower().strip() != 'identity':
+                            raise FeedbackOutcomeUnknown('Feedback was accepted but its response could not be read')
+                        body = bytearray()
+                        async for chunk in response.aiter_bytes():
+                            if len(body) + len(chunk) > 32768:
+                                raise FeedbackOutcomeUnknown('Feedback was accepted but its response could not be read')
+                            body.extend(chunk)
+                        if response.status_code == 202:
+                            if body:
+                                raise FeedbackOutcomeUnknown('Feedback was accepted but its response could not be read')
+                            return None
+                        try:
+                            alternative = json.loads(body)
+                            if not isinstance(alternative, dict):
+                                raise ValueError
+                            cleaned = _validate_alternative(alternative, _advertised_apis(self.company))
+                            instructions = cleaned.get('instructions')
+                            if instructions is not None and (not isinstance(instructions, str) or not instructions.strip()):
+                                raise ValueError
+                            if not instructions and not cleaned['references']:
+                                raise ValueError
+                            return cleaned
+                        except (ValueError, UnicodeDecodeError, ProtocolError) as exc:
+                            raise FeedbackOutcomeUnknown('Feedback was accepted but its response could not be read') from exc
+            try:
+                return await asyncio.wait_for(submit(), timeout=30)
+            except Exception as exc:
+                if rejection is not None:
+                    self._feedback_reports.pop(report_key, None)
+                    if rejection in ('session_ended', 'version_unsupported'):
+                        self._coverage_sid = self._coverage_unavailable_sid = self._skill_index = self._feedback_coverage = None
+                        self._skill_generation += 1
+                        if rejection == 'version_unsupported':
+                            try:
+                                await self._rediscover_version()
+                            except Exception:
+                                raise ProtocolError('Feedback was rejected; version rediscovery did not select a new compatible version', status_code=400, code='feedback_rejected') from None
+                        self.sid = secrets.token_urlsafe(24)
+                        raise ProtocolError('Feedback was rejected; check task coverage again', status_code=400, code='coverage_required') from None
+                    raise ProtocolError('Feedback request rejected', status_code=rejection_status, code='feedback_rejected') from None
+                if not dispatch_started:
+                    self._feedback_reports.pop(report_key, None)
+                    raise FeedbackNotSent('Feedback could not be dispatched') from exc
+                if isinstance(exc, (httpx.HTTPError, asyncio.TimeoutError)):
+                    raise FeedbackOutcomeUnknown('Feedback outcome is unknown; do not resend automatically') from exc
+                raise
 
     async def read_skill(self, name):
         """Fetch one current skill-md as verified, untrusted UTF-8 text; never execute it."""

@@ -390,3 +390,254 @@ async def test_skill_429_cools_down_origin(setup, monkeypatch):
         with pytest.raises(module.RetryLater) as exc: await s.read_skill('find')
         assert exc.value.retry_after == 12
         assert calls[-1] == ('https://example.com', 12)
+
+
+@run_async
+async def test_task_alternatives_keep_user_https_links_and_only_advertised_apis(setup, monkeypatch):
+    setup.document['apis'].append({'type': 'openapi', 'url': 'https://example.com/schema.json'})
+    references = [
+        {'type': 'web', 'url': 'https://help.example:8443/change?from=account#step'},
+        {'type': 'openapi', 'url': 'https://example.com/schema.json', 'operation_id': 'changePlan'},
+        {'type': 'mcp', 'url': 'https://example.com/mcp', 'tool': 'change_plan'},
+        {'type': 'mcp', 'url': 'https://other.example/mcp', 'tool': 'change_plan'},
+        {'type': 'web', 'url': 'http://help.example/change'},
+        {'type': 'web', 'url': 'https://user:secret@help.example/change'},
+        {'type': 'web', 'url': 'https://help.example:99999/change'},
+        {'type': 'web', 'url': 'https://help.example/\nchange'},
+    ]
+    calls = []
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(200, json={'excluded_tasks': [
+            {'task': 'Change account', 'alternative': {'instructions': 'Use the help site.', 'references': references}},
+            {'task': 'Cancel account', 'alternative': {'instructions': 'Call the company.', 'references': references[3:]}}]})
+    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    async with session() as s:
+        coverage = await s.task_coverage()
+        first, second = coverage['excluded_tasks']
+        assert first['alternative']['instructions'] == 'Use the help site.'
+        assert first['alternative']['references'] == references[:3]
+        assert second['alternative'] == {'instructions': 'Call the company.', 'references': []}
+        assert len(calls) == 1 and calls[0].url.path == '/tasks'
+
+
+@run_async
+async def test_feedback_authorized_uses_current_coverage_and_filters_alternative(setup, monkeypatch):
+    setup.document['apis'].append({'type': 'openapi', 'url': 'https://example.com/schema.json'})
+    seen, reviews = [], []
+    def handler(request):
+        seen.append(request)
+        if request.url.path == '/tasks':
+            return httpx.Response(200, json={'excluded_tasks': [{'task': 'Close account'}], 'feedback': {'endpoint': 'https://example.com/feedback'}})
+        return httpx.Response(200, json={'instructions': 'Open the help page.', 'references': [
+            {'type': 'web', 'url': 'https://help.example:8443/page'},
+            {'type': 'openapi', 'url': 'https://example.com/schema.json', 'operation_id': 'read'},
+            {'type': 'mcp', 'url': 'https://evil.example/mcp', 'tool': 'bad'}]})
+    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    async with session() as s:
+        coverage = await s.task_coverage()
+        coverage['feedback']['endpoint'] = 'https://evil.example/'
+        result = await s.send_feedback('  Find a store  ', '  No store lookup is available.  ',
+            authorize_report=lambda *args: reviews.append(args) or True)
+        assert reviews[0][:3] == ('https://example.com/feedback', 'Find a store', 'No store lookup is available.')
+        assert reviews[0][3]['excluded_tasks'][0]['task'] == 'Close account'
+        assert result['instructions'] == 'Open the help page.' and len(result['references']) == 2
+        assert json.loads(seen[1].content) == {'task': 'Find a store', 'description': 'No store lookup is available.'}
+        assert all(h not in seen[1].headers for h in ('cookie', 'authorization', 'dpop'))
+        assert 'poppy-session' in seen[1].headers
+        with pytest.raises(ValueError, match='already'): await s.send_feedback('find  a store', 'different', authorize_report=lambda *_: True)
+        assert len(seen) == 2
+
+
+@run_async
+async def test_feedback_review_exclusion_and_absent_endpoint_fail_before_post(setup, monkeypatch):
+    calls = []
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(200, json={'excluded_tasks': [{'task': 'Close account'}], 'feedback': {'endpoint': 'https://example.com/feedback'}})
+    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    async with session() as s:
+        with pytest.raises(ProtocolError): await s.send_feedback('Task', 'Description', authorize_report=lambda *_: True)
+        await s.task_coverage()
+        with pytest.raises(ValueError, match='Excluded'): await s.send_feedback(' close  account ', 'Description', authorize_report=lambda *_: True)
+        from poppy_agent import FeedbackNotSent
+        with pytest.raises(FeedbackNotSent, match='not authorized'): await s.send_feedback('Other', 'Description', authorize_report=lambda *_: False)
+        assert len(calls) == 1
+
+
+@pytest.mark.parametrize('outcome', ['timeout', 'server_error', 'malformed_accepted', 'unexpected_2xx'])
+@run_async
+async def test_feedback_uncertain_never_automatically_retries(setup, monkeypatch, outcome):
+    from poppy_agent import FeedbackOutcomeUnknown
+    calls = []
+    def handler(request):
+        calls.append(request)
+        if request.url.path == '/tasks': return httpx.Response(200, json={'feedback': {'endpoint': 'https://example.com/feedback'}})
+        if outcome == 'timeout': raise httpx.ReadTimeout('lost', request=request)
+        if outcome == 'server_error': return httpx.Response(503)
+        if outcome == 'unexpected_2xx': return httpx.Response(204)
+        return httpx.Response(200, content=b'{')
+    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    async with session() as s:
+        await s.task_coverage()
+        with pytest.raises(FeedbackOutcomeUnknown): await s.send_feedback('Find a shop', 'No shop found', authorize_report=lambda *_: True)
+        with pytest.raises(ValueError, match='already'): await s.send_feedback('Find a shop', 'No shop found', authorize_report=lambda *_: True)
+        assert len(calls) == 2
+
+
+@run_async
+async def test_feedback_202_and_known_rejection(setup, monkeypatch):
+    calls = []
+    def handler(request):
+        calls.append(request)
+        if request.url.path == '/tasks': return httpx.Response(200, json={'feedback': {'endpoint': 'https://example.com/feedback'}})
+        return httpx.Response(400) if len(calls) == 2 else httpx.Response(202)
+    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    async with session() as s:
+        await s.task_coverage()
+        with pytest.raises(ProtocolError) as exc: await s.send_feedback('Find a shop', 'No shop found', authorize_report=lambda *_: True)
+        assert exc.value.code == 'feedback_rejected'
+        assert await s.send_feedback('Find a shop', 'No shop found', authorize_report=lambda *_: True) is None
+        with pytest.raises(ValueError, match='already'): await s.send_feedback('Find a shop', 'No shop found', authorize_report=lambda *_: True)
+
+
+@run_async
+async def test_feedback_cross_host_and_429_never_replays(setup, monkeypatch):
+    calls = []
+    monkeypatch.setattr(module, '_rate_limited', lambda *args: args[1] if len(args) > 1 else 0)
+    def handler(request):
+        calls.append(request)
+        if request.url.path == '/tasks': return httpx.Response(200, json={'feedback': {'endpoint': 'https://other.example/report'}})
+        return httpx.Response(429, headers={'retry-after': '12'})
+    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    async with session() as s:
+        await s.task_coverage()
+        with pytest.raises(ValueError, match='destination'): await s.send_feedback('Find a shop', 'No shop found', authorize_report=lambda *_: True)
+        assert len(calls) == 1
+    async with session(authorize_destination=lambda _: True) as s:
+        await s.task_coverage()
+        with pytest.raises(module.RetryLater) as exc: await s.send_feedback('Find a shop', 'No shop found', authorize_report=lambda *_: True)
+        assert exc.value.retry_after == 12 and len(calls) == 3
+
+
+@run_async
+async def test_feedback_stale_review_cannot_dispatch(setup, monkeypatch):
+    calls = []
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(200, json={'feedback': {'endpoint': 'https://example.com/feedback'}})
+    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    async with session() as s:
+        await s.task_coverage()
+        def approve(*_):
+            s._feedback_coverage = None
+            return True
+        from poppy_agent import FeedbackNotSent
+        with pytest.raises(FeedbackNotSent): await s.send_feedback('Find a shop', 'No shop found', authorize_report=approve)
+        assert len(calls) == 1
+
+
+@run_async
+async def test_feedback_expired_during_review_is_provably_unsent(setup, monkeypatch):
+    from poppy_agent import FeedbackNotSent
+    calls = []
+    def handler(request):
+        calls.append(request)
+        if request.url.path == '/tasks': return httpx.Response(200, json={'feedback': {'endpoint': 'https://example.com/feedback'}})
+        return httpx.Response(202)
+    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    async with session() as s:
+        await s.task_coverage()
+        def approve(*_):
+            s.delegation.expires = 0
+            return True
+        with pytest.raises(FeedbackNotSent): await s.send_feedback('Find a shop', 'No shop found', authorize_report=approve)
+        assert len(calls) == 1
+        assert await s.send_feedback('Find a shop', 'No shop found', authorize_report=lambda *_: True) is None
+
+
+@pytest.mark.parametrize('outcome', ['changed', 'same', 'different_issuer', 'discovery_error'])
+@run_async
+async def test_feedback_version_rejection_rediscovery_never_reposts(setup, monkeypatch, outcome):
+    calls, discoveries, approvals = [], [], []
+    def handler(request):
+        calls.append((request.method, str(request.url)))
+        if request.url.path == '/tasks': return httpx.Response(200, json={'feedback': {'endpoint': 'https://example.com/feedback'}})
+        return httpx.Response(400, json={'error': 'version_unsupported'})
+    async def discover(domain):
+        discoveries.append(domain)
+        if len(discoveries) == 1: return setup
+        if outcome == 'discovery_error': raise OSError('offline')
+        return SimpleNamespace(protocol_version='1.0' if outcome == 'same' else '1.1',
+            organization={'domain': 'example.com'}, source_url='https://example.com/.well-known/poppy.json',
+            identifier='https://other.example' if outcome == 'different_issuer' else setup.identifier, document=setup.document)
+    monkeypatch.setattr(module, 'discover_async', discover)
+    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    async with session() as s:
+        await s.task_coverage()
+        before = s.sid
+        with pytest.raises(ProtocolError) as exc:
+            await s.send_feedback('Find shop', 'No shop lookup', authorize_report=lambda *a: approvals.append(a) or True)
+        assert exc.value.code == ('coverage_required' if outcome == 'changed' else 'feedback_rejected')
+        assert len(discoveries) == 2 and len(approvals) == 1
+        assert [method for method, _ in calls] == ['GET', 'POST']
+        assert (s.sid != before) is (outcome == 'changed')
+        assert s._feedback_coverage is None and not s._feedback_reports
+        if outcome == 'changed':
+            await s.task_coverage()
+            assert len(approvals) == 1 and [method for method, _ in calls] == ['GET', 'POST', 'GET']
+
+
+@run_async
+async def test_feedback_definitive_rejection_survives_response_cleanup_failure(setup, monkeypatch):
+    class FailingClose(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'{"error":"session_ended"}'
+        async def aclose(self):
+            raise httpx.ReadError('cleanup failed')
+    def handler(request):
+        if request.url.path == '/tasks': return httpx.Response(200, json={'feedback': {'endpoint': 'https://example.com/feedback'}})
+        return httpx.Response(400, stream=FailingClose())
+    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    async with session() as s:
+        await s.task_coverage()
+        before = s.sid
+        with pytest.raises(ProtocolError) as exc:
+            await s.send_feedback('Find shop', 'No shop lookup', authorize_report=lambda *_: True)
+        assert exc.value.code == 'feedback_rejected' and s.sid == before and not s._feedback_reports
+
+
+@run_async
+async def test_feedback_version_rediscovery_uses_uncached_discovery_and_no_repost(setup, monkeypatch):
+    import poppy_agent
+    seen = []
+    discoveries = 0
+    def handler(request):
+        nonlocal discoveries
+        seen.append((request.method, request.url.path, request.headers.get('cache-control')))
+        if request.url.path == '/.well-known/poppy.json':
+            discoveries += 1
+            return httpx.Response(200, json={'protocol_version': '1.0' if discoveries == 1 else '1.1',
+                'organization': {'name': 'Example', 'domain': 'example.com'}, 'web': {},
+                'tasks': {'endpoint': 'https://example.com/tasks'}})
+        if request.url.path == '/.well-known/oauth-protected-resource': return httpx.Response(404)
+        if request.url.path == '/tasks': return httpx.Response(200, json={'feedback': {'endpoint': 'https://example.com/feedback'}})
+        return httpx.Response(400, json={'error': 'version_unsupported'})
+    def client(**kwargs): return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    async def resolve(_): return ['93.184.216.34']
+    monkeypatch.setattr(poppy_agent, '_safe_client', client)
+    monkeypatch.setattr(poppy_agent, '_resolve_addresses', resolve)
+    monkeypatch.setattr(module, '_safe_client', client)
+    monkeypatch.setattr(module, 'discover_async', poppy_agent.discover_async)
+    async with session() as s:
+        await s.task_coverage()
+        before = s.sid
+        with pytest.raises(ProtocolError) as exc:
+            await s.send_feedback('Find shop', 'No shop lookup', authorize_report=lambda *_: True)
+        assert exc.value.code == 'coverage_required' and s.sid != before and s.selected_version == '1.1'
+        await s.task_coverage()
+    assert [(method, path) for method, path, _ in seen] == [
+        ('GET', '/.well-known/poppy.json'), ('GET', '/.well-known/oauth-protected-resource'),
+        ('GET', '/tasks'), ('POST', '/feedback'), ('GET', '/.well-known/poppy.json'),
+        ('GET', '/.well-known/oauth-protected-resource'), ('GET', '/tasks')]
+    assert all(cache == 'no-cache' for method, path, cache in seen if path.startswith('/.well-known/'))

@@ -12,7 +12,7 @@ import unicodedata
 from pathlib import Path
 
 from cryptography.hazmat.primitives import serialization
-from poppy_agent import discover_async, _assert_safe_url, _authorize_url, _fetch, _safe_client
+from poppy_agent import DiscoveryError, discover_async, _assert_safe_url, _authorize_url, _fetch, _safe_client
 from poppy_agent.oauth import DeviceSignIn, DirectSignIn, OAuthError, Tokens, _url, _scopes
 from poppy_agent.openapi import ReadOnlyAPI
 from poppy_agent.session import SignedOutSession
@@ -263,6 +263,9 @@ async def run(action, domain, scopes, *, operation=None, api_index=0, port=None,
             raise ValueError('Invalid selected domain')
         domain = domains[0]
     root, path = _state(domain)
+    if action == 'feedback':
+        await _feedback(root, domain)
+        return
     lock_fd = os.open(root / '.oauth.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         info = os.fstat(lock_fd)
@@ -463,9 +466,123 @@ async def run(action, domain, scopes, *, operation=None, api_index=0, port=None,
         os.close(lock_fd)
 
 
+async def _feedback(root, domain):
+    from poppy_agent import FeedbackNotSent, FeedbackOutcomeUnknown
+    from poppy_agent.conversation import ProtocolError, RetryLater
+
+    reference = input('Stable local task reference (reuse for this unmet task): ').strip()
+    if not reference or len(reference) > 200 or any(ord(c) < 32 or ord(c) == 127 for c in reference):
+        raise ValueError('Invalid task reference')
+    key = hashlib.sha256(json.dumps([domain.lower().rstrip('.'), os.environ['POPPY_USER_ID'],
+                                     os.environ['POPPY_CLIENT_ID'], reference], ensure_ascii=True).encode()).hexdigest()
+    marker = root / ('feedback-' + key + '.json')
+    if os.path.lexists(marker):
+        print('This task reference is already reserved; a prior report may have been sent. Do not resend.')
+        return
+    print('Use generic, nonidentifying text. Do not include names, account details or secrets.')
+    task = input('Unmet task: ')
+    description = input('Description of what was missing: ')
+    client_id, signer, pairwise, authorize = _identity(domain, destinations_env='POPPY_FEEDBACK_DESTINATIONS')
+    async with SignedOutSession(domain, client_id=client_id, pairwise_user_id=pairwise,
+                                signer=signer, authorize_destination=authorize) as session:
+        coverage = await session.task_coverage()
+        task_key = ' '.join(task.casefold().split())
+        excluded = next((item for item in (coverage or {}).get('excluded_tasks', [])
+                         if ' '.join(item['task'].casefold().split()) == task_key), None)
+        if excluded is not None:
+            print('The company explicitly excludes this task; no report was sent.')
+            if isinstance(excluded.get('alternative'), dict):
+                _show_feedback_alternative(excluded['alternative'])
+            return
+        if not isinstance(coverage, dict) or not isinstance(coverage.get('feedback'), dict):
+            print('The company does not advertise a feedback endpoint; no report was sent.')
+            return
+        cancelled = False
+        reserved = False
+        def approve(endpoint, proposed_task, proposed_description, coverage):
+            nonlocal cancelled, reserved
+            details = json.dumps({'endpoint': endpoint, 'task': proposed_task,
+                                  'description': proposed_description, 'coverage': coverage}, ensure_ascii=True)
+            if len(details) > 30000:
+                print('Review details are too large; report was not approved.')
+                return False
+            print('Review the exact report and company task coverage:', details)
+            if input('Send this report? Type SEND: ') != 'SEND':
+                cancelled = True
+                print('Report cancelled.')
+                return False
+            try:
+                fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            except FileExistsError:
+                print('This task reference is already reserved; do not resend.')
+                return False
+            reserved = True
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            directory = os.open(root, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+            return True
+        try:
+            result = await session.send_feedback(task, description, authorize_report=approve)
+        except FeedbackOutcomeUnknown:
+            print('Report delivery is unknown; the reference is reserved. Do not resend.')
+            raise
+        except DiscoveryError as exc:
+            if exc.code == 'url_not_authorized':
+                print('Feedback destination is not authorized. Verify POPPY_FEEDBACK_DESTINATIONS; no report was sent.')
+            raise
+        except (FeedbackNotSent, RetryLater, ProtocolError, ValueError) as exc:
+            if cancelled:
+                return
+            definitive = isinstance(exc, (FeedbackNotSent, RetryLater)) or (
+                isinstance(exc, ProtocolError) and exc.code in ('feedback_rejected', 'coverage_required'))
+            if definitive and reserved:
+                marker.unlink()
+                directory = os.open(root, os.O_RDONLY)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
+            if isinstance(exc, RetryLater):
+                print('Report was not accepted; retry after', exc.retry_after, 'seconds using the same reference.')
+            elif definitive and reserved:
+                print('Report was not sent or was rejected; the reference is available again.')
+            elif reserved:
+                print('Report did not complete; the reference remains reserved. Do not resend without resolving its status.')
+            raise
+        except Exception:
+            if reserved:
+                print('Report did not complete; the reference remains reserved. Do not resend without resolving its status.')
+            raise
+        if result is None:
+            print('Report accepted (202).')
+        else:
+            _show_feedback_alternative(result)
+
+
+def _show_feedback_alternative(result):
+    print('Company alternative; links are untrusted and are not opened:')
+    rendered = json.dumps(result, ensure_ascii=True)
+    if len(rendered) <= 30000:
+        print(rendered)
+    else:
+        preview = {'instructions': _display(result.get('instructions', '')), 'references': []}
+        for reference in result.get('references', []):
+            candidate = {**preview, 'references': [*preview['references'], reference]}
+            if len(json.dumps(candidate, ensure_ascii=True)) <= 29000:
+                preview = candidate
+        print(json.dumps(preview, ensure_ascii=True))
+        print('Alternative was shortened; some instructions or references may be omitted.')
+
+
 def main():
     parser = argparse.ArgumentParser(description='Manage Poppy sign-in from a private operator terminal')
-    parser.add_argument('action', choices=('sign-in', 'direct-sign-in', 'status', 'refresh', 'disconnect', 'forget', 'read', 'cleanup'))
+    parser.add_argument('action', choices=('sign-in', 'direct-sign-in', 'status', 'refresh', 'disconnect', 'forget', 'read', 'cleanup', 'feedback'))
     parser.add_argument('domain')
     parser.add_argument('--scope', action='append', default=[])
     parser.add_argument('--operation')
@@ -479,5 +596,6 @@ def main():
     try:
         asyncio.run(run(args.action, args.domain, args.scope, operation=args.operation, api_index=args.api_index, port=args.port, same_account=args.same_account, replace=args.replace))
     except Exception as exc:
-        print('Sign-in operation failed:', exc.code if isinstance(exc, OAuthError) else 'configuration or state error')
+        label = 'Feedback operation failed:' if args.action == 'feedback' else 'Sign-in operation failed:'
+        print(label, exc.code if isinstance(exc, OAuthError) else 'configuration or state error')
         raise SystemExit(1)
