@@ -2,11 +2,12 @@
 import asyncio
 import hashlib
 import json
+import posixpath
 import re
 import secrets
 import time
 from dataclasses import dataclass
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import unquote, urljoin, urlsplit
 
 import httpx
 
@@ -70,6 +71,73 @@ def _validate_task_coverage(data, company):
     return data
 
 
+def _page_url(url):
+    """Accept only unambiguous HTTPS page paths, before URL normalization."""
+    if not isinstance(url, str) or not url or len(url) > 4096 or not url.isascii():
+        raise ValueError('Invalid website URL')
+    if any(ord(c) < 33 or ord(c) == 127 for c in url) or any(c in url for c in ('%', '\\', ';', '?', '#')):
+        raise ValueError('Ambiguous website URL')
+    try:
+        parts = urlsplit(url)
+        if (parts.scheme.lower() != 'https' or not parts.hostname or parts.hostname.endswith('.') or parts.username is not None
+                or parts.password is not None or parts.port not in (None, 443)
+                or '//' in parts.path or any(part in ('.', '..') for part in parts.path.split('/'))):
+            raise ValueError
+        return str(httpx.URL(url))
+    except (ValueError, httpx.InvalidURL) as exc:
+        raise ValueError('Invalid website URL') from exc
+
+
+def _page_excluded(url, company, client_id, skill_index):
+    """Keep known protocol destinations out of the website-page channel."""
+    parts = urlsplit(url)
+    path = parts.path.lower().rstrip('/') or '/'
+    if path == '/.well-known' or path.startswith('/.well-known/'):
+        return True
+    document = company.document
+    blocked = [getattr(company, 'source_url', None), getattr(company, 'document_source_url', None), client_id]
+    blocked.extend(a.get('url') for a in document.get('apis', []) if isinstance(a, dict))
+    agent = document.get('agent')
+    if isinstance(agent, dict):
+        blocked.extend(a.get('endpoint') for a in agent.get('protocols', []) if isinstance(a, dict))
+    for key, field in (('tasks', 'endpoint'), ('web', 'browser_session_endpoint')):
+        value = document.get(key)
+        if isinstance(value, dict):
+            blocked.append(value.get(field))
+    versions = document.get('supported_versions')
+    if isinstance(versions, dict):
+        blocked.extend(versions.values())
+    metadata = getattr(company, 'issuer_metadata', None)
+    if isinstance(metadata, dict):
+        blocked.extend(value for key, value in metadata.items() if key.endswith('_endpoint') or key == 'jwks_uri')
+    if skill_index is not None:
+        _, base, entries = skill_index
+        blocked.extend(urljoin(base, entry[2]) for entry in entries if isinstance(entry[2], str))
+    for item in blocked:
+        if not isinstance(item, str):
+            continue
+        try:
+            known = urlsplit(item)
+            if known.scheme.lower() != 'https' or not known.hostname:
+                continue
+            if known.hostname.lower().rstrip('.') != parts.hostname.lower().rstrip('.'):
+                continue
+            prefix = known.path
+            for _ in range(4):
+                decoded = unquote(prefix)
+                if decoded == prefix:
+                    break
+                prefix = decoded
+            if '%' in prefix or '\\' in prefix:
+                return True
+            prefix = posixpath.normpath('/' + prefix.lstrip('/')).lower().rstrip('/') or '/'
+            if path == prefix or prefix == '/' or path.startswith(prefix + '/'):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
 class SignedOutSession:
     """A host-owned identity and one session; company responses are untrusted data."""
 
@@ -109,6 +177,89 @@ class SignedOutSession:
     async def request(self, method, url, *, params=None, authorize_url=None):
         """Send an explicitly approved GET, without following redirects or sending access tokens."""
         return await self._request(method, url, params=params, authorize_url=authorize_url, coverage=False)
+
+    async def read_page(self, url, *, authorize_page):
+        """Read an explicitly approved public website page, returning untrusted text."""
+        from ._page_content import extract_page_content
+
+        if not callable(authorize_page):
+            raise ValueError('Page authorization callback is required')
+        url = _page_url(url)
+        if urlsplit(url).hostname.lower().rstrip('.') != self.company_host:
+            raise ValueError('Initial page must be on the company domain')
+        async with self._lock:
+            if self._coverage_sid != self.sid:
+                raise ProtocolError('Task coverage must be checked for this session', code='coverage_required')
+
+            async def fetch():
+                nonlocal url
+                for _ in range(6):
+                    url = _page_url(url)
+                    if _page_excluded(url, self.company, self.client_id, self._skill_index):
+                        raise ValueError('Protocol destinations are not website pages')
+                    await _authorize_url(url, authorize_page)
+                    await _assert_safe_url(url)
+                    parts = urlsplit(url)
+                    same_host = parts.hostname.lower().rstrip('.') == self.company_host
+                    origin = f'{parts.scheme}://{parts.netloc}'
+                    remaining = _rate_limited(origin)
+                    if remaining is None or remaining > 0:
+                        raise RetryLater(float('inf') if remaining is None else remaining)
+                    headers = {'Accept-Encoding': 'identity'}
+                    if same_host:
+                        if time.time() >= self.delegation.expires - 30:
+                            self.delegation = self.signer.delegate(self.client_id)
+                        headers.update({'Poppy-Version': '1.0',
+                                        'Poppy-Session': self.delegation.session(self.client_id, self.company.identifier,
+                                                                                 self.sid, self.user_id, 'GET', url, None)})
+                    async with _safe_client() as client:
+                        async with client.stream('GET', url, headers=headers, follow_redirects=False, timeout=20) as response:
+                            if response.status_code == 429:
+                                delay = _retry_delay(response.headers.get('retry-after', ''))
+                                remaining = _rate_limited(origin, 60 if delay is None else delay)
+                                raise RetryLater(float('inf') if remaining is None else remaining)
+                            if response.is_redirect:
+                                location = response.headers.get('location')
+                                if not location or any(c in location for c in ('%', '\\', ';', '?', '#')):
+                                    raise ValueError('Invalid page redirect')
+                                target = urlsplit(location)
+                                if '//' in target.path or any(part in ('.', '..') for part in target.path.split('/')):
+                                    raise ValueError('Invalid page redirect')
+                                url = urljoin(url, location)
+                                continue
+                            if response.headers.get('content-encoding', 'identity').lower().strip() != 'identity':
+                                raise ProtocolError('Compressed page response is not supported')
+                            content = bytearray()
+                            async for chunk in response.aiter_bytes():
+                                content.extend(chunk)
+                                if len(content) > 262144:
+                                    raise ProtocolError('Page response is too large')
+                            if response.status_code != 200:
+                                try:
+                                    error = json.loads(content).get('error')
+                                except (ValueError, AttributeError, UnicodeDecodeError):
+                                    error = None
+                                if same_host and response.status_code == 400 and error == 'session_ended':
+                                    self.sid = secrets.token_urlsafe(24)
+                                    self._coverage_sid = self._coverage_unavailable_sid = self._skill_index = None
+                                    self._skill_generation += 1
+                                    raise ProtocolError('Session changed; check task coverage again', status_code=400, code='coverage_required')
+                                if same_host and response.status_code == 400 and error == 'version_unsupported':
+                                    self._coverage_sid = self._coverage_unavailable_sid = self._skill_index = None
+                                    self._skill_generation += 1
+                                code = error if error in ('invalid_session', 'version_unsupported') else 'page_request_failed'
+                                raise ProtocolError('Page request failed', status_code=response.status_code, code=code)
+                            try:
+                                parsed = extract_page_content(bytes(content), response.headers.get('content-type', ''))
+                            except ValueError as exc:
+                                raise ProtocolError('Invalid website page', code='invalid_page') from exc
+                            return {'url': url, **parsed}
+                raise ValueError('Too many page redirects')
+
+            try:
+                return await asyncio.wait_for(fetch(), timeout=30)
+            except (httpx.HTTPError, asyncio.TimeoutError) as exc:
+                raise ProtocolError('Page request failed', code='page_request_failed') from exc
 
     async def _request(self, method, url, *, params=None, authorize_url=None, coverage=False, recover=True, mcp_body=None, mcp_headers=None, mcp_cleanup=False, mcp_on_headers=None, tokens=None):
         if (method != 'GET' and not (method == 'POST' and mcp_body is not None) and not (method == 'DELETE' and mcp_cleanup)) or authorize_url is None:

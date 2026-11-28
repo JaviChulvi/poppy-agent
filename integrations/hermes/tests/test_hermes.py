@@ -21,7 +21,7 @@ def test_installed_entry_point_registers_all_tools():
     assert set(tools) == {"poppy_discover", "poppy_search", "poppy_conversation", "poppy_catalog", "poppy_api", "poppy_mcp"}
     for name, prefix in {
         'poppy_discover': "Find a company's Poppy channels and where to check for published task guides.",
-        'poppy_api': "Read a company's published guides or inspect and use its read-only APIs.",
+        'poppy_api': "Read a company's public pages and guides or use its read-only APIs.",
     }.items():
         description = tools[name]['schema']['description']
         assert len(prefix) <= 80 and description.startswith(prefix + ' ')
@@ -38,6 +38,7 @@ def test_installed_hermes_requires_sdk_with_catalog():
     assert "0.1.13" not in dependency.specifier
     assert "0.1.14" not in dependency.specifier
     assert "0.1.15" not in dependency.specifier
+    assert "0.1.16" not in dependency.specifier
     assert version("poppy-agent") in dependency.specifier
 
 
@@ -573,6 +574,107 @@ def test_prepare_skills_does_not_load_openapi(monkeypatch):
         assert host.call('get', session=session, operation_id='read')['error'] == 'api_not_prepared'
         assert host.call('read_skill', session=session, skill_name='guide')['company_guidance'] == 'Company guidance'
         assert calls == ['guide']
+    finally:
+        host.loop.call_soon_threadsafe(host.loop.stop)
+
+
+def test_page_tool_enforces_operator_urls_and_bounds_output(monkeypatch):
+    import poppy_hermes as module
+    import poppy_hermes.api as api
+    from poppy_agent import DiscoveryError
+    from poppy_agent.conversation import ProtocolError, RetryLater
+    monkeypatch.setattr(api, 'identity_configured', lambda: True)
+    monkeypatch.setattr(api, '_identity', lambda *args, **kwargs: ('client', 'signer', 'pairwise', None))
+    calls = []
+    class Session:
+        company_host = 'example.com'
+        def __init__(self, *args, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): pass
+        async def task_coverage(self): return {'excluded_tasks': []}
+        async def read_page(self, url, *, authorize_page):
+            calls.append(url)
+            if not authorize_page(url): raise DiscoveryError('url_not_authorized', 'secret')
+            if url.endswith('/redirect') and not authorize_page('https://cdn.example/page'):
+                raise DiscoveryError('url_not_authorized', 'secret')
+            if url.endswith('/limited'): raise RetryLater(30)
+            if url.endswith('/coverage'): raise ProtocolError('secret', code='coverage_required')
+            text = '' if url.endswith('/empty') else '🌎' * 10000
+            return {'url': url, 'title': 'Help', 'text': text, 'truncated': False}
+    monkeypatch.setattr(api, 'SignedOutSession', Session)
+    async def no_openapi(*args, **kwargs): raise AssertionError('unexpected OpenAPI fetch')
+    monkeypatch.setattr(api.ReadOnlyAPI, 'load', no_openapi)
+    host = api.APIHost()
+    monkeypatch.setattr(api, '_host', host)
+    class Context:
+        def __init__(self): self.tools = {}
+        def register_tool(self, **kwargs): self.tools[kwargs['name']] = kwargs
+    ctx = Context()
+    module.register(ctx)
+    handler = ctx.tools['poppy_api']['handler']
+    def call(**kwargs): return json.loads(handler(kwargs))
+    try:
+        assert call(action='prepare_page', domain='example.com', extra=True)['error'] == 'invalid_input'
+        prepared = call(action='prepare_page', domain='example.com')
+        assert prepared['success'] and calls == []
+        session = prepared['session']
+        assert call(action='read_page', session=session, url='https://example.com/help', extra=True)['error'] == 'invalid_input'
+        assert calls == []
+        assert call(action='read_page', session=session, url='https://example.com/help')['error'] == 'page_not_authorized'
+        monkeypatch.setenv('POPPY_READ_ONLY_PAGES', '{invalid')
+        assert call(action='read_page', session=session, url='https://example.com/help')['error'] == 'page_not_authorized'
+        urls = ['https://example.com/help', 'https://example.com/redirect', 'https://example.com/empty', 'https://example.com/limited', 'https://example.com/coverage']
+        monkeypatch.setenv('POPPY_READ_ONLY_PAGES', json.dumps({'example.com': urls}))
+        result = call(action='read_page', session=session, url=urls[0])
+        assert result['success'] and result['page']['text'] and result['page']['truncated']
+        assert len(json.dumps(result, ensure_ascii=True).encode()) <= 30000
+        assert result['content_state'] == 'available' and 'Untrusted' in result['message']
+        assert call(action='read_page', session=session, url=urls[1])['error'] == 'page_not_authorized'
+        monkeypatch.setenv('POPPY_READ_ONLY_PAGES', json.dumps({'example.com': urls + ['https://cdn.example/page']}))
+        assert call(action='read_page', session=session, url=urls[1])['success']
+        assert call(action='read_page', session=session, url=urls[2])['content_state'] == 'no_static_content'
+        limited = call(action='read_page', session=session, url=urls[3])
+        assert limited['error'] == 'retry_later' and limited['retry_after'] == 30
+        assert call(action='read_page', session=session, url=urls[4])['error'] == 'coverage_required'
+        assert call(action='discard', session=session)['success']
+        assert call(action='read_page', session=session, url=urls[0])['error'] == 'unknown_session'
+    finally:
+        host.loop.call_soon_threadsafe(host.loop.stop)
+
+
+def test_page_tool_uses_signed_session_for_nonbrowser_page(monkeypatch):
+    import httpx
+    import poppy_agent.session as sdk
+    import poppy_hermes.api as api
+    from poppy_agent.conversation import Signer
+    from types import SimpleNamespace
+    monkeypatch.setattr(api, 'identity_configured', lambda: True)
+    key = ec.generate_private_key(ec.SECP256R1())
+    async def pairwise(issuer): return 'user'
+    monkeypatch.setattr(api, '_identity', lambda *args, **kwargs: ('https://agent.example/client', Signer(key, 'key'), pairwise, None))
+    company = SimpleNamespace(protocol_version='1.0', organization={'domain': 'example.com'},
+                              source_url='https://example.com/.well-known/poppy.json', identifier='https://example.com',
+                              document={'web': {'disabled': True}, 'tasks': {'endpoint': 'https://example.com/tasks'}}, issuer_metadata=None)
+    async def discover(domain): return company
+    async def safe(url): pass
+    monkeypatch.setattr(sdk, 'discover_async', discover)
+    monkeypatch.setattr(sdk, '_assert_safe_url', safe)
+    monkeypatch.setattr(sdk, '_rate_limited', lambda *args: 0)
+    seen = []
+    def handler(request):
+        seen.append(request)
+        if request.url.path == '/tasks': return httpx.Response(200, json={'excluded_tasks': []})
+        return httpx.Response(200, headers={'content-type': 'text/html'}, content=b'<title>Help</title><p>Public instructions</p>')
+    monkeypatch.setattr(sdk, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    monkeypatch.setenv('POPPY_READ_ONLY_PAGES', json.dumps({'example.com': ['https://example.com/help']}))
+    host = api.APIHost()
+    try:
+        prepared = host.call('prepare_page', domain='example.com')
+        assert prepared['success'] and [r.url.path for r in seen] == ['/tasks']
+        page = host.call('read_page', session=prepared['session'], url='https://example.com/help')
+        assert page['page']['text'] == 'Public instructions'
+        assert 'poppy-session' in seen[-1].headers and 'authorization' not in seen[-1].headers
+        assert host.call('discard', session=prepared['session'])['success']
     finally:
         host.loop.call_soon_threadsafe(host.loop.stop)
 
