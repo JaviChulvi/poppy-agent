@@ -41,7 +41,9 @@ def test_installed_hermes_requires_sdk_with_catalog():
     assert "0.1.16" not in dependency.specifier
     assert "0.1.21" not in dependency.specifier
     assert "0.1.22" not in dependency.specifier
-    assert "0.1.23" in dependency.specifier
+    assert "0.1.23" not in dependency.specifier
+    assert version("poppy-hermes") == "0.1.33"
+    assert "0.1.24" in dependency.specifier
     assert version("poppy-agent") in dependency.specifier
 
 

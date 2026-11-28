@@ -266,3 +266,33 @@ def test_parent_ack_retries_concurrent_draining_cursor_advance(state, monkeypatc
     latest = get_direct('example.com', ref)
     assert injected and latest['parent_observed'] is True
     assert latest['status'] == 'draining' and latest['child_checkpoint']['cursor'] == 'c2'
+
+
+def test_account_child_survives_expiry_until_parent_reconciled(state):
+    ref = save('example.com', {'account_key': 'grant'}, {'scope': 'read'})
+    with claim('example.com', ref) as receipt:
+        receipt.update({**receipt.data, 'direct': {'status': 'opening'}})
+    with sqlite3.connect(state / 'continuations.sqlite3') as db:
+        db.execute('UPDATE receipts SET expires = 0 WHERE ref = ?', (ref,))
+    save('example.com', {}, {})
+    with claim('example.com', ref) as receipt:
+        assert receipt.expired
+        receipt.update({**receipt.data, 'direct': {'status': 'closed_confirmed', 'parent_settled': True}})
+    with pytest.raises(ValueError):
+        with claim('example.com', ref):
+            pass
+    save('example.com', {}, {})
+    with sqlite3.connect(state / 'continuations.sqlite3') as db:
+        assert db.execute('SELECT COUNT(*) FROM receipts WHERE ref = ?', (ref,)).fetchone()[0] == 0
+
+
+def test_expired_account_child_with_unresolved_intent_is_retained(state):
+    ref = save('example.com', {}, {})
+    with claim('example.com', ref) as receipt:
+        receipt.update({**receipt.data, 'direct': {'status': 'closed_confirmed', 'parent_settled': True,
+                                                   'intent': {'operation': 'send', 'id': 'uncertain'}}})
+    with sqlite3.connect(state / 'continuations.sqlite3') as db:
+        db.execute('UPDATE receipts SET expires = 0 WHERE ref = ?', (ref,))
+    save('example.com', {}, {})
+    with claim('example.com', ref) as receipt:
+        assert receipt.data['direct']['intent']['id'] == 'uncertain'
