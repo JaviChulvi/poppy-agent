@@ -127,7 +127,7 @@ class SignedOutSession:
                     raise ProtocolError('Task coverage unavailable', code='coverage_unavailable') from exc
                 raise
 
-    async def _request_locked(self, method, url, authorize_url, recover, mcp_body=None, mcp_headers=None, mcp_cleanup=False, mcp_on_headers=None):
+    async def _request_locked(self, method, url, authorize_url, recover, mcp_body=None, mcp_headers=None, mcp_cleanup=False, mcp_on_headers=None, *, body=None):
         await _assert_safe_url(url)
         await _authorize_url(url, authorize_url)
         host = urlsplit(url).hostname.lower().rstrip('.')
@@ -150,7 +150,7 @@ class SignedOutSession:
         response_started = False
         async def fetch():
             nonlocal response_started
-            async with self.http.stream(method, url, headers=headers, json=mcp_body,
+            async with self.http.stream(method, url, headers=headers, json=body if body is not None else mcp_body,
                                         follow_redirects=False, timeout=20) as response:
                 response_started = True
                 if mcp_on_headers is not None and response.status_code == 200:
@@ -225,6 +225,8 @@ class SignedOutSession:
                     raise ProtocolError('MCP stream ended without a response')
                 if 300 <= response.status_code < 400:
                     raise ProtocolError('Redirect refused', status_code=response.status_code)
+                if body is not None and response.status_code == 204 and method == 'POST':
+                    return SessionResponse(response.status_code, None)
                 if mcp_cleanup and response.status_code in (200, 204, 405):
                     return SessionResponse(response.status_code, None, dict(response.headers))
                 if response.status_code == 202 and mcp_body is not None and 'id' not in mcp_body:
