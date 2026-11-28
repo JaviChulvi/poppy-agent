@@ -2799,7 +2799,8 @@ def test_expired_unstarted_direct_reference_preserves_invitation(monkeypatch):
         host.thread.join(timeout=2)
 
 
-def test_page_renewal_surfaces_new_exclusions_without_replaying(monkeypatch):
+@pytest.mark.parametrize('renewed_coverage', ['excluded', 'unavailable'])
+def test_page_renewal_holds_without_replaying(monkeypatch, renewed_coverage):
     import httpx
     from types import SimpleNamespace
     from cryptography.hazmat.primitives.asymmetric import ec
@@ -2823,7 +2824,11 @@ def test_page_renewal_surfaces_new_exclusions_without_replaying(monkeypatch):
     def handle(request):
         calls.append(request.url.path)
         if request.url.path == '/tasks':
-            return httpx.Response(200, json={'excluded_tasks': [] if calls.count('/tasks') == 1 else [{'task': 'Read help'}]})
+            if calls.count('/tasks') == 1:
+                return httpx.Response(200, json={'excluded_tasks': []})
+            if renewed_coverage == 'unavailable':
+                raise httpx.ConnectError('task service unavailable')
+            return httpx.Response(200, json={'excluded_tasks': [{'task': 'Read help'}]})
         return httpx.Response(400, json={'error': 'session_ended'})
     monkeypatch.setattr(session_module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handle)))
     host = api.APIHost()
@@ -2831,9 +2836,15 @@ def test_page_renewal_surfaces_new_exclusions_without_replaying(monkeypatch):
         prepared = host.call('prepare_page', domain='example.com')
         assert prepared['task_coverage']['excluded_tasks'] == []
         held = host.call('read_page', session=prepared['session'], url='https://example.com/help')
-        assert held['error'] == 'coverage_required'
-        assert held['task_coverage']['excluded_tasks'] == [{'task': 'Read help'}]
-        assert 'do not perform excluded tasks' in held['message']
+        if renewed_coverage == 'excluded':
+            assert held['error'] == 'coverage_required'
+            assert held['task_coverage']['excluded_tasks'] == [{'task': 'Read help'}]
+            assert 'do not perform excluded tasks' in held['message']
+        else:
+            assert held['error'] == 'coverage_unavailable'
+            assert 'exclusions are unknown' in held['message']
+            assert 'decide explicitly' in held['message']
+            assert held['next_action'] == {'tool': 'poppy_api', 'action': 'prepare_page', 'domain': 'example.com'}
         assert calls == ['/tasks', '/help', '/tasks']
     finally:
         host.loop.call_soon_threadsafe(host.loop.stop)
