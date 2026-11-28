@@ -605,6 +605,10 @@ def test_page_tool_enforces_operator_urls_and_bounds_output(monkeypatch):
                 raise DiscoveryError('url_not_authorized', 'secret')
             if url.endswith('/limited'): raise RetryLater(30)
             if url.endswith('/coverage'): raise ProtocolError('secret', code='coverage_required')
+            if url.endswith('/large'):
+                error = ProtocolError('secret', code='coverage_required')
+                error.task_coverage = {'excluded_tasks': [{'task': 'x' * 30000}]}
+                raise error
             text = '' if url.endswith('/empty') else '🌎' * 10000
             return {'url': url, 'title': 'Help', 'text': text, 'truncated': False}
     monkeypatch.setattr(api, 'SignedOutSession', Session)
@@ -629,7 +633,7 @@ def test_page_tool_enforces_operator_urls_and_bounds_output(monkeypatch):
         assert call(action='read_page', session=session, url='https://example.com/help')['error'] == 'page_not_authorized'
         monkeypatch.setenv('POPPY_READ_ONLY_PAGES', '{invalid')
         assert call(action='read_page', session=session, url='https://example.com/help')['error'] == 'page_not_authorized'
-        urls = ['https://example.com/help', 'https://example.com/redirect', 'https://example.com/empty', 'https://example.com/limited', 'https://example.com/coverage']
+        urls = ['https://example.com/help', 'https://example.com/redirect', 'https://example.com/empty', 'https://example.com/limited', 'https://example.com/coverage', 'https://example.com/large']
         monkeypatch.setenv('POPPY_READ_ONLY_PAGES', json.dumps({'example.com': urls}))
         result = call(action='read_page', session=session, url=urls[0])
         assert result['success'] and result['page']['text'] and result['page']['truncated']
@@ -645,6 +649,9 @@ def test_page_tool_enforces_operator_urls_and_bounds_output(monkeypatch):
         assert held['error'] == 'coverage_required'
         assert held['next_action'] == {'tool': 'poppy_api', 'action': 'prepare_page', 'domain': 'example.com'}
         assert 'review' in held['message']
+        large = call(action='read_page', session=session, url=urls[5])
+        assert large['error'] == 'coverage_required' and 'task_coverage' not in large
+        assert 'exceeds the response limit' in large['message']
         assert call(action='discard', session=session)['success']
         assert call(action='read_page', session=session, url=urls[0])['error'] == 'unknown_session'
     finally:
@@ -2790,3 +2797,43 @@ def test_expired_unstarted_direct_reference_preserves_invitation(monkeypatch):
     finally:
         host.loop.call_soon_threadsafe(host.loop.stop)
         host.thread.join(timeout=2)
+
+
+def test_page_renewal_surfaces_new_exclusions_without_replaying(monkeypatch):
+    import httpx
+    from types import SimpleNamespace
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from poppy_agent.conversation import Signer
+    import poppy_agent.session as session_module
+    import poppy_hermes.api as api
+
+    company = SimpleNamespace(protocol_version='1.0', organization={'domain': 'example.com'},
+        source_url='https://example.com/.well-known/poppy.json', identifier='https://example.com',
+        document={'tasks': {'endpoint': 'https://example.com/tasks'}}, issuer_metadata={})
+    async def discover(_): return company
+    async def safe(_): pass
+    monkeypatch.setattr(session_module, 'discover_async', discover)
+    monkeypatch.setattr(session_module, '_assert_safe_url', safe)
+    monkeypatch.setattr(session_module, '_rate_limited', lambda *args: args[1] if len(args) > 1 else 0)
+    monkeypatch.setattr(api, 'identity_configured', lambda: True)
+    signer = Signer(ec.generate_private_key(ec.SECP256R1()), 'key')
+    monkeypatch.setattr(api, '_identity', lambda *args, **kwargs: ('https://agent.example/client', signer, 'person', None))
+    monkeypatch.setenv('POPPY_READ_ONLY_PAGES', json.dumps({'example.com': ['https://example.com/help']}))
+    calls = []
+    def handle(request):
+        calls.append(request.url.path)
+        if request.url.path == '/tasks':
+            return httpx.Response(200, json={'excluded_tasks': [] if calls.count('/tasks') == 1 else [{'task': 'Read help'}]})
+        return httpx.Response(400, json={'error': 'session_ended'})
+    monkeypatch.setattr(session_module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handle)))
+    host = api.APIHost()
+    try:
+        prepared = host.call('prepare_page', domain='example.com')
+        assert prepared['task_coverage']['excluded_tasks'] == []
+        held = host.call('read_page', session=prepared['session'], url='https://example.com/help')
+        assert held['error'] == 'coverage_required'
+        assert held['task_coverage']['excluded_tasks'] == [{'task': 'Read help'}]
+        assert 'do not perform excluded tasks' in held['message']
+        assert calls == ['/tasks', '/help', '/tasks']
+    finally:
+        host.loop.call_soon_threadsafe(host.loop.stop)
