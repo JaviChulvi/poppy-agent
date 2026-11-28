@@ -21,6 +21,9 @@ class SessionResponse:
     status_code: int
     data: object
     headers: object = None
+    auth_error: str | None = None
+    required_scope: str | None = None
+    resource_metadata: str | None = None
 
 
 class SignedOutSession:
@@ -196,11 +199,28 @@ class SignedOutSession:
                     return SessionResponse(response.status_code, None, dict(response.headers))
                 if response.status_code == 202 and mcp_body is not None and 'id' not in mcp_body:
                     return SessionResponse(response.status_code, None, dict(response.headers))
+                error = required_scope = metadata_url = None
+                if tokens and response.status_code in (401, 403):
+                    challenge = response.headers.get('www-authenticate', '')[:2048]
+                    match = re.search(r'\berror\s*=\s*"(invalid_token|insufficient_scope)"', challenge)
+                    scope = re.search(r'\bscope\s*=\s*"([\x21\x23-\x5b\x5d-\x7e ]{1,512})"', challenge)
+                    metadata = re.search(r'\bresource_metadata\s*=\s*"([^"\s]{1,1024})"', challenge)
+                    error = match.group(1) if match else None
+                    required_scope = scope.group(1) if scope else None
+                    if metadata:
+                        try:
+                            parsed = urlsplit(metadata.group(1))
+                            if parsed.scheme == 'https' and parsed.hostname and parsed.username is None and parsed.password is None and parsed.port in (None, 443) and not parsed.fragment:
+                                metadata_url = metadata.group(1)
+                        except ValueError:
+                            pass
+                    if not content:
+                        return SessionResponse(response.status_code, None, None, error, required_scope, metadata_url)
                 try:
                     data = json.loads(content)
                 except (ValueError, UnicodeDecodeError) as exc:
                     raise ProtocolError('Invalid JSON response', status_code=response.status_code) from exc
-                return SessionResponse(response.status_code, data, dict(response.headers))
+                return SessionResponse(response.status_code, data, None if tokens else dict(response.headers), error, required_scope, metadata_url)
         try:
             result = await asyncio.wait_for(fetch(), timeout=20)
             if isinstance(result, str):

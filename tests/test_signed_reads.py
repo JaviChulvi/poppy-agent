@@ -136,3 +136,28 @@ def test_resource_origin_slash_is_not_default(monkeypatch):
     api = ReadOnlyAPI(session, doc, 'https://example.com/openapi.json')
     assert asyncio.run(api.resource_for('x')) == 'https://example.com/'
     assert seen == ['https://example.com/.well-known/oauth-protected-resource/']
+
+
+@pytest.mark.parametrize(('status', 'error'), [(401, 'invalid_token'), (403, 'insufficient_scope')])
+def test_signed_read_empty_auth_challenge(monkeypatch, status, error):
+    company = SimpleNamespace(protocol_version='1.0', organization={'domain': 'example.com'}, source_url='https://example.com/.well-known/poppy.json', identifier='issuer', document={'apis': []})
+    async def discover(_): return company
+    async def safe(_): pass
+    async def fetch(*args, **kwargs): return None, None
+    def handler(req):
+        return httpx.Response(status, headers={'www-authenticate': f'Bearer error="{error}", scope="sites:read"', 'set-cookie': 'secret=hidden'}, content=b'')
+    monkeypatch.setattr(module, '_fetch', fetch)
+    monkeypatch.setattr(session_module, 'discover_async', discover)
+    monkeypatch.setattr(session_module, '_assert_safe_url', safe)
+    monkeypatch.setattr(session_module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    doc = {'openapi': '3.1.0', 'servers': [{'url': 'https://example.com'}], 'components': {'securitySchemes': {'oauth': {'type': 'oauth2'}}},
+           'paths': {'/x': {'get': {'operationId': 'x', 'security': [{'oauth': ['sites:read']}]}}}}
+    key = ec.generate_private_key(ec.SECP256R1())
+    token = Tokens('secret-token', 'Bearer', 'r', frozenset({'sites:read'}), None, issuer='issuer', client_id='client', user_id='u')
+    async def run():
+        async with SignedOutSession('example.com', client_id='client', pairwise_user_id='u', signer=Signer(key, 'k')) as s:
+            await s.task_coverage()
+            result = await ReadOnlyAPI(s, doc, 'https://example.com/openapi.json').signed_in_get('x', token, authorize_account=lambda _: True)
+            assert (result.status_code, result.data, result.auth_error, result.required_scope) == (status, None, error, 'sites:read')
+            assert result.headers is None
+    asyncio.run(run())
