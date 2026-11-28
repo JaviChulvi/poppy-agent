@@ -217,6 +217,7 @@ def test_protocol_managed_security_and_version_header(monkeypatch):
     async def fetch(*args): return doc, None
     monkeypatch.setattr(module, '_fetch', fetch)
     api = ReadOnlyAPI(Session(), doc, 'https://example.com/openapi.json')
+    doc['components']['securitySchemes']['poppySession']['name'] = 'poppy-session'
     assert [o['operation_id'] for o in api.operations()] == ['job']
     assert api.account_operations() == []
     inspected = asyncio.run(ReadOnlyAPI.inspect(company))['anonymous_operations'][0]

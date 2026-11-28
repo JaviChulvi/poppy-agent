@@ -14,6 +14,12 @@ class OpenAPIError(ValueError):
     """The advertised operation is unavailable or outside the supported subset."""
 
 
+def _session_scheme(scheme):
+    return (isinstance(scheme, dict) and scheme.get("type") == "apiKey"
+            and scheme.get("in") == "header" and isinstance(scheme.get("name"), str)
+            and scheme["name"].lower() == "poppy-session")
+
+
 def _security_options(document, security):
     components = document.get("components", {})
     schemes = components.get("securitySchemes", {}) if isinstance(components, dict) else {}
@@ -32,7 +38,7 @@ def _security_options(document, security):
             scheme = schemes.get(name)
             if not isinstance(name, str) or not isinstance(scopes, list) or not all(isinstance(scope, str) for scope in scopes) or not isinstance(scheme, dict):
                 break
-            if scheme.get("type") == "apiKey" and scheme.get("in") == "header" and scheme.get("name") == "Poppy-Session" and not scopes:
+            if _session_scheme(scheme) and not scopes:
                 continue
             if scheme.get("type") == "oauth2" and not oauth:
                 oauth.append(scopes)
@@ -48,9 +54,7 @@ def _challenge_supported(document, security):
     schemes = components.get('securitySchemes', {}) if isinstance(components, dict) else {}
     if not isinstance(security, list) or not isinstance(schemes, dict):
         return False
-    sessions = {name for name, scheme in schemes.items() if isinstance(scheme, dict)
-                and scheme.get('type') == 'apiKey' and scheme.get('in') == 'header'
-                and scheme.get('name') == 'Poppy-Session'}
+    sessions = {name for name, scheme in schemes.items() if _session_scheme(scheme)}
     bearers = {name for name, scheme in schemes.items() if isinstance(scheme, dict)
                and scheme.get('type') == 'http' and isinstance(scheme.get('scheme'), str)
                and scheme['scheme'].lower() == 'bearer'}

@@ -246,6 +246,7 @@ def test_challenge_requires_declared_branches_and_stable_approved_binding():
     api._resource_for_server = resource
     token = Tokens('a', 'Bearer', 'r', frozenset({'read'}), None, issuer='issuer', client_id='client',
                    user_id='user', resource='https://example.com/')
+    doc['components']['securitySchemes']['session']['name'] = 'poppy-session'
     assert api.operations()[0]['challenge_account_read_supported']
     def change_token(url, scopes):
         token.access_token = 'changed'
