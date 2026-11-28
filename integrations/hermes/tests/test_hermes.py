@@ -750,6 +750,7 @@ def test_conversation_coverage_requires_review_before_execute(monkeypatch):
     calls = []
     class Conversation:
         coverage = {'excluded_tasks': [{'task': 'Close account'}]}
+        sid = 'original'
         uncertain_message_id = None
         cursor = None
         approved = False
@@ -782,6 +783,52 @@ def test_conversation_coverage_requires_review_before_execute(monkeypatch):
         result = host.call('execute', session=pending['session'])
         assert result['success'] and calls == ['Find opening hours']
         assert host.call('execute', session=pending['session'])['error'] == 'no_pending_coverage'
+    finally:
+        host.loop.call_soon_threadsafe(host.loop.stop)
+        host.thread.join()
+
+
+def test_conversation_review_is_delivered_current_and_replaced(monkeypatch):
+    import poppy_hermes.host as hermes
+    from poppy_agent.conversation import ProtocolError
+    monkeypatch.setattr(hermes, 'identity_configured', lambda: True)
+    monkeypatch.setattr(hermes, '_identity', lambda domain: ('client', 'signer', 'user', None))
+    class Conversation:
+        sid = 'first'
+        coverage = {'excluded_tasks': [{'task': 'x' * 16000}]}
+        uncertain_message_id = cursor = None
+        def __init__(self, *args, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): pass
+        def approve_task_coverage(self, callback, *, task): raise AssertionError('unexpected approval')
+        async def send(self, text, wait):
+            raise ProtocolError('review', status_code=400, code='coverage_required')
+    monkeypatch.setattr(hermes, 'SignedOutConversation', Conversation)
+    host = hermes.Host(authorize_coverage=lambda *_: True)
+    try:
+        result = host.call('start', domain='example.com', text='first task')
+        handle = result['session']
+        assert result['error'] == 'coverage_too_large'
+        assert host.call('execute', session=handle)['error'] == 'no_pending_coverage'
+        conversation = host.sessions[handle]
+        conversation.coverage = {'excluded_tasks': [{'task': 'Close account'}]}
+        assert host.call('send', session=handle, text='first task')['error'] == 'coverage_review_required'
+        conversation.sid = 'second'
+        assert host.call('execute', session=handle)['error'] == 'coverage_review_stale'
+        assert host.call('send', session=handle, text='second task')['error'] == 'coverage_review_required'
+        conversation.coverage['excluded_tasks'][0]['task'] = 'Change account'
+        assert host.call('execute', session=handle)['error'] == 'coverage_review_stale'
+        assert host.call('send', session=handle, text='callback task')['error'] == 'coverage_review_required'
+        def change_sid(*_):
+            conversation.sid = 'third'
+            return True
+        host.authorize_coverage = change_sid
+        assert host.call('execute', session=handle)['error'] == 'coverage_review_stale'
+        host.authorize_coverage = lambda *_: True
+        assert host.call('send', session=handle, text='third task')['error'] == 'coverage_review_required'
+        conversation.coverage = {'excluded_tasks': [{'task': 'x' * 16000}]}
+        assert host.call('send', session=handle, text='new task')['error'] == 'coverage_too_large'
+        assert host.call('execute', session=handle)['error'] == 'no_pending_coverage'
     finally:
         host.loop.call_soon_threadsafe(host.loop.stop)
         host.thread.join()
