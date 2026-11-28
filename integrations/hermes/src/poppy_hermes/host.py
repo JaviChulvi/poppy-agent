@@ -197,12 +197,13 @@ class Host:
                     pending = getattr(conversation, "pending_coverage", None)
                     if pending is None:
                         return {"success": False, "error": "no_pending_coverage"}
-                    action, text, reviewed_sid, reviewed_coverage, retry, reviewed_handoff = pending
+                    action, text, reviewed_sid, reviewed_coverage, retry, reviewed_handoff, reviewed_message = pending
                     if (conversation.sid != reviewed_sid or conversation.coverage != reviewed_coverage
-                            or getattr(conversation, "uncertain_handoff", None) != reviewed_handoff):
+                            or getattr(conversation, "uncertain_handoff", None) != reviewed_handoff
+                            or (reviewed_message is not None and conversation.uncertain_message_id != reviewed_message)):
                         conversation.pending_coverage = None
                         return {"success": False, "error": "coverage_review_stale", "session": handle}
-                    task = text if text is not None else getattr(conversation, "coverage_task", None)
+                    task = conversation.uncertain_text if action == "retry_message" else (text if text is not None else getattr(conversation, "coverage_task", None))
                     if not callable(self.authorize_coverage):
                         return {"success": False, "error": "coverage_authorization_unavailable", "session": handle}
                     try:
@@ -212,7 +213,8 @@ class Host:
                     if approved is not True:
                         return {"success": False, "error": "coverage_not_authorized", "session": handle}
                     if (conversation.sid != reviewed_sid or conversation.coverage != reviewed_coverage
-                            or getattr(conversation, "uncertain_handoff", None) != reviewed_handoff):
+                            or getattr(conversation, "uncertain_handoff", None) != reviewed_handoff
+                            or (reviewed_message is not None and conversation.uncertain_message_id != reviewed_message)):
                         conversation.pending_coverage = None
                         return {"success": False, "error": "coverage_review_stale", "session": handle}
                     conversation.approve_task_coverage(lambda _: approved, task=task)
@@ -227,6 +229,8 @@ class Host:
                     await conversation.__aexit__(None, None, None)
                     if uncertain:
                         return {"success": True, "message": "Local session discarded; the handoff outcome remains unknown and cannot be retried from this session."}
+                    if getattr(conversation, "uncertain_message_id", None):
+                        return {"success": True, "message": "Local session discarded; the message outcome remains unknown and cannot be retried from this session."}
                     return {"success": True}
                 if action == "close":
                     if getattr(conversation, "output_pending", False) or getattr(conversation, "needs_read", True):
@@ -258,7 +262,17 @@ class Host:
                     return {"success": True, "session": handle, "handoff_request_accepted": True, "needs_read": True,
                             "message": "The company accepted the request; read events for the actual handoff and responder state."}
                 previous_cursor = conversation.cursor
-                if action == "send":
+                if action == "retry_message":
+                    if domain is not None or text is not None or retry:
+                        return {"success": False, "error": "invalid_input"}
+                    if getattr(conversation, "output_pending", False):
+                        return {"success": False, "error": "response_unavailable", "session": handle,
+                                "message": "Read the previous response before retrying."}
+                    if not getattr(conversation, "uncertain_message_id", None):
+                        return {"success": False, "error": "no_uncertain_message", "session": handle}
+                    retry_task = conversation.uncertain_text
+                    reply = await conversation.retry_message()
+                elif action == "send":
                     if getattr(conversation, "output_pending", False):
                         return {"success": False, "error": "response_unavailable", "session": handle,
                                 "message": "Read the previous response before sending another message."}
@@ -273,8 +287,8 @@ class Host:
                     reply = await conversation.read_events(wait=10)
                 else:
                     return {"success": False, "error": "invalid_input"}
-            if action in ("start", "send"):
-                conversation.coverage_task = text
+            if action in ("start", "send", "retry_message"):
+                conversation.coverage_task = retry_task if action == "retry_message" else text
             reply_received = True
             payload = {"success": True, "session": handle,
                        "needs_read": not hasattr(reply, "events") or bool(getattr(reply, "working", False)) or bool(getattr(reply, "has_more", False)),
@@ -300,14 +314,15 @@ class Host:
                     "message": "The request may have reached the company. Do not automatically retry; read events or explicitly retry the same action."}
         except OutcomeUnknown:
             return {"success": False, "error": "outcome_unknown", "session": handle,
-                    "message": "The message may have reached the company. Do not automatically retry."}
+                    "message": "The message may have reached the company. Do not automatically retry; retry_message requires the user's explicit instruction."}
         except RetryLater as exc:
             return {"success": False, "error": "retry_later", "retry_after": exc.retry_after, "session": handle}
         except ProtocolError as exc:
             if exc.code == "coverage_required" and conversation is not None:
                 conversation.pending_coverage = None
+                task = conversation.uncertain_text if action == "retry_message" else (text if text is not None else getattr(conversation, "coverage_task", None))
                 payload = {"success": False, "error": "coverage_review_required", "session": handle,
-                           "task_coverage": conversation.coverage, "task": text if text is not None else getattr(conversation, "coverage_task", None),
+                           "task_coverage": conversation.coverage, "task": task,
                            "message": "Review the exclusions and conditions for the user's task. Execution additionally requires authorization by the host; report any applicable exclusion and alternative."}
                 if isinstance(conversation.coverage, dict) and isinstance(conversation.coverage.get("skill_index"), dict):
                     payload["skill_guidance"] = "Use poppy_api prepare_skills, then read_skill with a name from its new session's skill index; coverage can differ between sessions."
@@ -316,7 +331,8 @@ class Host:
                 if len(json.dumps(payload, ensure_ascii=True)) > 16000:
                     return {"success": False, "error": "coverage_too_large", "session": handle}
                 conversation.pending_coverage = (action, text, conversation.sid, copy.deepcopy(conversation.coverage), retry,
-                                                 getattr(conversation, "uncertain_handoff", None))
+                                                 getattr(conversation, "uncertain_handoff", None),
+                                                 conversation.uncertain_message_id if action == "retry_message" else None)
                 return payload
             code = exc.code if isinstance(exc.code, str) and re.fullmatch(r"[a-z0-9_]{1,64}", exc.code) else "protocol_error"
             return {"success": False, "error": code, "message": "The protocol request failed.", "session": handle}

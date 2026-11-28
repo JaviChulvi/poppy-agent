@@ -1542,3 +1542,138 @@ def test_future_state_event_values_use_safe_defaults(monkeypatch):
             assert page.events[0]['handoff'] == 'pending'
             assert page.events[0]['responder'] == 'human'
     asyncio.run(exercise())
+
+
+def test_uncertain_retry_never_moves_to_new_version_endpoint(monkeypatch):
+    import poppy_agent
+    from poppy_agent.conversation import OutcomeUnknown, ProtocolError
+    calls = []
+    async def handler(request):
+        calls.append((request.url.path, request.content))
+        if len(calls) == 1: return httpx.Response(201, json=_page())
+        if len(calls) == 2: raise httpx.ReadTimeout('lost', request=request)
+        return httpx.Response(400, json={'error': 'version_unsupported'})
+    _install_company(monkeypatch, handler)
+    original = poppy_agent.discover_async
+    count = 0
+    async def discover(domain):
+        nonlocal count
+        count += 1
+        company = await original(domain)
+        if count > 1:
+            company.protocol_version = '1.1'
+            company.document['agent']['protocols'][0]['endpoint'] = 'https://example.com/new-conversations'
+        return company
+    monkeypatch.setattr(poppy_agent, 'discover_async', discover)
+    async def exercise():
+        async with _conversation(ec.generate_private_key(ec.SECP256R1())) as c:
+            await c.send('start', wait=0)
+            with pytest.raises(OutcomeUnknown): await c.send('question', wait=0, message_id='fixed')
+            with pytest.raises(ProtocolError) as exc: await c.send('question', wait=0, message_id='fixed')
+            assert exc.value.code == 'version_unsupported'
+            assert c.uncertain_message_id == 'fixed' and c.endpoint == 'https://example.com/conversations'
+    asyncio.run(exercise())
+    assert len(calls) == 3 and calls[1] == calls[2]
+
+
+def test_unknown_initial_send_after_empty_429_retries_same_id_after_cooldown(monkeypatch):
+    from poppy_agent.conversation import OutcomeUnknown, RetryLater
+    calls = []
+    async def handler(request):
+        calls.append((request.url.path, request.content))
+        if len(calls) == 1: return httpx.Response(429, headers={'Retry-After': '5'}, content=b'')
+        return httpx.Response(201, json=_page())
+    _install_company(monkeypatch, handler)
+    async def exercise():
+        async with _conversation(ec.generate_private_key(ec.SECP256R1())) as c:
+            with pytest.raises(OutcomeUnknown): await c.send('question', wait=0, message_id='fixed')
+            with pytest.raises(RetryLater): await c.send('question', wait=0, message_id='fixed')
+            assert c.uncertain_message_id == 'fixed'
+            c._retry_after = 0
+            await c.send('question', wait=0, message_id='fixed')
+            assert c.conversation_id == 'cnv' and c.uncertain_message_id is None
+    asyncio.run(exercise())
+    assert len(calls) == 2 and calls[0] == calls[1]
+
+
+@pytest.mark.parametrize('changed', [None, 'user', 'endpoint', 'account', 'path'])
+def test_retry_message_uses_snapshot_and_refuses_identity_changes(monkeypatch, changed):
+    from poppy_agent.conversation import OutcomeUnknown, ProtocolError
+    calls = []
+    async def handler(request):
+        calls.append((str(request.url), request.content))
+        if len(calls) == 1: raise httpx.ReadTimeout('lost', request=request)
+        return httpx.Response(201, json=_page())
+    _install_company(monkeypatch, handler)
+    async def exercise():
+        async with _conversation(ec.generate_private_key(ec.SECP256R1())) as c:
+            with pytest.raises(ValueError, match='No uncertain'): await c.retry_message()
+            with pytest.raises(OutcomeUnknown): await c.send('original', wait=0, message_id='fixed')
+            if changed == 'user': c.user_id = 'different'
+            if changed == 'endpoint': c.endpoint = 'https://example.com/other'
+            if changed == 'account': c._account_key = 'different'
+            if changed == 'path': c.conversation_id = 'different'
+            if changed:
+                with pytest.raises(ProtocolError, match='identity or endpoint|conversation path'): await c.retry_message()
+                assert c.uncertain_message_id == 'fixed'
+            else:
+                await c.retry_message()
+                assert c.uncertain_message_id is None
+    asyncio.run(exercise())
+    assert len(calls) == (1 if changed else 2)
+    if not changed: assert calls[0] == calls[1]
+
+
+def test_retry_message_renews_session_and_rechecks_original_task(monkeypatch):
+    import poppy_agent
+    import poppy_agent.session as sessions
+    from poppy_agent.conversation import OutcomeUnknown, ProtocolError
+    posts, coverage_fetches = [], []
+    async def handler(request):
+        if request.url.path == '/tasks':
+            coverage_fetches.append(True)
+            return httpx.Response(200, json={'excluded_tasks': [] if len(coverage_fetches) == 1 else [{'task': 'Close account'}]})
+        posts.append((request.url.path, request.content))
+        if len(posts) == 1: return httpx.Response(201, json=_page())
+        if len(posts) == 2: raise httpx.ReadTimeout('lost', request=request)
+        if len(posts) == 3: return httpx.Response(400, json={'error': 'session_ended'})
+        return httpx.Response(202, json=_page())
+    _install_company(monkeypatch, handler)
+    original = poppy_agent.discover_async
+    async def discover(domain):
+        company = await original(domain)
+        company.document['tasks'] = {'endpoint': 'https://example.com/tasks'}
+        return company
+    async def safe(url): pass
+    monkeypatch.setattr(poppy_agent, 'discover_async', discover)
+    monkeypatch.setattr(sessions, '_assert_safe_url', safe)
+    monkeypatch.setattr(sessions, '_rate_limited', lambda *args: 0)
+    async def exercise():
+        async with _conversation(ec.generate_private_key(ec.SECP256R1())) as c:
+            await c.send('start', wait=0)
+            with pytest.raises(OutcomeUnknown): await c.send('Find opening hours', wait=0, message_id='fixed')
+            old_sid = c.sid
+            with pytest.raises(ProtocolError) as exc: await c.retry_message()
+            assert exc.value.code == 'coverage_required' and c.sid != old_sid
+            assert c.uncertain_message_id == 'fixed' and len(posts) == 3
+            c.approve_task_coverage(lambda _: True, task='Find opening hours')
+            await c.retry_message()
+    asyncio.run(exercise())
+    assert posts[1] == posts[2] == posts[3] and len(coverage_fetches) == 2
+
+
+def test_retry_message_refuses_signed_in_or_user_authored_request(monkeypatch):
+    from poppy_agent.conversation import OutcomeUnknown
+    async def handler(request): raise httpx.ReadTimeout('lost', request=request)
+    _install_company(monkeypatch, handler)
+    async def exercise():
+        async with _conversation(ec.generate_private_key(ec.SECP256R1())) as c:
+            with pytest.raises(OutcomeUnknown): await c.send_user('user words', wait=0, message_id='u1')
+            with pytest.raises(ValueError, match='No uncertain agent'): await c.retry_message()
+        async with _conversation(ec.generate_private_key(ec.SECP256R1())) as c:
+            async def fail(*args, **kwargs): raise httpx.ReadTimeout('lost')
+            c._request = fail
+            c._account_key, c._account_tokens = 'account', object()
+            with pytest.raises(OutcomeUnknown): await c.send('private', wait=0, message_id='s1')
+            with pytest.raises(ValueError, match='signed-out'): await c.retry_message()
+    asyncio.run(exercise())

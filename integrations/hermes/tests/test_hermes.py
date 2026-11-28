@@ -37,6 +37,7 @@ def test_installed_hermes_requires_sdk_with_catalog():
     assert "0.1.12" not in dependency.specifier
     assert "0.1.13" not in dependency.specifier
     assert "0.1.14" not in dependency.specifier
+    assert "0.1.15" not in dependency.specifier
     assert version("poppy-agent") in dependency.specifier
 
 
@@ -175,6 +176,146 @@ def test_hermes_fails_closed_without_single_user(monkeypatch):
     assert host.call("start", domain="company.example", text="hello")["error"] == "identity_not_configured"
     host.loop.call_soon_threadsafe(host.loop.stop)
     host.thread.join()
+
+
+@pytest.mark.parametrize('followup', [False, True])
+def test_retry_message_reuses_original_sdk_request(monkeypatch, followup):
+    import httpx
+    import poppy_agent
+    import poppy_hermes as module
+    import poppy_hermes.host as hermes
+    from types import SimpleNamespace
+    from poppy_agent.conversation import Signer
+    key = ec.generate_private_key(ec.SECP256R1())
+    async def pairwise(issuer): return 'pairwise'
+    monkeypatch.setattr(hermes, 'identity_configured', lambda: True)
+    monkeypatch.setattr(module, 'identity_configured', lambda: True)
+    monkeypatch.setattr(hermes, '_identity', lambda domain: ('https://agent.example/client', Signer(key, 'key'), pairwise, None))
+    async def discover(domain):
+        return SimpleNamespace(identifier='https://example.com', protocol_version='1.0', document={
+            'organization': {'domain': 'example.com'}, 'agent': {'protocols': [{'type': 'poppy', 'endpoint': 'https://example.com/conversations'}]}})
+    async def safe(url): pass
+    monkeypatch.setattr(poppy_agent, 'discover_async', discover)
+    monkeypatch.setattr(poppy_agent, '_assert_safe_url', safe)
+    calls = []
+    def handler(request):
+        if request.method == 'GET':
+            return httpx.Response(200, json={'conversation_id': 'cnv', 'cursor': 'cursor-2', 'events': [], 'working': False, 'has_more': False, 'closed': False, 'handoff': 'none', 'responder': 'agent'})
+        calls.append((request.url.path, str(request.url.query), json.loads(request.content)))
+        if len(calls) == (2 if followup else 1):
+            raise httpx.ReadTimeout('lost', request=request)
+        return httpx.Response(202 if request.url.path.endswith('/messages') else 201, json={
+            'conversation_id': 'cnv', 'cursor': 'cursor-1', 'events': [], 'working': False, 'has_more': False,
+            'closed': False, 'handoff': 'none', 'responder': 'agent'})
+    monkeypatch.setattr(poppy_agent, '_safe_client', lambda **kwargs: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    host = hermes.Host()
+    monkeypatch.setattr(hermes, '_host', host)
+    class Context:
+        def __init__(self): self.tools = {}
+        def register_tool(self, **kwargs): self.tools[kwargs['name']] = kwargs
+    ctx = Context()
+    module.register(ctx)
+    tool = ctx.tools['poppy_conversation']
+    def call(**params): return json.loads(tool['handler'](params))
+    try:
+        first = call(action='start', domain='example.com', text='hello')
+        handle = first['session']
+        outcome = call(action='send', session=handle, text='follow-up') if followup else first
+        assert outcome['error'] == 'outcome_unknown'
+        for extra in ({'text': 'changed'}, {'domain': 'other.example'}, {'wait': 0}, {'message_id': 'other'}, {'retry': True}):
+            assert call(action='retry_message', session=handle, **extra)['error'] == 'invalid_input'
+        if followup:
+            assert call(action='read', session=handle)['success']
+        original = calls[-1]
+        assert call(action='retry_message', session=handle)['success']
+        assert calls[-1] == original
+        assert call(action='retry_message', session=handle)['error'] == 'no_uncertain_message'
+    finally:
+        host.loop.call_soon_threadsafe(host.loop.stop)
+        host.thread.join()
+
+
+@pytest.mark.parametrize('changed', [False, True])
+def test_message_retry_coverage_review_binds_original_message(monkeypatch, changed):
+    import poppy_hermes.host as hermes
+    from poppy_agent.conversation import ProtocolError
+    monkeypatch.setattr(hermes, 'identity_configured', lambda: True)
+    class Page:
+        events = []
+        working = False
+        has_more = False
+        def model_dump(self, **kwargs): return {'events': []}
+    class Conversation:
+        sid = 'sid'
+        cursor = None
+        uncertain_message_id = 'original-id'
+        uncertain_text = 'original task'
+        uncertain_handoff = None
+        coverage = {'excluded_tasks': [{'task': 'another task'}]}
+        calls = 0
+        async def retry_message(self):
+            self.calls += 1
+            if self.calls == 1: raise ProtocolError('review', code='coverage_required')
+            self.uncertain_message_id = None
+            return Page()
+        def approve_task_coverage(self, callback, *, task):
+            assert task == 'original task' and callback(self.coverage)
+    conversation = Conversation()
+    def approve(task, coverage):
+        assert task == 'original task'
+        if changed: conversation.uncertain_message_id = 'different-id'
+        return True
+    host = hermes.Host(authorize_coverage=approve)
+    host.sessions['handle'] = conversation
+    try:
+        pending = host.call('retry_message', session='handle')
+        assert pending['error'] == 'coverage_review_required' and pending['task'] == 'original task'
+        result = host.call('execute', session='handle')
+        if changed:
+            assert result['error'] == 'coverage_review_stale' and conversation.calls == 1
+        else:
+            assert result['success'] and conversation.calls == 2
+    finally:
+        host.loop.call_soon_threadsafe(host.loop.stop)
+        host.thread.join()
+
+
+def test_message_retry_rate_limit_and_undeliverable_reply(monkeypatch):
+    import poppy_hermes.host as hermes
+    from poppy_agent.conversation import RetryLater
+    monkeypatch.setattr(hermes, 'identity_configured', lambda: True)
+    class Page:
+        events = []
+        working = False
+        has_more = False
+        def model_dump(self, **kwargs): return {'text': 'x' * 16001}
+    class Conversation:
+        cursor = 'before'
+        uncertain_message_id = 'id'
+        uncertain_text = 'original'
+        uncertain_handoff = None
+        calls = 0
+        async def retry_message(self):
+            self.calls += 1
+            if self.calls == 1: raise RetryLater(30)
+            self.uncertain_message_id = None
+            self.cursor = 'after'
+            return Page()
+        def discard_pending_events(self): self.discarded = True
+    conversation = Conversation()
+    host = hermes.Host()
+    host.sessions['handle'] = conversation
+    try:
+        limited = host.call('retry_message', session='handle')
+        assert limited['error'] == 'retry_later' and limited['retry_after'] == 30
+        assert conversation.uncertain_message_id == 'id' and conversation.calls == 1
+        assert host.call('retry_message', session='handle')['error'] == 'response_too_large'
+        assert conversation.output_pending and conversation.cursor == 'before' and conversation.discarded
+        assert host.call('retry_message', session='handle')['error'] == 'response_unavailable'
+        assert conversation.calls == 2
+    finally:
+        host.loop.call_soon_threadsafe(host.loop.stop)
+        host.thread.join()
 
 
 @pytest.mark.parametrize('action,operation', [('handoff', 'request'), ('cancel_handoff', 'cancel')])
