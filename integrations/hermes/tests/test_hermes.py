@@ -1,6 +1,7 @@
 import asyncio
 import json
 
+import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
 from poppy_agent import DiscoveryError
 
@@ -394,9 +395,14 @@ def test_hermes_discovery_reports_protocol_and_api_types(monkeypatch):
     module.register(ctx)
     monkeypatch.setattr(module, "discover", lambda domain: SimpleNamespace(
         organization={"name": "Example", "domain": "example.com"}, source_url="https://example.com/.well-known/poppy.json", protocol_version="0.4",
-        interfaces={"agent": {"protocols": [{"type": "ucp"}]}, "apis": [{"type": "mcp"}], "web": {"disabled": True}}))
+        interfaces={"agent": {"protocols": [{"type": "ucp", "description": "Product questions"}]}, "apis": [{"type": "mcp", "description": "Catalog"}], "web": {"disabled": True}},
+        document={"extensions": {"ucp": [{"version": "1"}]}}))
     data = json.loads(ctx.tools["poppy_discover"]["handler"]({"domain": "example.com"}))
     assert data["interfaces"] == {"conversation_protocols": ["ucp"], "api_types": ["mcp"], "web_advertised": True, "web_disabled": True}
+    assert data["agent_protocols"][0]["description"] == "Product questions"
+    assert data["apis"][0]["description"] == "Catalog"
+    assert data["extensions"] == [{"name": "ucp", "versions": ["1"]}]
+    assert data["poppy_conversation_supported"] is False
 
 
 def test_hermes_discovery_redacts_untrusted_error(monkeypatch):
@@ -542,3 +548,65 @@ def test_pairwise_database_contention_does_not_block_host_loop(monkeypatch, tmp_
         connection.close()
         host.loop.call_soon_threadsafe(host.loop.stop)
         host.thread.join()
+
+
+@pytest.mark.parametrize("version,protocols,supported", [
+    ("1.0", [{"type": "ucp"}], False),
+    ("1.0", [], False),
+    ("1.0", [{"type": "poppy", "access": "signed_in"}], False),
+    ("0.4", [{"type": "poppy"}], False),
+    ("1.0", [{"type": "poppy", "access": "signed_out"}], True),
+])
+def test_conversation_start_routes_only_supported_protocol(monkeypatch, version, protocols, supported):
+    from types import SimpleNamespace
+    import poppy_hermes as module
+    class Context:
+        tools = {}
+        def register_tool(self, **kwargs):
+            self.tools[kwargs["name"]] = kwargs
+    ctx = Context()
+    module.register(ctx)
+    company = SimpleNamespace(protocol_version=version, interfaces={"agent": {"protocols": protocols}})
+    monkeypatch.setattr(module, "discover", lambda domain: company)
+    calls = []
+    monkeypatch.setattr(module, "converse", lambda *args, **kwargs: calls.append((args, kwargs)) or {"success": True})
+    result = json.loads(ctx.tools["poppy_conversation"]["handler"]({"action": "start", "domain": "example.com", "text": "hello"}))
+    assert bool(calls) is supported
+    assert result["success"] is supported
+    if not supported:
+        assert result["error"] == "unsupported_conversation"
+
+
+def test_discovery_limits_untrusted_descriptions(monkeypatch):
+    from types import SimpleNamespace
+    import poppy_hermes as module
+    class Context:
+        tools = {}
+        def register_tool(self, **kwargs):
+            self.tools[kwargs["name"]] = kwargs
+    ctx = Context()
+    module.register(ctx)
+    protocols = [{"type": "ucp", "description": "x" * 5000}] * 100
+    monkeypatch.setattr(module, "discover", lambda domain: SimpleNamespace(
+        organization={"name": "Example", "domain": "example.com"}, source_url="https://example.com/.well-known/poppy.json",
+        protocol_version="1.0", interfaces={"agent": {"protocols": protocols}}, document={"extensions": {}}))
+    data = json.loads(ctx.tools["poppy_discover"]["handler"]({"domain": "example.com"}))
+    assert len(data["agent_protocols"]) == 20
+    assert len(data["agent_protocols"][0]["description"]) == 500
+
+
+def test_tool_routing_hides_unconfigured_directory(monkeypatch):
+    import poppy_hermes as module
+    class Context:
+        tools = {}
+        def register_tool(self, **kwargs):
+            self.tools[kwargs["name"]] = kwargs
+    ctx = Context()
+    module.register(ctx)
+    search_tool = ctx.tools["poppy_search"]
+    monkeypatch.delenv("POPPY_SEARCH_URL", raising=False)
+    assert search_tool["check_fn"]() is False
+    monkeypatch.setenv("POPPY_SEARCH_URL", "https://index.example")
+    assert search_tool["check_fn"]() is True
+    assert "not a company's products or services" in search_tool["schema"]["description"]
+    assert "UCP Ask and MCP are not supported" in ctx.tools["poppy_conversation"]["schema"]["description"]
