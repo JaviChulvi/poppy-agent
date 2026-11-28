@@ -1,0 +1,109 @@
+"""Bounded signed-out MCP tools over Poppy Sessions (handshake-era MCP)."""
+import asyncio
+import json
+import re
+import secrets
+
+from .conversation import ProtocolError
+
+
+class MCPClient:
+    """A single advertised MCP endpoint; the host explicitly authorizes every tool call."""
+    def __init__(self, session, endpoint, *, authorize_tool):
+        apis = session.company.document.get('apis', [])
+        if not any(isinstance(a, dict) and a.get('type') == 'mcp' and a.get('url') == endpoint for a in apis):
+            raise ValueError('MCP endpoint is not advertised')
+        if not callable(authorize_tool):
+            raise ValueError('Tool authorization callback is required')
+        self.session, self.endpoint, self.authorize_tool = session, endpoint, authorize_tool
+        self.sid = session.sid
+        self.version = self.mcp_session = None
+        self.tools = {}
+        self._lock = asyncio.Lock()
+
+    async def _exchange(self, method, params, *, notification=False):
+        if self.sid != self.session.sid:
+            raise ProtocolError('Poppy session changed; create a new MCP client', code='coverage_required')
+        body = {'jsonrpc': '2.0', 'method': method, 'params': params}
+        if not notification:
+            body['id'] = secrets.token_urlsafe(16)
+        headers = {'Accept': 'application/json, text/event-stream'}
+        if self.version:
+            headers['MCP-Protocol-Version'] = self.version
+        if self.mcp_session:
+            headers['Mcp-Session-Id'] = self.mcp_session
+        result = await self.session._request('POST', self.endpoint, authorize_url=lambda url: url == self.endpoint,
+                                             mcp_body=body, mcp_headers=headers)
+        if notification:
+            if result.status_code != 202:
+                raise ProtocolError('MCP notification failed', status_code=result.status_code)
+            return None
+        if result.status_code != 200:
+            raise ProtocolError('MCP request failed', status_code=result.status_code)
+        data = result.data
+        if not isinstance(data, dict) or data.get('jsonrpc') != '2.0' or data.get('id') != body['id']:
+            raise ProtocolError('Invalid MCP response')
+        if 'error' in data:
+            raise ProtocolError('MCP server rejected request', code='mcp_error')
+        if not isinstance(data.get('result'), dict):
+            raise ProtocolError('Invalid MCP result')
+        return data['result'], result.headers
+
+    async def connect(self):
+        """Negotiate MCP 2025-11-25 or 2025-06-18 and start its transport session."""
+        async with self._lock:
+            if self.version is not None:
+                raise ValueError('MCP client is already connected')
+            result, headers = await self._exchange('initialize', {
+                'protocolVersion': '2025-11-25', 'capabilities': {},
+                'clientInfo': {'name': 'poppy-agent', 'version': '0.1'}})
+            version = result.get('protocolVersion')
+            if version not in ('2025-11-25', '2025-06-18'):
+                raise ProtocolError('Unsupported MCP version', code='unsupported_mcp_version')
+            if not isinstance(result.get('capabilities'), dict) or 'tools' not in result['capabilities']:
+                raise ProtocolError('MCP server does not advertise tools')
+            session_id = headers.get('mcp-session-id')
+            if session_id is not None and (len(session_id) > 256 or not re.fullmatch(r'[\x21-\x7e]+', session_id)):
+                raise ProtocolError('Invalid MCP session ID')
+            self.version, self.mcp_session = version, session_id
+            try:
+                await self._exchange('notifications/initialized', {}, notification=True)
+            except BaseException:
+                self.version = self.mcp_session = None
+                raise
+            return {'protocol_version': version, 'server_info': result.get('serverInfo')}
+
+    async def list_tools(self, *, cursor=None):
+        """Return one bounded page; caller uses nextCursor to request another."""
+        async with self._lock:
+            if not self.version:
+                raise ValueError('MCP client is not connected')
+            if cursor is not None and (not isinstance(cursor, str) or len(cursor) > 1024):
+                raise ValueError('Invalid cursor')
+            result, _ = await self._exchange('tools/list', {'cursor': cursor} if cursor is not None else {})
+            tools = result.get('tools')
+            if not isinstance(tools, list) or len(tools) > 100:
+                raise ProtocolError('Invalid MCP tool page')
+            if len(self.tools) + len(tools) > 1000:
+                raise ProtocolError('MCP tool limit exceeded')
+            for tool in tools:
+                if not isinstance(tool, dict) or not isinstance(tool.get('name'), str) or not tool['name'] or len(tool['name']) > 200 or not isinstance(tool.get('inputSchema'), dict):
+                    raise ProtocolError('Invalid MCP tool')
+                self.tools[tool['name']] = tool
+            next_cursor = result.get('nextCursor')
+            if next_cursor is not None and (not isinstance(next_cursor, str) or len(next_cursor) > 1024):
+                raise ProtocolError('Invalid MCP cursor')
+            return {'tools': tools, 'next_cursor': next_cursor}
+
+    async def call_tool(self, name, arguments):
+        """Call only a previously listed tool when the trusted host approves this call."""
+        async with self._lock:
+            if not self.version or name not in self.tools or not isinstance(arguments, dict):
+                raise ValueError('Listed MCP tool and object arguments required')
+            if len(json.dumps(arguments, ensure_ascii=True)) > 32000:
+                raise ValueError('MCP arguments too large')
+            approved = await asyncio.to_thread(self.authorize_tool, self.endpoint, name, arguments)
+            if approved is not True:
+                raise ValueError('MCP tool call was not authorized')
+            result, _ = await self._exchange('tools/call', {'name': name, 'arguments': arguments})
+            return result

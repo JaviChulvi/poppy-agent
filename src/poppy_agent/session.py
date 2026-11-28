@@ -16,6 +16,7 @@ from .conversation import ProtocolError, RetryLater
 class SessionResponse:
     status_code: int
     data: object
+    headers: object = None
 
 
 class SignedOutSession:
@@ -54,8 +55,8 @@ class SignedOutSession:
         """Send an explicitly approved GET, without following redirects or sending access tokens."""
         return await self._request(method, url, params=params, authorize_url=authorize_url, coverage=False)
 
-    async def _request(self, method, url, *, params=None, authorize_url=None, coverage=False, recover=True):
-        if method != 'GET' or authorize_url is None:
+    async def _request(self, method, url, *, params=None, authorize_url=None, coverage=False, recover=True, mcp_body=None, mcp_headers=None):
+        if (method != 'GET' and not (method == 'POST' and mcp_body is not None)) or authorize_url is None:
             raise ValueError('An explicitly authorized GET is required')
         try:
             if params is not None and '?' in url:
@@ -67,7 +68,7 @@ class SignedOutSession:
             if not coverage and self._coverage_sid != self.sid:
                 raise ProtocolError('Task coverage must be checked for this session', code='coverage_required')
             try:
-                return await self._request_locked(method, url, authorize_url, recover)
+                return await self._request_locked(method, url, authorize_url, recover, mcp_body, mcp_headers)
             except _AddressLookupFailed as exc:
                 if not coverage:
                     raise
@@ -79,7 +80,7 @@ class SignedOutSession:
                     raise ProtocolError('Task coverage unavailable', code='coverage_unavailable') from exc
                 raise
 
-    async def _request_locked(self, method, url, authorize_url, recover):
+    async def _request_locked(self, method, url, authorize_url, recover, mcp_body, mcp_headers):
         await _assert_safe_url(url)
         await _authorize_url(url, authorize_url)
         host = urlsplit(url).hostname.lower().rstrip('.')
@@ -97,10 +98,12 @@ class SignedOutSession:
         headers = {'Accept-Encoding': 'identity', 'Poppy-Version': '1.0',
                    'Poppy-Session': self.delegation.session(self.client_id, self.company.identifier,
                                                             self.sid, self.user_id, method, url)}
+        if mcp_headers:
+            headers.update(mcp_headers)
         response_started = False
         async def fetch():
             nonlocal response_started
-            async with self.http.stream(method, url, headers=headers,
+            async with self.http.stream(method, url, headers=headers, json=mcp_body,
                                         follow_redirects=False, timeout=20) as response:
                 response_started = True
                 if response.status_code == 429:
@@ -111,17 +114,32 @@ class SignedOutSession:
                 if response.headers.get('content-encoding', 'identity').lower().strip() != 'identity':
                     raise ProtocolError('Compressed response is not supported', status_code=response.status_code)
                 content = bytearray()
+                is_sse = mcp_body is not None and response.headers.get('content-type', '').lower().split(';')[0].strip() == 'text/event-stream'
                 async for chunk in response.aiter_bytes():
                     content.extend(chunk)
                     if len(content) > 1024 * 1024:
                         raise ProtocolError('Response too large')
+                    if is_sse:
+                        raw = bytes(content).replace(b'\r\n', b'\n')
+                        for event in raw.split(b'\n\n')[:-1]:
+                            payload = b'\n'.join(line[5:].lstrip(b' ') for line in event.split(b'\n') if line.startswith(b'data:'))
+                            if not payload:
+                                continue
+                            try:
+                                message = json.loads(payload)
+                            except (ValueError, UnicodeDecodeError) as exc:
+                                raise ProtocolError('Invalid MCP event') from exc
+                            if isinstance(message, dict) and message.get('id') == mcp_body.get('id') and ('result' in message or 'error' in message):
+                                return SessionResponse(response.status_code, message, dict(response.headers))
                 if 300 <= response.status_code < 400:
                     raise ProtocolError('Redirect refused', status_code=response.status_code)
+                if response.status_code == 202 and mcp_body is not None and 'id' not in mcp_body:
+                    return SessionResponse(response.status_code, None, dict(response.headers))
                 try:
                     data = json.loads(content)
                 except (ValueError, UnicodeDecodeError) as exc:
                     raise ProtocolError('Invalid JSON response', status_code=response.status_code) from exc
-                return SessionResponse(response.status_code, data)
+                return SessionResponse(response.status_code, data, dict(response.headers))
         try:
             result = await asyncio.wait_for(fetch(), timeout=20)
         except (httpx.HTTPError, asyncio.TimeoutError) as exc:
