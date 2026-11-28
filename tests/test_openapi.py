@@ -130,7 +130,7 @@ def test_static_inspection_reads_only_advertised_description(monkeypatch):
     assert 'Poppy-Session' not in calls[0].headers and 'Authorization' not in calls[0].headers
 
 
-def test_static_inspection_cross_host_and_index_policy(monkeypatch):
+def test_static_inspection_public_cross_host_and_signed_load_policy(monkeypatch):
     import poppy_agent
     import poppy_agent.openapi as module
     company = SimpleNamespace(protocol_version='1.0', source_url='https://example.com/.well-known/poppy.json',
@@ -140,17 +140,50 @@ def test_static_inspection_cross_host_and_index_policy(monkeypatch):
     monkeypatch.setattr(poppy_agent, '_assert_safe_url', safe)
     monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(
         lambda request: calls.append(request) or httpx.Response(200, json=example()))))
-    with pytest.raises(OpenAPIError, match='operator authorization'):
-        asyncio.run(ReadOnlyAPI.inspect(company))
     with pytest.raises(OpenAPIError, match='not advertised'):
         asyncio.run(ReadOnlyAPI.inspect(company, api_index=1))
+    with pytest.raises(OpenAPIError, match='operator authorization'):
+        asyncio.run(ReadOnlyAPI.load(SimpleNamespace(company=company)))
     assert not calls
-    result = asyncio.run(ReadOnlyAPI.inspect(company, authorize_destination=lambda url: url == 'https://api.example/openapi.json'))
+    result = asyncio.run(ReadOnlyAPI.inspect(company))
     assert result['anonymous_operations'] and len(calls) == 1
+    assert 'Poppy-Session' not in calls[0].headers and 'Authorization' not in calls[0].headers and 'Cookie' not in calls[0].headers
+    with pytest.raises(poppy_agent.DiscoveryError, match='authorized'):
+        asyncio.run(ReadOnlyAPI.inspect(company, authorize_destination=lambda url: False))
+    assert len(calls) == 1
+    company.document['apis'][0]['url'] = 'https://example.com/openapi.json'
+    with pytest.raises(poppy_agent.DiscoveryError, match='authorized'):
+        asyncio.run(ReadOnlyAPI.inspect(company, authorize_destination=lambda url: False))
     company.protocol_version = '0.4'
     with pytest.raises(OpenAPIError, match='Poppy 1.x'):
         asyncio.run(ReadOnlyAPI.inspect(company))
     assert len(calls) == 1
+
+
+def test_static_inspection_refuses_redirect_and_private_address(monkeypatch):
+    import poppy_agent
+    import poppy_agent.openapi as module
+    company = SimpleNamespace(protocol_version='1.0', source_url='https://example.com/.well-known/poppy.json',
+                              document={'apis': [{'type': 'openapi', 'url': 'https://public.example/openapi.json'}]})
+    calls = []
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(302, headers={'location': 'https://127.0.0.1/secret'})
+    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    async def run():
+        async def dns(host, *args, **kwargs):
+            address = '127.0.0.1' if host == 'private.example' else '8.8.8.8'
+            return [(None, None, None, None, (address, 0))]
+        monkeypatch.setattr(asyncio.get_running_loop(), 'getaddrinfo', dns)
+        with pytest.raises(poppy_agent.DiscoveryError) as error:
+            await ReadOnlyAPI.inspect(company)
+        assert error.value.code == 'invalid_redirect'
+        assert len(calls) == 1 and calls[0].url.host == 'public.example'
+        company.document['apis'][0]['url'] = 'https://private.example/openapi.json'
+        with pytest.raises(poppy_agent.DiscoveryError) as error:
+            await ReadOnlyAPI.inspect(company)
+        assert error.value.code == 'unsafe_address' and len(calls) == 1
+    asyncio.run(run())
 
 
 def test_static_inspection_filters_before_cap(monkeypatch):

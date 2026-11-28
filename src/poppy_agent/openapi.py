@@ -42,27 +42,27 @@ class ReadOnlyAPI:
         if not isinstance(document.get("paths"), dict):
             raise OpenAPIError("Missing paths")
 
-    @classmethod
-    async def load(cls, session, *, api_index=0, authorize_destination=None):
-        document, url = await cls._load_description(session.company, api_index=api_index, authorize_destination=authorize_destination)
-        return cls(session, document, url)
-
-    @classmethod
-    async def _load_description(cls, company, *, api_index, authorize_destination):
+    @staticmethod
+    def _description_url(company, api_index):
         apis = [api for api in company.document.get("apis", []) if isinstance(api, dict) and api.get("type") == "openapi"]
         if isinstance(api_index, bool) or not isinstance(api_index, int) or api_index < 0 or api_index >= len(apis):
             raise OpenAPIError("OpenAPI description not advertised")
         url = apis[api_index].get("url")
         if not isinstance(url, str):
             raise OpenAPIError("Invalid description URL")
-        host = urlsplit(company.source_url).hostname
+        return url
+
+    @classmethod
+    async def load(cls, session, *, api_index=0, authorize_destination=None):
+        url = cls._description_url(session.company, api_index)
+        host = urlsplit(session.company.source_url).hostname
         if urlsplit(url).hostname != host:
             if authorize_destination is None:
                 raise OpenAPIError("Description destination requires operator authorization")
             await _authorize_url(url, authorize_destination)
         async with _safe_client() as client:
             document, _ = await _fetch(client, url, None)
-        return document, url
+        return cls(session, document, url)
 
     @classmethod
     async def inspect(cls, company, *, api_index=0, operation_id=None, authorize_destination=None):
@@ -71,7 +71,9 @@ class ReadOnlyAPI:
             raise OpenAPIError("OpenAPI inspection requires Poppy 1.x")
         if operation_id is not None and (not isinstance(operation_id, str) or not operation_id or len(operation_id) > 200):
             raise OpenAPIError("Invalid operation ID")
-        document, url = await cls._load_description(company, api_index=api_index, authorize_destination=authorize_destination)
+        url = cls._description_url(company, api_index)
+        async with _safe_client() as client:
+            document, _ = await _fetch(client, url, authorize_destination)
         api = cls(None, document, url)
         result = {"anonymous_operations": [], "account_operations": [], "truncated": False}
         operations_by_id = api._operations()
