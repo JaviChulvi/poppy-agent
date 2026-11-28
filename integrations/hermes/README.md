@@ -56,8 +56,21 @@ For an explicit user request to read a known public article, use `poppy_api` `pr
 
 For an explicit request to report an unmet task, the operator can run `poppy-hermes-auth feedback example.com` in a private terminal. Enter a stable local task reference and generic, nonidentifying task and description; review the exact destination and company coverage before approving. The reference is stored only as a scoped hash and remains reserved after approval if delivery may be uncertain. Definitive rejection and rate limiting release the reference. An external feedback endpoint also requires an explicit exact-host binding in `POPPY_FEEDBACK_DESTINATIONS` (for example, `company.example=feedback.example`). Reuse the same reference for the same unmet task; a reserved reference prevents another report. Alternatives and links are untrusted and are displayed without opening them. This is not a model-callable tool.
 
-When a conversation requests account authorization, an operator can continue its private receipt with `poppy-hermes-auth continue-conversation example.com --reference REFERENCE` from a private terminal. Review the current task coverage, account, exact event-read destination and required scopes. If needed, sign in privately for the required scopes and repeat the same reference. The command refreshes the approved grant and reads only the existing company conversation; it never resends the original message. The result is displayed only in the terminal. A company response can still be working or have more events; repeat the same reference to poll. A different local grant cannot be used after the conversation is bound to one, even if it might represent the same merchant account. References expire after 24 hours; a closed conversation releases its reference. To delete it explicitly, add `--complete` and confirm; this does not close the company conversation. If the company requests additional scopes, the next private read requires a fresh review.
+## Continuing a conversation after sign-in
 
+When a company asks for account access, ask Hermes to continue privately. Run the command it gives you in your private terminal. Review the company, task coverage, scopes and destination. If sign-in is needed, sign in for those scopes and run the same command again. The default command reads the existing conversation. Results appear in the terminal.
+
+```sh
+poppy-hermes-auth continue-conversation example.com --reference REFERENCE
+```
+
+Repeat the read while the company is working or has more events. Once you have read the reply and the conversation is ready, you can ask Hermes to draft a **new** follow-up, such as “Ask when my replacement will ship.” Run the command below, paste the agent’s draft unchanged, review the exact text and destination, and approve the send. Keep account details and the company’s private reply in the terminal.
+
+```sh
+poppy-hermes-auth continue-conversation example.com --reference REFERENCE --send-follow-up
+```
+
+The company receives the follow-up as an agent-authored message in the same conversation. If delivery is uncertain, use the default command to read what the company received. Each reference is tied to the original user and, after account access, to the same local grant. References expire after 24 hours. A final closed reply releases the reference after its remaining pages have been read. To delete the local reference yourself, add `--complete` and confirm. The company conversation keeps its current state.
 
 ## Reviewing a conversation request
 
