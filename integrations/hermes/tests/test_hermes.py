@@ -1,5 +1,6 @@
 import asyncio
 import json
+import pytest
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -17,7 +18,18 @@ def test_installed_entry_point_registers_all_tools():
             tools[kwargs["name"]] = kwargs
 
     entry.load()(Context())
-    assert set(tools) == {"poppy_discover", "poppy_search", "poppy_conversation", "poppy_api", "poppy_mcp"}
+    assert set(tools) == {"poppy_discover", "poppy_search", "poppy_conversation", "poppy_catalog", "poppy_api", "poppy_mcp"}
+
+
+def test_installed_hermes_requires_sdk_with_catalog():
+    from importlib.metadata import requires, version
+    from packaging.requirements import Requirement
+
+    dependency = next(Requirement(item) for item in requires("poppy-hermes")
+                      if Requirement(item).name == "poppy-agent")
+    assert "0.1.11" not in dependency.specifier
+    assert version("poppy-agent") in dependency.specifier
+
 
 
 def test_installed_hermes_requires_sdk_with_search_filter():
@@ -26,8 +38,7 @@ def test_installed_hermes_requires_sdk_with_search_filter():
 
     dependency = next(Requirement(item) for item in requires("poppy-hermes")
                       if Requirement(item).name == "poppy-agent")
-    assert "0.1.4" not in dependency.specifier
-    assert "0.1.5" not in dependency.specifier
+    assert "0.1.11" not in dependency.specifier
     assert version("poppy-agent") in dependency.specifier
 
 
@@ -472,6 +483,118 @@ def test_hermes_search_returns_bounded_complete_results(monkeypatch):
     assert result["next_offset"] == 1
 
 
+def test_catalog_uses_operator_identity_and_separate_destination_policy(monkeypatch, tmp_path):
+    from cryptography.hazmat.primitives import serialization
+    import poppy_hermes.host as hermes
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    path = tmp_path / 'key.pem'
+    path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    for name, value in {'POPPY_SINGLE_USER': '1', 'POPPY_CLIENT_ID': 'https://agent.example/client.json',
+                        'POPPY_KEY_PATH': str(path), 'POPPY_KEY_ID': 'key', 'POPPY_USER_ID': 'user',
+                        'POPPY_STATE_DIR': str(tmp_path / 'state'), 'POPPY_UCP_PROFILE_URL': 'https://agent.example/.well-known/ucp',
+                        'POPPY_CONVERSATION_DESTINATIONS': 'shop.example=conversation.example',
+                        'POPPY_CATALOG_DESTINATIONS': 'shop.example=catalog.example'}.items():
+        monkeypatch.setenv(name, value)
+    calls = []
+    async def search(domain, query, **kwargs):
+        calls.append((domain, query, kwargs, await kwargs['pairwise_user_id']('issuer')))
+        return {'products': [{'name': 'shoe'}]}
+    monkeypatch.setattr(hermes, 'search_catalog', search)
+    host = hermes.Host()
+    try:
+        assert host.catalog('shop.example', 'shoe')['success']
+        assert host.catalog('shop.example', 'shoe')['success']
+        _, _, kwargs, first_id = calls[0]
+        assert calls[1][3] == first_id
+        assert kwargs['client_id'] == 'https://agent.example/client.json'
+        assert kwargs['platform_profile_url'] == 'https://agent.example/.well-known/ucp'
+        assert kwargs['authorize_destination']('https://catalog.example/mcp')
+        assert not kwargs['authorize_destination']('https://conversation.example/mcp')
+        assert not kwargs['authorize_destination']('https://catalog.example.evil/mcp')
+        monkeypatch.delenv('POPPY_CATALOG_DESTINATIONS')
+        assert host.catalog('shop.example', 'shoe')['success']
+        assert calls[-1][2]['authorize_destination'] is None
+        monkeypatch.delenv('POPPY_SINGLE_USER')
+        assert host.catalog('shop.example', 'shoe')['error'] == 'identity_not_configured'
+        assert len(calls) == 3
+    finally:
+        host.loop.call_soon_threadsafe(host.loop.stop)
+        host.thread.join()
+
+
+def test_catalog_tool_bounds_output_and_model_inputs(monkeypatch):
+    import poppy_hermes as module
+    import poppy_hermes.host as hermes
+    class Context:
+        def __init__(self): self.tools = {}
+        def register_tool(self, **kwargs): self.tools[kwargs['name']] = kwargs['handler']
+    ctx = Context()
+    module.register(ctx)
+    calls = []
+    monkeypatch.setattr(module, 'catalog', lambda *args: calls.append(args) or {'success': True})
+    handler = ctx.tools['poppy_catalog']
+    assert json.loads(handler({'domain': 'shop.example', 'query': 'shoes', 'client_id': 'attacker'}))['success']
+    assert calls == [('shop.example', 'shoes')]
+    assert json.loads(handler({'domain': 'shop.example', 'query': ''}))['error'] == 'invalid_input'
+
+    async def search(*args, **kwargs): return {'products': ['x' * 16000]}
+    monkeypatch.setattr(hermes, 'search_catalog', search)
+    monkeypatch.setattr(hermes, '_identity', lambda *args, **kwargs: ('client', None, None, None))
+    for name in ('POPPY_CLIENT_ID', 'POPPY_KEY_PATH', 'POPPY_KEY_ID', 'POPPY_USER_ID', 'POPPY_UCP_PROFILE_URL'):
+        monkeypatch.setenv(name, 'configured')
+    monkeypatch.setenv('POPPY_SINGLE_USER', '1')
+    host = hermes.Host()
+    try:
+        assert host.catalog('shop.example', 'shoes')['error'] == 'response_too_large'
+    finally:
+        host.loop.call_soon_threadsafe(host.loop.stop)
+        host.thread.join()
+
+
+@pytest.mark.parametrize("delay,expected", [(2.2, 3), (float("inf"), None)])
+def test_catalog_preserves_rate_limit(monkeypatch, delay, expected):
+    import poppy_hermes.host as hermes
+    async def search(*args, **kwargs):
+        raise hermes.RetryLater(delay)
+    monkeypatch.setattr(hermes, 'search_catalog', search)
+    monkeypatch.setattr(hermes, '_identity', lambda *args, **kwargs: ('client', None, None, None))
+    for name in ('POPPY_CLIENT_ID', 'POPPY_KEY_PATH', 'POPPY_KEY_ID', 'POPPY_USER_ID', 'POPPY_UCP_PROFILE_URL'):
+        monkeypatch.setenv(name, 'configured')
+    monkeypatch.setenv('POPPY_SINGLE_USER', '1')
+    host = hermes.Host()
+    try:
+        assert host.catalog('shop.example', 'shoes') == {'success': False, 'error': 'retry_later', 'retry_after': expected}
+    finally:
+        host.loop.call_soon_threadsafe(host.loop.stop)
+        host.thread.join()
+
+
+def test_catalog_truncates_complete_products_preserving_messages_and_actions(monkeypatch):
+    import poppy_hermes.host as hermes
+    result = {'ucp': {'version': '2026-08-25'}, 'messages': [{'content': 'Check availability'}],
+              'actions': [{'type': 'review'}], 'next_cursor': 'upstream-next', 'products': [{'id': str(i), 'description': 'x' * 8500} for i in range(10)]}
+    async def search(*args, **kwargs): return result
+    monkeypatch.setattr(hermes, 'search_catalog', search)
+    monkeypatch.setattr(hermes, '_identity', lambda *args, **kwargs: ('client', None, None, None))
+    for name in ('POPPY_CLIENT_ID', 'POPPY_KEY_PATH', 'POPPY_KEY_ID', 'POPPY_USER_ID', 'POPPY_UCP_PROFILE_URL'):
+        monkeypatch.setenv(name, 'configured')
+    monkeypatch.setenv('POPPY_SINGLE_USER', '1')
+    host = hermes.Host()
+    try:
+        output = host.catalog('shop.example', 'socks')
+        assert output['success'] and output['products_truncated']
+        assert output['result']['products'] == result['products'][:1]
+        assert output['result']['messages'] == result['messages']
+        assert output['result']['actions'] == result['actions']
+        assert 'cannot be retrieved' in output['message']
+        assert output['result']['next_cursor'] == 'upstream-next'
+        assert len(json.dumps(output, ensure_ascii=True)) <= 16000
+    finally:
+        host.loop.call_soon_threadsafe(host.loop.stop)
+        host.thread.join()
+
+
 def test_hermes_search_forwards_and_reports_agent_protocol(monkeypatch):
     import poppy_hermes as module
     class Context:
@@ -573,6 +696,28 @@ def test_pairwise_database_contention_does_not_block_host_loop(monkeypatch, tmp_
         assert db.stat().st_mode & 0o077 == 0 and state.stat().st_mode & 0o077 == 0
     finally:
         connection.close()
+        host.loop.call_soon_threadsafe(host.loop.stop)
+        host.thread.join()
+
+
+@pytest.mark.parametrize("status,delay,expected", [(429, 12, 'retry_later'), (429, None, 'retry_later'), (503, 12, 'catalog_failed')])
+def test_catalog_maps_discovery_rate_limit_without_exposing_errors(monkeypatch, status, delay, expected):
+    import poppy_hermes.host as hermes
+    async def search(*args, **kwargs):
+        raise DiscoveryError('remote_error', 'secret business detail', status_code=status, retry_after=delay)
+    monkeypatch.setattr(hermes, 'search_catalog', search)
+    monkeypatch.setattr(hermes, '_identity', lambda *args, **kwargs: ('client', None, None, None))
+    for name in ('POPPY_CLIENT_ID', 'POPPY_KEY_PATH', 'POPPY_KEY_ID', 'POPPY_USER_ID', 'POPPY_UCP_PROFILE_URL'):
+        monkeypatch.setenv(name, 'configured')
+    monkeypatch.setenv('POPPY_SINGLE_USER', '1')
+    host = hermes.Host()
+    try:
+        output = host.catalog('shop.example', 'shoes')
+        assert output['error'] == expected
+        assert 'secret' not in json.dumps(output)
+        if status == 429:
+            assert output['retry_after'] == delay
+    finally:
         host.loop.call_soon_threadsafe(host.loop.stop)
         host.thread.join()
 
@@ -711,6 +856,8 @@ def test_tool_routing_hides_unconfigured_directory(monkeypatch):
     monkeypatch.setenv("POPPY_SEARCH_URL", "https://index.example")
     assert search_tool["check_fn"]() is True
     assert "not a company's products or services" in search_tool["schema"]["description"]
+    assert "poppy_catalog" in ctx.tools["poppy_discover"]["schema"]["description"]
+    assert "poppy_catalog" in ctx.tools
     assert "UCP Ask and MCP are not supported" in ctx.tools["poppy_conversation"]["schema"]["description"]
 
 
@@ -763,6 +910,7 @@ def test_configured_start_discovers_once_through_sdk(monkeypatch, tmp_path, kind
         if kind == 'supported':
             assert result['success']
             assert host.call('discard', session=result['session'])['success']
+
     finally:
         host.loop.call_soon_threadsafe(host.loop.stop)
         host.thread.join()
@@ -892,7 +1040,7 @@ def test_discovery_reports_sign_in_capabilities_without_urls(monkeypatch, name, 
         assert data['direct']['enabled'] == data['direct']['advertised']
         assert data['device']['enabled'] == data['device']['advertised']
     assert data['direct']['sdk_flow_implemented'] and data['device']['sdk_flow_implemented']
-    assert not data['direct']['hermes_operator_flow_implemented'] and data['device']['hermes_operator_flow_implemented']
+    assert data['direct']['hermes_operator_flow_implemented'] and data['device']['hermes_operator_flow_implemented']
     assert data['account_authorization'] == 'not_checked'
     assert 'issuer.example' not in raw and 'secret-url' not in raw
 

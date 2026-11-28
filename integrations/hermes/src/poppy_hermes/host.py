@@ -13,6 +13,8 @@ from urllib.parse import urlsplit
 
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
+from poppy_agent import DiscoveryError
+from poppy_agent.catalog import search_catalog
 from poppy_agent.conversation import CloseOutcomeUnknown, OutcomeUnknown, ProtocolError, RetryLater, Signer, SignedOutConversation, UnsupportedConversation
 
 
@@ -73,9 +75,55 @@ class Host:
         self.sessions = {}
         self.session_locks = {}
         self.starting = set()
+        self.catalog_tasks = set()
 
     def call(self, action, **params):
         return asyncio.run_coroutine_threadsafe(self._call(action, **params), self.loop).result()
+
+    def catalog(self, domain, query):
+        return asyncio.run_coroutine_threadsafe(self._catalog(domain, query), self.loop).result()
+
+    async def _catalog(self, domain, query):
+        client_id = os.environ.get("POPPY_CLIENT_ID")
+        key_path = os.environ.get("POPPY_KEY_PATH")
+        key_id = os.environ.get("POPPY_KEY_ID")
+        user_id = os.environ.get("POPPY_USER_ID")
+        profile_url = os.environ.get("POPPY_UCP_PROFILE_URL")
+        if os.environ.get("POPPY_SINGLE_USER") != "1" or not all((client_id, key_path, key_id, user_id, profile_url)):
+            return {"success": False, "error": "identity_not_configured"}
+        if len(self.catalog_tasks) >= 4:
+            return {"success": False, "error": "catalog_busy"}
+        task = asyncio.current_task()
+        self.catalog_tasks.add(task)
+        try:
+            client_id, signer, pairwise, authorize = _identity(domain, destinations_env="POPPY_CATALOG_DESTINATIONS")
+            result = await search_catalog(domain, query, platform_profile_url=profile_url, client_id=client_id,
+                                          pairwise_user_id=pairwise, signer=signer, authorize_destination=authorize)
+            payload = {"success": True, "result": result}
+            if len(json.dumps(payload, ensure_ascii=True, allow_nan=False)) > 16000:
+                products = result.get("products")
+                if not isinstance(products, list) or not products:
+                    return {"success": False, "error": "response_too_large"}
+                payload = {"success": True, "result": {**result, "products": []}, "products_truncated": True,
+                           "message": "Some products were omitted and cannot be retrieved through this tool; an upstream cursor does not retrieve them."}
+                for product in products:
+                    payload["result"]["products"].append(product)
+                    if len(json.dumps(payload, ensure_ascii=True, allow_nan=False)) > 16000:
+                        payload["result"]["products"].pop()
+                        break
+                if not payload["result"]["products"]:
+                    return {"success": False, "error": "response_too_large"}
+            return payload
+        except RetryLater as exc:
+            return {"success": False, "error": "retry_later", "retry_after": exc.retry_after}
+        except DiscoveryError as exc:
+            if exc.status_code == 429:
+                return {"success": False, "error": "retry_later", "retry_after": exc.retry_after}
+            return {"success": False, "error": "catalog_failed", "message": "Catalog search failed."}
+        except Exception:
+            return {"success": False, "error": "catalog_failed", "message": "Catalog search failed."}
+        finally:
+            self.catalog_tasks.discard(task)
 
     async def _call(self, action, *, domain=None, text=None, session=None):
         if action == "start":
@@ -235,3 +283,11 @@ def converse(action, **params):
         if _host is None:
             _host = Host()
     return _host.call(action, **params)
+
+
+def catalog(domain, query):
+    global _host
+    with _lock:
+        if _host is None:
+            _host = Host()
+    return _host.catalog(domain, query)
