@@ -66,7 +66,6 @@ async def join_browser(session, browser):
             raise BrowserJoinError('Browser join endpoint is not authorized') from None
         authorize_url = endpoint.rstrip('/') + '/authorize'
         page = None
-        completed = False
         try:
             # Browser.open_join must use a top-level navigation to this exact endpoint,
             # never a URL, code or page chosen by the model or another browser.
@@ -87,22 +86,25 @@ async def join_browser(session, browser):
             # The trusted adapter submits the original form in the original browser context.
             await _browser_call(page.submit)
             await _browser_call(page.aclose)
-            page = None
-            completed = True
-        except (BrowserJoinError, ProtocolError):
-            raise
-        except asyncio.CancelledError:
-            raise
-        except Exception:
+        except BaseException as exc:
+            cleanup = asyncio.create_task(browser.discard())
+            cancelled = None
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError as cancellation:
+                cancelled = cancellation
+                try:
+                    await cleanup
+                except BaseException:
+                    if hasattr(exc, 'add_note'):
+                        exc.add_note('Browser context disposal failed; do not use it')
+            except BaseException:
+                if hasattr(exc, 'add_note'):
+                    exc.add_note('Browser context disposal failed; do not use it')
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            if cancelled is not None:
+                raise cancelled
+            if isinstance(exc, (BrowserJoinError, ProtocolError)):
+                raise
             raise BrowserJoinError('Browser join failed') from None
-        finally:
-            if page is not None:
-                try:
-                    await page.aclose()
-                except Exception:
-                    pass
-            if not completed:
-                try:
-                    await browser.discard()
-                except Exception:
-                    raise BrowserJoinError('Browser context disposal failed; do not use it') from None

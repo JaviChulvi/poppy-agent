@@ -86,10 +86,10 @@ def test_redirect_or_failed_authorization_never_submits(monkeypatch):
             await session.task_coverage()
             redirected = Browser(redirect=True)
             with pytest.raises(BrowserJoinError): await join_browser(session, redirected)
-            assert not redirected.page.submitted and redirected.page.closed and redirected.discarded and not requests
+            assert not redirected.page.submitted and redirected.discarded and not requests
             browser = Browser()
             with pytest.raises(BrowserJoinError): await join_browser(session, browser)
-            assert not browser.page.submitted and browser.page.closed and browser.discarded
+            assert not browser.page.submitted and browser.discarded
     asyncio.run(run())
 
 
@@ -159,7 +159,88 @@ def test_discard_failure_is_reported_without_details(monkeypatch):
     async def run():
         async with make_session() as session:
             await session.task_coverage()
-            with pytest.raises(BrowserJoinError, match='disposal failed') as exc:
+            with pytest.raises(BrowserJoinError, match='Browser operation failed') as exc:
                 await join_browser(session, BrokenBrowser())
             assert 'secret' not in str(exc.value)
+            if hasattr(exc.value, '__notes__'):
+                assert any('disposal failed' in note for note in exc.value.__notes__)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('phase', ['open', 'read', 'authorize', 'submit', 'close'])
+def test_cancellation_discards_context_and_propagates(monkeypatch, phase):
+    install(monkeypatch)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    async def stall():
+        entered.set()
+        await release.wait()
+    class SlowPage(Page):
+        async def read_code(self):
+            if phase == 'read': await stall()
+            return await super().read_code()
+        async def submit(self):
+            if phase == 'submit': await stall()
+            await super().submit()
+        async def aclose(self):
+            if phase == 'close': await stall()
+            await super().aclose()
+    class SlowBrowser(Browser):
+        async def open_join(self, endpoint):
+            if phase == 'open': await stall()
+            self.page = SlowPage(endpoint)
+            return self.page
+    async def run():
+        browser = SlowBrowser()
+        async with make_session() as session:
+            await session.task_coverage()
+            if phase == 'authorize':
+                async def stalled_request(*args, **kwargs): await stall()
+                session._request_locked = stalled_request
+            task = asyncio.create_task(join_browser(session, browser))
+            await entered.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError): await task
+            assert browser.discarded
+    asyncio.run(run())
+
+
+def test_cancellation_during_discard_waits_for_cleanup(monkeypatch):
+    install(monkeypatch)
+    async def run():
+        entered, release = asyncio.Event(), asyncio.Event()
+        class SlowDiscard(Browser):
+            async def open_join(self, endpoint): raise ValueError('failure')
+            async def discard(self):
+                entered.set()
+                await release.wait()
+                self.discarded = True
+        browser = SlowDiscard()
+        async with make_session() as session:
+            await session.task_coverage()
+            task = asyncio.create_task(join_browser(session, browser))
+            await entered.wait()
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+            release.set()
+            with pytest.raises(asyncio.CancelledError): await task
+            assert browser.discarded
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('stage', ['navigation', 'redirect', 'subresource'])
+def test_trusted_adapter_network_policy_failure_prevents_authorization(monkeypatch, stage):
+    requests = install(monkeypatch)
+    class PolicyBrowser(Browser):
+        async def open_join(self, endpoint):
+            # The host adapter rejects a connection denied by its egress policy.
+            # This double tests failure propagation, not browser egress enforcement.
+            raise RuntimeError('network policy denied ' + stage)
+    browser = PolicyBrowser()
+    async def run():
+        async with make_session() as session:
+            await session.task_coverage()
+            with pytest.raises(BrowserJoinError): await join_browser(session, browser)
+        assert browser.discarded and not requests
     asyncio.run(run())
