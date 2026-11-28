@@ -12,7 +12,8 @@ def test_operator_flow_and_persistent_ownership(monkeypatch, tmp_path, capsys):
     monkeypatch.setenv('POPPY_STATE_DIR', str(tmp_path))
     monkeypatch.setenv('POPPY_USER_ID', 'local-user')
     monkeypatch.setenv('POPPY_CLIENT_ID', 'https://agent.example/client')
-    monkeypatch.setattr(auth, '_identity', lambda *a, **kw: ('https://agent.example/client', None, None, None))
+    async def pairwise(issuer): return 'pairwise-user'
+    monkeypatch.setattr(auth, '_identity', lambda *a, **kw: ('https://agent.example/client', None, pairwise, None))
     async def discover(domain):
         return SimpleNamespace(identifier='https://issuer.example')
     monkeypatch.setattr(auth, 'discover_async', discover)
@@ -108,10 +109,10 @@ def test_read_requires_operator_consent_and_refreshes_legacy_token(monkeypatch, 
             seen.append(('refresh', scopes, resource))
             token.refresh_status = 'replaced'
             return Tokens('new-secret', 'Bearer', 'rotated-secret', frozenset(scopes), None,
-                          expires_in=60, grant_scopes=token.grant_scopes, issuer='issuer', client_id='client', resource=resource)
+                          expires_in=60, grant_scopes=token.grant_scopes, issuer='issuer', client_id='client', resource=resource, user_id=token.user_id)
         async def aclose(self): pass
     class Session:
-        def __init__(self, *a, **kw): self.company = SimpleNamespace(identifier='issuer')
+        def __init__(self, *a, **kw): self.company = SimpleNamespace(identifier='issuer'); self.user_id = 'pairwise-user'
         async def __aenter__(self): return self
         async def __aexit__(self, *a): pass
         async def task_coverage(self): return {'excluded_tasks': []}
@@ -138,7 +139,7 @@ def test_read_requires_operator_consent_and_refreshes_legacy_token(monkeypatch, 
     asyncio.run(auth.run('read', 'example.com', [], operation='activity'))
     saved = auth._read(path)
     assert saved['refresh_token'] == 'rotated-secret' and saved['resource'] == 'https://api.example/service'
-    assert saved['access_expires_at'] is not None
+    assert saved['access_expires_at'] is not None and saved['user_id'] == 'pairwise-user'
     assert seen == [('refresh', ['sites:read'], 'https://api.example/service'), ('read', 'activity', {'id': 'page'}, 'https://api.example/service')]
     output = capsys.readouterr().out
     assert 'new-secret' not in output and 'rotated-secret' not in output
@@ -156,7 +157,7 @@ def test_read_cancellation_does_not_refresh_or_send(monkeypatch, tmp_path):
         async def refresh(self, *a, **kw): pytest.fail('no refresh without consent')
         async def aclose(self): pass
     class Session:
-        def __init__(self, *a, **kw): self.company = SimpleNamespace(identifier='issuer')
+        def __init__(self, *a, **kw): self.company = SimpleNamespace(identifier='issuer'); self.user_id = 'pairwise-user'
         async def __aenter__(self): return self
         async def __aexit__(self, *a): pass
         async def task_coverage(self): return {'excluded_tasks': []}

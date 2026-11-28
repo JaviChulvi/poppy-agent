@@ -76,6 +76,7 @@ def _pack(tokens, domain, *, issued_at=None):
             'grant_scopes': sorted(tokens.grant_scopes), 'expires_in': tokens.expires_in,
             'access_expires_at': issued_at + tokens.expires_in if issued_at is not None and tokens.expires_in is not None else None,
             'resource': tokens.resource,
+            'user_id': tokens.user_id,
             'refresh_status': tokens.refresh_status,
             'dpop_key': key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
                                          serialization.NoEncryption()).decode() if key else None}
@@ -85,7 +86,8 @@ def _unpack(data):
     key = serialization.load_pem_private_key(data['dpop_key'].encode(), password=None) if data['dpop_key'] else None
     return Tokens(data['access_token'], data['token_type'], data['refresh_token'],
                   frozenset(data['scopes']), key, data['expires_in'], frozenset(data['grant_scopes']),
-                  data['issuer'], data['client_id'], data['refresh_status'], resource=data.get('resource'))
+                  data['issuer'], data['client_id'], data['refresh_status'], resource=data.get('resource'),
+                  user_id=data.get('user_id'))
 
 
 async def run(action, domain, scopes, *, operation=None, api_index=0):
@@ -118,7 +120,7 @@ async def run(action, domain, scopes, *, operation=None, api_index=0):
             raise ValueError('A credential already exists; disconnect it first')
         if action != 'sign-in' and (stored is None or stored['refresh_status'] == 'revoked'):
             raise ValueError('No credential for this user and company')
-        client_id, signer, _, authorize = _identity(domain, destinations_env='POPPY_AUTH_DESTINATIONS')
+        client_id, signer, pairwise_user_id, authorize = _identity(domain, destinations_env='POPPY_AUTH_DESTINATIONS')
         company = await discover_async(domain)
         if stored is not None and stored['refresh_status'] != 'revoked' and stored['issuer'] != company.identifier:
             raise ValueError('Company issuer changed; existing credential retained')
@@ -140,6 +142,7 @@ async def run(action, domain, scopes, *, operation=None, api_index=0):
                             raise
                         if exc.retry_after:
                             await asyncio.sleep(exc.retry_after)
+                tokens.bind_user(await pairwise_user_id(company.identifier))
                 _write(root, path, _pack(tokens, domain, issued_at=issued_at))
                 print('Connected')
             elif action == 'read':
@@ -167,6 +170,7 @@ async def run(action, domain, scopes, *, operation=None, api_index=0):
                     if input('Refresh this account token for this read? Type READ: ') != 'READ':
                         print('Read cancelled')
                         return
+                    token.bind_user(session.user_id)
                     stored['refresh_status'] = 'unknown'
                     _write(root, path, stored)
                     refreshed = False
@@ -187,6 +191,10 @@ async def run(action, domain, scopes, *, operation=None, api_index=0):
                     response = await api.signed_in_get(operation, token, parameters,
                                                        authorize_account=approve, authorize_destination=api_authorize)
                     print('HTTP status:', response.status_code)
+                    if getattr(response, 'auth_error', None):
+                        print('Authentication error:', _display(response.auth_error))
+                    if getattr(response, 'required_scope', None):
+                        print('Required scope:', _display(response.required_scope))
                     print(json.dumps(response.data, ensure_ascii=True))
             else:
                 tokens = _unpack(stored)
