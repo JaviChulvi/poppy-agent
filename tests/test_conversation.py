@@ -997,3 +997,135 @@ def test_replay_invalid_session_does_not_resolve_prior_uncertainty(monkeypatch, 
                 await c.send('different', wait=0)
     asyncio.run(exercise())
     assert calls[1] == calls[2]
+
+
+def test_conversation_coverage_same_session_and_renewal(monkeypatch):
+    import base64
+    import poppy_agent
+    import poppy_agent.session as sessions
+    from poppy_agent.conversation import ProtocolError
+    seen = []
+    sent = 0
+    async def handler(request):
+        nonlocal sent
+        claims = request.headers['poppy-session'].split('.')[1]
+        sid = json.loads(base64.urlsafe_b64decode(claims + '=' * (-len(claims) % 4)))['sid']
+        seen.append((request.url.path, sid))
+        if request.url.path == '/tasks':
+            return httpx.Response(200, json={'excluded_tasks': [{'task': 'Close account'}]})
+        sent += 1
+        if sent == 1:
+            return httpx.Response(400, json={'error': 'session_ended'})
+        return httpx.Response(201, json=_page())
+    _install_company(monkeypatch, handler)
+    original = poppy_agent.discover_async
+    async def discover(domain):
+        company = await original(domain)
+        company.document['tasks'] = {'endpoint': 'https://example.com/tasks'}
+        return company
+    monkeypatch.setattr(poppy_agent, 'discover_async', discover)
+    async def safe(url): pass
+    monkeypatch.setattr(sessions, '_assert_safe_url', safe)
+    monkeypatch.setattr(sessions, '_rate_limited', lambda *args: 0)
+    async def run():
+        async with _conversation(ec.generate_private_key(ec.SECP256R1())) as conversation:
+            with pytest.raises(ProtocolError, match='host review'):
+                await conversation.send('Find business details', wait=0)
+            assert conversation.uncertain_message_id is None
+            assert conversation.coverage['excluded_tasks'][0]['task'] == 'Close account'
+            conversation.approve_task_coverage(lambda coverage: True, task="Find business details")
+            with pytest.raises(ProtocolError) as exc:
+                await conversation.send('Find business details', wait=0)
+            assert exc.value.code == 'coverage_required' and conversation.uncertain_message_id is None
+            assert seen[0][1] == seen[1][1] and seen[2][1] != seen[1][1]
+            assert seen[2][0] == '/tasks' and len(seen) == 3
+            conversation.approve_task_coverage(lambda coverage: True, task="Find business details")
+            await conversation.send('Find business details', wait=0)
+            assert seen[-1][1] == seen[2][1]
+            with pytest.raises(ProtocolError, match='host review'):
+                await conversation.send('Close account', wait=0)
+            assert len(seen) == 4
+    asyncio.run(run())
+
+
+def test_coverage_itself_recovers_after_session_ends(monkeypatch):
+    import base64
+    import poppy_agent
+    import poppy_agent.session as sessions
+    seen = []
+    async def handler(request):
+        part = request.headers['poppy-session'].split('.')[1]
+        sid = json.loads(base64.urlsafe_b64decode(part + '=' * (-len(part) % 4)))['sid']
+        seen.append((request.url.path, sid))
+        if len(seen) == 1:
+            return httpx.Response(400, json={'error': 'session_ended'})
+        if request.url.path == '/tasks':
+            return httpx.Response(200, json={'excluded_tasks': []})
+        return httpx.Response(201, json=_page())
+    _install_company(monkeypatch, handler)
+    original = poppy_agent.discover_async
+    async def discover(domain):
+        company = await original(domain)
+        company.document['tasks'] = {'endpoint': 'https://example.com/tasks'}
+        return company
+    monkeypatch.setattr(poppy_agent, 'discover_async', discover)
+    async def safe(url): pass
+    monkeypatch.setattr(sessions, '_assert_safe_url', safe)
+    monkeypatch.setattr(sessions, '_rate_limited', lambda *args: 0)
+    async def run():
+        async with _conversation(ec.generate_private_key(ec.SECP256R1())) as conversation:
+            await conversation.send('Hello', wait=0)
+    asyncio.run(run())
+    assert [path for path, _ in seen] == ['/tasks', '/tasks', '/conversations']
+    assert seen[0][1] != seen[1][1] == seen[2][1]
+
+
+def test_coverage_cross_host_requires_operator_authorization(monkeypatch):
+    import poppy_agent
+    import poppy_agent.session as sessions
+    calls = []
+    async def handler(request):
+        calls.append(request)
+        return httpx.Response(200, json={'excluded_tasks': []})
+    _install_company(monkeypatch, handler)
+    original = poppy_agent.discover_async
+    async def discover(domain):
+        company = await original(domain)
+        company.document['tasks'] = {'endpoint': 'https://other.example/tasks'}
+        return company
+    monkeypatch.setattr(poppy_agent, 'discover_async', discover)
+    async def safe(url): pass
+    monkeypatch.setattr(sessions, '_assert_safe_url', safe)
+    async def run():
+        async with _conversation(ec.generate_private_key(ec.SECP256R1())) as conversation:
+            with pytest.raises(ValueError, match='Destination'):
+                await conversation.send('Hello', wait=0)
+            assert conversation.uncertain_message_id is None
+    asyncio.run(run())
+    assert not calls
+
+
+def test_coverage_preserves_unknown_send_outcome(monkeypatch):
+    import poppy_agent
+    import poppy_agent.session as sessions
+    from poppy_agent.conversation import OutcomeUnknown
+    async def handler(request):
+        if request.url.path == '/tasks':
+            return httpx.Response(200, json={'excluded_tasks': []})
+        raise httpx.ReadTimeout('lost response', request=request)
+    _install_company(monkeypatch, handler)
+    original = poppy_agent.discover_async
+    async def discover(domain):
+        company = await original(domain)
+        company.document['tasks'] = {'endpoint': 'https://example.com/tasks'}
+        return company
+    monkeypatch.setattr(poppy_agent, 'discover_async', discover)
+    async def safe(url): pass
+    monkeypatch.setattr(sessions, '_assert_safe_url', safe)
+    monkeypatch.setattr(sessions, '_rate_limited', lambda *args: 0)
+    async def run():
+        async with _conversation(ec.generate_private_key(ec.SECP256R1())) as conversation:
+            with pytest.raises(OutcomeUnknown) as error:
+                await conversation.send('Hello', wait=0, message_id='fixed')
+            assert error.value.message_id == conversation.uncertain_message_id == 'fixed'
+    asyncio.run(run())
