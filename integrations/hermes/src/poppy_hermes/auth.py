@@ -124,9 +124,9 @@ async def _direct_sign_in(company, client_id, signer, pairwise, authorize, root,
         _write(root, path, _pack(tokens, domain, issued_at=issued_at))
         print('Connected')
     finally:
+        await listener.close()
         if flow is not None:
             await flow.aclose()
-        await listener.close()
 
 
 async def run(action, domain, scopes, *, operation=None, api_index=0, port=None):

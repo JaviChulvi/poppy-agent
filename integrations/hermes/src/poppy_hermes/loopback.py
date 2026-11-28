@@ -15,10 +15,11 @@ class DirectLoopback:
         self.opened = False
         self.claimed = False
         self.complete = None
+        self.handlers = set()
         self.callback = asyncio.get_running_loop().create_future()
 
     async def open(self, port):
-        self.server = await asyncio.start_server(self._handle, '127.0.0.1', port, limit=16384)
+        self.server = await asyncio.start_server(self._accept, '127.0.0.1', port, limit=16384)
         self.port = self.server.sockets[0].getsockname()[1]
         self.redirect_uri = f'http://127.0.0.1:{self.port}/callback'
         return self
@@ -29,9 +30,28 @@ class DirectLoopback:
 
     async def close(self):
         self.server.close()
+        handlers = list(self.handlers)
+        for handler in handlers:
+            handler.cancel()
+        if handlers:
+            await asyncio.gather(*handlers, return_exceptions=True)
         await self.server.wait_closed()
+        if not self.callback.done():
+            self.callback.cancel()
+
+    def _accept(self, reader, writer):
+        task = asyncio.create_task(self._handle(reader, writer))
+        self.handlers.add(task)
+        def finished(done):
+            writer.close()
+            self.handlers.discard(done)
+            if (not done.cancelled() and (error := done.exception()) is not None
+                    and not isinstance(error, ConnectionError) and not self.callback.done()):
+                self.callback.set_exception(error)
+        task.add_done_callback(finished)
 
     async def _handle(self, reader, writer):
+        completion = None
         try:
             raw = await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), 5)
             lines = raw.decode('iso-8859-1').split('\r\n')
@@ -72,11 +92,11 @@ class DirectLoopback:
                     if exc.code == 'invalid_authorization_response':
                         self.claimed = False
                         raise ValueError('invalid callback') from None
-                    self.callback.set_exception(exc)
+                    completion = (False, exc)
                 except Exception as exc:
-                    self.callback.set_exception(exc)
+                    completion = (False, exc)
                 else:
-                    self.callback.set_result(result)
+                    completion = (True, result)
                 extra = [('Location', '/done'), ('Set-Cookie', f'{self.cookie_name}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0')]
                 status, body = '303 See Other', b'Return to your terminal.'
             elif path.path == '/done':
@@ -94,5 +114,7 @@ class DirectLoopback:
             writer.write(b'HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
             await writer.drain()
         finally:
+            if completion is not None and not self.callback.done():
+                (self.callback.set_result if completion[0] else self.callback.set_exception)(completion[1])
             writer.close()
             await writer.wait_closed()

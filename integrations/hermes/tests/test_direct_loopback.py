@@ -112,3 +112,25 @@ def test_unregistered_redirect_never_opens_issuer(monkeypatch, tmp_path):
                                        tmp_path, tmp_path / 'credential', 'merchant.example', ['read'], free_port())
     asyncio.run(run())
     assert not (tmp_path / 'credential').exists()
+
+
+def test_close_cancels_and_awaits_inflight_callback():
+    async def run():
+        listener = await DirectLoopback().open(0)
+        listener.authorization_url = 'https://issuer.example/authorize'
+        entered, cancelled = asyncio.Event(), asyncio.Event()
+        async def complete(_):
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+        listener.complete = complete
+        async with httpx.AsyncClient(trust_env=False) as browser:
+            assert (await browser.get(listener.launch_url)).status_code == 302
+            pending = asyncio.create_task(browser.get(listener.redirect_uri + '?state=fixture'))
+            await asyncio.wait_for(entered.wait(), timeout=2)
+            await listener.close()
+            assert cancelled.is_set() and not listener.handlers and listener.callback.cancelled()
+            await asyncio.gather(pending, return_exceptions=True)
+    asyncio.run(run())
