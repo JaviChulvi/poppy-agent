@@ -71,7 +71,15 @@ class APIHost:
                         return identity_error()
                     client_id, signer, pairwise, authorize = _identity(domain, destinations_env="POPPY_API_DESTINATIONS")
                     current = SignedOutSession(domain, client_id=client_id, pairwise_user_id=pairwise, signer=signer, authorize_destination=authorize)
-                    await current.__aenter__()
+                    try:
+                        await current.__aenter__()
+                    except ValueError:
+                        company = getattr(current, 'company', None)
+                        version = getattr(company, 'protocol_version', None)
+                        if action == 'prepare_skills' and isinstance(version, str) and not version.startswith('1.'):
+                            current = None
+                            return {'success': False, 'error': 'unsupported_protocol', 'message': 'Task guidance preparation supports Poppy 1.x only.'}
+                        raise
                     try:
                         coverage = await current.task_coverage()
                         coverage_state = "available" if coverage is not None else "not_advertised"

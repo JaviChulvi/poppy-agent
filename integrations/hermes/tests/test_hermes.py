@@ -1406,3 +1406,23 @@ def test_prepare_skills_without_identity_discovery_failure_is_inconclusive(monke
         assert 'secret' not in json.dumps(result) and not host.sessions
     finally:
         host.loop.call_soon_threadsafe(host.loop.stop)
+
+
+def test_prepare_skills_configured_unsupported_version_uses_session_discovery(monkeypatch):
+    import poppy_agent.session as session_module
+    import poppy_hermes.api as api
+    from types import SimpleNamespace
+    seen = []
+    async def discover(domain):
+        seen.append(domain)
+        return SimpleNamespace(protocol_version='0.4')
+    monkeypatch.setattr(session_module, 'discover_async', discover)
+    monkeypatch.setattr(api, 'identity_configured', lambda: True)
+    monkeypatch.setattr(api, '_identity', lambda *a, **kw: ('client', None, 'user', None))
+    host = api.APIHost()
+    try:
+        result = host.call('prepare_skills', domain='example.com')
+        assert result['error'] == 'unsupported_protocol'
+        assert seen == ['example.com'] and not host.sessions
+    finally:
+        host.loop.call_soon_threadsafe(host.loop.stop)
