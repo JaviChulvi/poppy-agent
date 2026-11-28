@@ -68,3 +68,27 @@ def test_refresh_crash_marks_unknown(monkeypatch, tmp_path):
     auth._write(root, path, auth._pack(token, 'example.com'))
     with pytest.raises(OAuthError): asyncio.run(auth.run('refresh', 'example.com', []))
     assert auth._read(path)['refresh_status'] == 'unknown'
+
+
+def test_untrusted_terminal_text_is_single_line_and_escaped():
+    value = 'Shop\x1b]0;spoof\x07\nsecret\r\u2028' + 'x' * 501
+    rendered = auth._display(value)
+    assert '\x1b' not in rendered and '\n' not in rendered and '\r' not in rendered and '\u2028' not in rendered
+    assert r'\u001b' in rendered and rendered.endswith('...')
+
+
+def test_forget_requires_confirmation_and_never_discovers(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv('POPPY_STATE_DIR', str(tmp_path))
+    monkeypatch.setenv('POPPY_USER_ID', 'user')
+    monkeypatch.setenv('POPPY_CLIENT_ID', 'client')
+    root, path = auth._state('example.com')
+    auth._write(root, path, {'refresh_status': 'unknown', 'issuer': 'old', 'refresh_token': 'secret'})
+    async def never(_): pytest.fail('forget must not contact the issuer')
+    monkeypatch.setattr(auth, 'discover_async', never)
+    monkeypatch.setattr('builtins.input', lambda _: 'no')
+    asyncio.run(auth.run('forget', 'example.com', []))
+    assert path.exists()
+    monkeypatch.setattr('builtins.input', lambda _: 'FORGET')
+    asyncio.run(auth.run('forget', 'example.com', []))
+    assert not path.exists()
+    assert 'remote revocation was not confirmed' in capsys.readouterr().out

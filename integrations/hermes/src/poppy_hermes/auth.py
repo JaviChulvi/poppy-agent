@@ -7,12 +7,20 @@ import json
 import os
 import stat
 import tempfile
+import unicodedata
 from pathlib import Path
 
 from cryptography.hazmat.primitives import serialization
 from poppy_agent import discover_async
 from poppy_agent.oauth import DeviceSignIn, OAuthError, Tokens
 from .host import _identity
+
+
+def _display(value):
+    text = str(value)
+    rendered = ''.join(f'\\u{ord(char):04x}' if unicodedata.category(char)[0] == 'C'
+                       or unicodedata.category(char) in ('Zl', 'Zp') else char for char in text[:500])
+    return rendered + ('...' if len(text) > 500 else '')
 
 
 def _state(domain):
@@ -76,7 +84,6 @@ def _unpack(data):
 
 
 async def run(action, domain, scopes):
-    client_id, signer, _, authorize = _identity(domain, destinations_env='POPPY_AUTH_DESTINATIONS')
     root, path = _state(domain)
     lock_fd = os.open(root / '.oauth.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
@@ -86,12 +93,27 @@ async def run(action, domain, scopes):
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
         stored = _read(path)
         if action == 'status':
-            print('Not connected' if stored is None else 'Credential status: ' + stored['refresh_status'])
+            print('Not connected' if stored is None else 'Credential status: ' + _display(stored['refresh_status']))
+            return
+        if action == 'forget':
+            if stored is None:
+                raise ValueError('No credential for this user and company')
+            if input('Delete local credential without confirming remote revocation? Type FORGET: ') != 'FORGET':
+                print('Local credential retained')
+                return
+            path.unlink()
+            directory = os.open(root, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+            print('Local credential deleted; remote revocation was not confirmed')
             return
         if action == 'sign-in' and stored is not None and stored['refresh_status'] != 'revoked':
             raise ValueError('A credential already exists; disconnect it first')
         if action != 'sign-in' and (stored is None or stored['refresh_status'] == 'revoked'):
             raise ValueError('No credential for this user and company')
+        client_id, signer, _, authorize = _identity(domain, destinations_env='POPPY_AUTH_DESTINATIONS')
         company = await discover_async(domain)
         if stored is not None and stored['refresh_status'] != 'revoked' and stored['issuer'] != company.identifier:
             raise ValueError('Company issuer changed; existing credential retained')
@@ -99,9 +121,9 @@ async def run(action, domain, scopes):
         try:
             if action == 'sign-in':
                 details = await flow.start(scopes)
-                print('Company:', details['organization'], '(' + details['domain'] + ')')
-                print('Open:', details['verification_uri'])
-                print('Code:', details['user_code'], flush=True)
+                print('Company:', _display(details['organization']), '(' + _display(details['domain']) + ')')
+                print('Open:', _display(details['verification_uri']))
+                print('Code:', _display(details['user_code']), flush=True)
                 while True:
                     await asyncio.sleep(flow.poll_after)
                     try:
@@ -136,7 +158,7 @@ async def run(action, domain, scopes):
 
 def main():
     parser = argparse.ArgumentParser(description='Manage Poppy sign-in from a private operator terminal')
-    parser.add_argument('action', choices=('sign-in', 'status', 'refresh', 'disconnect'))
+    parser.add_argument('action', choices=('sign-in', 'status', 'refresh', 'disconnect', 'forget'))
     parser.add_argument('domain')
     parser.add_argument('--scope', action='append', default=[])
     args = parser.parse_args()
