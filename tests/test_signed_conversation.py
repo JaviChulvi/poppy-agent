@@ -342,3 +342,27 @@ def test_normalized_endpoint_requires_its_exact_resource_token(monkeypatch):
     asyncio.run(run())
     assert seen == ['https://example.com/.well-known/oauth-protected-resource/conversations'] * 2
     assert str(sent[0].url).startswith('https://example.com/conversations?')
+
+
+def test_resource_metadata_rate_limit_preserves_delay_and_unknown_outcome(monkeypatch):
+    from poppy_agent import DiscoveryError
+    from poppy_agent.conversation import OutcomeUnknown, RetryLater
+    key = ec.generate_private_key(ec.SECP256R1())
+    sent = []
+    def handler(req):
+        sent.append(req)
+        raise httpx.ReadTimeout('lost', request=req)
+    _install_company(monkeypatch, handler)
+    checks = []
+    async def metadata(*args, **kwargs):
+        checks.append(True)
+        if len(checks) == 1: return None, None
+        raise DiscoveryError('http_error', 'rate limited', status_code=429, retry_after=12)
+    monkeypatch.setattr(openapi_module, '_fetch', metadata)
+    async def run():
+        async with conversation(key) as c:
+            await c.attach_account(tokens(key), account_key='account', required_scopes={'read'}, authorize_account=lambda method, url, body: True)
+            with pytest.raises(OutcomeUnknown): await c.send('question', wait=0, message_id='same')
+            with pytest.raises(RetryLater) as exc: await c.send('question', wait=0, message_id='same')
+            assert exc.value.retry_after == 12 and c.uncertain_message_id == 'same' and len(sent) == 1
+    asyncio.run(run())

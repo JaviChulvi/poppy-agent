@@ -360,7 +360,10 @@ class SignedOutConversation:
                                                    json.loads(json.dumps(body)) if body is not None else None)
                 if approved is not True:
                     raise ValueError
-            except Exception:
+            except Exception as exc:
+                from . import DiscoveryError
+                if isinstance(exc, DiscoveryError) and exc.status_code == 429:
+                    raise RetryLater(exc.retry_after if exc.retry_after is not None else math.inf) from None
                 raise ProtocolError("Account request was not authorized", status_code=400, code="account_preflight_failed") from None
         def request_headers(nonce=None):
             result = {"Accept-Encoding": "identity", "Poppy-Version": self.version,
