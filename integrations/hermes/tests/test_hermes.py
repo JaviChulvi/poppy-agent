@@ -17,7 +17,7 @@ def test_installed_entry_point_registers_all_tools():
             tools[kwargs["name"]] = kwargs
 
     entry.load()(Context())
-    assert set(tools) == {"poppy_discover", "poppy_search", "poppy_conversation", "poppy_api"}
+    assert set(tools) == {"poppy_discover", "poppy_search", "poppy_conversation", "poppy_api", "poppy_mcp"}
 
 
 def test_installed_hermes_requires_sdk_with_search_filter():
