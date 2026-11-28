@@ -317,3 +317,39 @@ def test_renewal_coverage_rejection_does_not_rotate_again(page_setup, monkeypatc
             assert s.sid == claims(calls[-1])['sid'] != claims(calls[-2])['sid']
     run(exercise())
     assert [r.url.path for r in calls] == ['/tasks', '/page', '/tasks']
+
+
+@pytest.mark.parametrize('failure', ['dns', 'transport'])
+def test_renewal_unavailable_coverage_requires_explicit_continue(page_setup, monkeypatch, failure):
+    calls, tasks_checks = [], []
+    async def safe(url):
+        if url.endswith('/tasks'):
+            tasks_checks.append(url)
+            if failure == 'dns' and len(tasks_checks) == 2:
+                raise session_module._AddressLookupFailed('unsafe_address', 'DNS unavailable')
+    def handle(req):
+        calls.append(req)
+        if req.url.path == '/tasks':
+            if failure == 'transport' and len(tasks_checks) == 2:
+                raise httpx.ConnectError('offline', request=req)
+            return httpx.Response(200, json={})
+        if sum(r.url.path == '/page' for r in calls) == 1:
+            return httpx.Response(400, json={'error': 'session_ended'})
+        return httpx.Response(200, headers={'content-type': 'text/plain'}, content=b'ok')
+    monkeypatch.setattr(session_module, '_assert_safe_url', safe)
+    monkeypatch.setattr(session_module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handle)))
+    async def exercise():
+        async with page_session() as s:
+            await s.task_coverage()
+            old_sid = s.sid
+            with pytest.raises(ProtocolError) as exc:
+                await s.read_page('https://example.com/page', authorize_page=lambda _: True)
+            assert exc.value.code == 'coverage_unavailable'
+            assert s.sid != old_sid and s._coverage_unavailable_sid == s.sid
+            assert sum(r.url.path == '/page' for r in calls) == 1
+            with pytest.raises(ProtocolError) as exc:
+                await s.read_page('https://example.com/page', authorize_page=lambda _: True)
+            assert exc.value.code == 'coverage_required'
+            s.continue_without_task_coverage()
+            assert (await s.read_page('https://example.com/page', authorize_page=lambda _: True))['text'] == 'ok'
+    run(exercise())

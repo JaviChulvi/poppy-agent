@@ -556,7 +556,15 @@ class SignedOutSession:
                 result = await self._request_locked('GET', endpoint, lambda url: url == endpoint, False)
             else:
                 result = await self._request('GET', endpoint, authorize_url=lambda url: url == endpoint, coverage=True)
+        except _AddressLookupFailed as exc:
+            if not page_recovery:
+                raise
+            self._coverage_unavailable_sid = self.sid
+            raise ProtocolError('Task coverage unavailable', code='coverage_unavailable') from exc
         except ProtocolError as exc:
+            if page_recovery and exc.code == 'request_unavailable':
+                self._coverage_unavailable_sid = self.sid
+                raise ProtocolError('Task coverage unavailable', code='coverage_unavailable') from exc
             if exc.code != 'coverage_required':
                 raise
             tasks = self.company.document.get('tasks')
