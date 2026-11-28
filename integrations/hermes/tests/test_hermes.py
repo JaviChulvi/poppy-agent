@@ -1364,3 +1364,45 @@ def test_exact_inspection_missing_supported_operation_is_inconclusive(monkeypatc
         assert result['inspection']['account_operations'] == []
         assert 'unsupported or omitted' in result['message']
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(('version', 'document', 'expected'), [
+    ('0.4', {}, 'unsupported_protocol'),
+    ('1.0', {}, 'coverage_not_advertised'),
+    ('1.0', {'tasks': {'endpoint': 'https://user:secret@example.com/tasks'}}, 'invalid_tasks_endpoint'),
+    ('1.0', {'tasks': {'endpoint': 'https://example.com/tasks'}}, 'identity_not_configured'),
+])
+def test_prepare_skills_without_identity_checks_public_route(monkeypatch, version, document, expected):
+    import poppy_agent
+    import poppy_hermes.api as api
+    from types import SimpleNamespace
+    calls = []
+    async def discover(domain):
+        calls.append(domain)
+        return SimpleNamespace(protocol_version=version, document=document)
+    monkeypatch.setattr(poppy_agent, 'discover_async', discover)
+    monkeypatch.setattr(api, 'identity_configured', lambda: False)
+    monkeypatch.setattr(api, 'identity_error', lambda: {'success': False, 'error': 'identity_not_configured'})
+    monkeypatch.setattr(api, 'SignedOutSession', lambda *a, **kw: pytest.fail('must not create session'))
+    host = api.APIHost()
+    try:
+        result = host.call('prepare_skills', domain='example.com')
+        assert result['error'] == expected and calls == ['example.com']
+        assert 'secret' not in json.dumps(result) and not host.sessions
+    finally:
+        host.loop.call_soon_threadsafe(host.loop.stop)
+
+
+def test_prepare_skills_without_identity_discovery_failure_is_inconclusive(monkeypatch):
+    import poppy_agent
+    import poppy_hermes.api as api
+    async def discover(domain): raise ValueError('secret')
+    monkeypatch.setattr(poppy_agent, 'discover_async', discover)
+    monkeypatch.setattr(api, 'identity_configured', lambda: False)
+    host = api.APIHost()
+    try:
+        result = host.call('prepare_skills', domain='example.com')
+        assert result['error'] == 'discovery_failed' and 'unknown' in result['message']
+        assert 'secret' not in json.dumps(result) and not host.sessions
+    finally:
+        host.loop.call_soon_threadsafe(host.loop.stop)
