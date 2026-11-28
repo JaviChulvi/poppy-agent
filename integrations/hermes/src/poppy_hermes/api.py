@@ -76,7 +76,8 @@ class APIHost:
                                 return {'success': False, 'error': status, 'message': messages[status]}
                         return identity_error()
                     client_id, signer, pairwise, authorize = _identity(domain, destinations_env="POPPY_API_DESTINATIONS")
-                    current = SignedOutSession(domain, client_id=client_id, pairwise_user_id=pairwise, signer=signer, authorize_destination=authorize)
+                    current = SignedOutSession(domain, client_id=client_id, pairwise_user_id=pairwise, signer=signer, authorize_destination=authorize,
+                                               **({"allow_legacy_openapi": True} if action == "prepare" else {}))
                     try:
                         await current.__aenter__()
                     except ValueError:

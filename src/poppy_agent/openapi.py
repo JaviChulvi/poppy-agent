@@ -67,7 +67,7 @@ def _challenge_supported(document, security):
     return session_branch and bearer_branch
 
 
-def _parameters(document, path, operation):
+def _parameters(document, path, operation, version="1.0"):
     params = []
     for item in path.get("parameters", []) + operation.get("parameters", []):
         if isinstance(item, dict) and set(item) == {"$ref"} and isinstance(item["$ref"], str):
@@ -84,7 +84,7 @@ def _parameters(document, path, operation):
                 raise OpenAPIError("Unsupported Poppy-Version constraint")
             try:
                 jsonschema.Draft202012Validator.check_schema(schema)
-                if not jsonschema.Draft202012Validator(schema).is_valid("1.0"):
+                if not jsonschema.Draft202012Validator(schema).is_valid(version):
                     raise OpenAPIError("Unsupported Poppy-Version constraint")
             except (jsonschema.exceptions.SchemaError, re.error):
                 raise OpenAPIError("Unsupported Poppy-Version constraint")
@@ -104,8 +104,10 @@ def _parameters(document, path, operation):
 
 class ReadOnlyAPI:
     """A selected advertised description; all operation and response data is untrusted."""
-    def __init__(self, session, document, description_url):
+    def __init__(self, session, document, description_url, *, protocol_version=None):
         self.session, self.document, self.description_url = session, document, description_url
+        company_version = protocol_version or getattr(getattr(session, "company", None), "protocol_version", "1.0")
+        self.version = "0.4" if company_version == "0.4" else "1.0"
         if not re.fullmatch(r"3\.[01]\.\d+(?:[-+].*)?", str(document.get("openapi", ""))):
             raise OpenAPIError("Only OpenAPI 3.0 and 3.1 are supported")
         if not isinstance(document.get("paths"), dict):
@@ -136,14 +138,14 @@ class ReadOnlyAPI:
     @classmethod
     async def inspect(cls, company, *, api_index=0, operation_id=None, authorize_destination=None):
         """Inspect a public advertised description, without a Session or operation request."""
-        if not isinstance(company.protocol_version, str) or not re.fullmatch(r"1\.(0|[1-9][0-9]*)", company.protocol_version):
-            raise OpenAPIError("OpenAPI inspection requires Poppy 1.x")
+        if not isinstance(company.protocol_version, str) or not (company.protocol_version == "0.4" or re.fullmatch(r"1\.(0|[1-9][0-9]*)", company.protocol_version)):
+            raise OpenAPIError("OpenAPI inspection requires Poppy 0.4 or 1.x")
         if operation_id is not None and (not isinstance(operation_id, str) or not operation_id or len(operation_id) > 200):
             raise OpenAPIError("Invalid operation ID")
         url = cls._description_url(company, api_index)
         async with _safe_client() as client:
             document, _ = await _fetch(client, url, authorize_destination)
-        api = cls(None, document, url)
+        api = cls(None, document, url, protocol_version=company.protocol_version)
         result = {"anonymous_operations": [], "account_operations": [], "truncated": False}
         operations_by_id = api._operations()
 
@@ -200,18 +202,18 @@ class ReadOnlyAPI:
                 if None not in _security_options(self.document, operation.get("security", self.document.get("security"))):
                     continue
                 self._server(entry, operation)
-                params = _parameters(self.document, entry, operation)
+                params = _parameters(self.document, entry, operation, self.version)
                 names = {p["name"] for p in params if p["in"] == "path"}
                 plain_path = re.sub(r"\{[A-Za-z0-9_.-]+\}", "x", path)
                 if "{" in plain_path or "}" in plain_path or set(re.findall(r"\{([^{}]+)\}", path)) != names or any(part in (".", "..") for part in path.split("/")) or path.startswith("//"):
                     continue
-                result.append({"operation_id": name, "summary": str(operation.get("summary", ""))[:500], "description": str(operation.get("description", ""))[:1000], "parameters": params, "challenge_account_read_supported": _challenge_supported(self.document, operation.get("security", self.document.get("security")))})
+                result.append({"operation_id": name, "summary": str(operation.get("summary", ""))[:500], "description": str(operation.get("description", ""))[:1000], "parameters": params, "challenge_account_read_supported": self.version != "0.4" and _challenge_supported(self.document, operation.get("security", self.document.get("security")))})
             except OpenAPIError:
                 continue
         return result
 
     def account_operations(self):
-        """List supported OAuth GETs and their alternative required scope sets."""
+        """List interpretable OAuth GETs, their scope alternatives and runtime support."""
         result = []
         for name, (path, entry, spec) in self._operations().items():
             try:
@@ -222,7 +224,7 @@ class ReadOnlyAPI:
                 if not options:
                     continue
                 self._server(entry, spec)
-                params = _parameters(self.document, entry, spec)
+                params = _parameters(self.document, entry, spec, self.version)
                 names = {p['name'] for p in params if p['in'] == 'path'}
                 plain_path = re.sub(r'\{[A-Za-z0-9_.-]+\}', 'x', path)
                 if ('{' in plain_path or '}' in plain_path or set(re.findall(r'\{([^{}]+)\}', path)) != names
@@ -230,7 +232,7 @@ class ReadOnlyAPI:
                     continue
                 result.append({'operation_id': name, 'summary': str(spec.get('summary', ''))[:500],
                                'description': str(spec.get('description', ''))[:1000],
-                               'parameters': params, 'scope_options': options})
+                               'parameters': params, 'scope_options': options, 'account_read_supported': self.version != '0.4'})
             except OpenAPIError:
                 continue
         return result
@@ -280,6 +282,8 @@ class ReadOnlyAPI:
         if tokens is None and None not in _security_options(self.document, security):
             raise OpenAPIError("Operation requires authentication")
         if tokens is not None:
+            if self.version == "0.4":
+                raise OpenAPIError("Account reads require Poppy 1.x")
             if not isinstance(tokens, Tokens):
                 raise OpenAPIError('Unsupported account authorization')
             options = [set(option) for option in _security_options(self.document, security) if option is not None]
@@ -301,7 +305,7 @@ class ReadOnlyAPI:
         values = {} if parameters is None else parameters
         if not isinstance(values, dict) or len(values) > 30:
             raise OpenAPIError("Invalid parameters")
-        definitions = _parameters(self.document, entry, spec)
+        definitions = _parameters(self.document, entry, spec, self.version)
         if set(values) - {p["name"] for p in definitions}:
             raise OpenAPIError("Unknown parameter")
         query = {}
@@ -364,4 +368,6 @@ class ReadOnlyAPI:
                     authorize_url=lambda candidate: candidate == target, tokens=tokens, validate_binding=validate_binding)
             return await self.session._request('GET', url, params=query,
                                                authorize_url=lambda candidate: candidate == target, tokens=tokens)
+        if self.version == "0.4":
+            return await self.session._request("GET", url, params=query, authorize_url=lambda candidate: candidate == target, legacy_openapi=True)
         return await self.session.request("GET", url, params=query, authorize_url=lambda candidate: candidate == target)

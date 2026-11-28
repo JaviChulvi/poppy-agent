@@ -42,8 +42,9 @@ def test_installed_hermes_requires_sdk_with_catalog():
     assert "0.1.21" not in dependency.specifier
     assert "0.1.22" not in dependency.specifier
     assert "0.1.23" not in dependency.specifier
-    assert version("poppy-hermes") == "0.1.33"
-    assert "0.1.24" in dependency.specifier
+    assert version("poppy-hermes") == "0.1.34"
+    assert "0.1.24" not in dependency.specifier
+    assert "0.1.25" in dependency.specifier
     assert version("poppy-agent") in dependency.specifier
 
 
@@ -1377,7 +1378,7 @@ def test_api_host_surfaces_coverage_before_dispatch_and_bounds_response(monkeypa
     seen = []
     class Session:
         def __init__(self, *args, **kwargs):
-            pass
+            assert kwargs['allow_legacy_openapi'] is True
         async def __aenter__(self):
             return self
         async def __aexit__(self, *args):
@@ -1851,17 +1852,18 @@ def test_api_inspection_accepts_verified_discovery_redirect_without_operator_pol
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("version", ["0.4", "1.0"])
 @pytest.mark.parametrize('method,security', [
     ('post', None),
     ('get', [{'apiKey': []}]),
 ])
-def test_exact_inspection_missing_supported_operation_is_inconclusive(monkeypatch, method, security):
+def test_exact_inspection_missing_supported_operation_is_inconclusive(monkeypatch, method, security, version):
     from types import SimpleNamespace
     import poppy_agent
     import poppy_agent.openapi as sdk
     import poppy_hermes.api as module
     company = SimpleNamespace(organization={'domain': 'example.com'}, source_url='https://example.com/.well-known/poppy.json',
-                              identifier='https://example.com', protocol_version='1.0', issuer_metadata=None,
+                              identifier='https://example.com', protocol_version=version, issuer_metadata=None,
                               document={'apis': [{'type': 'openapi', 'url': 'https://example.com/schema'}]})
     descriptor = {'openapi': '3.1.0', 'paths': {'/action': {method: {'operationId': 'doAction', 'security': security}}}}
     async def discover(_): return company
