@@ -71,7 +71,7 @@ def _validate_task_coverage(data, company):
     return data
 
 
-def _page_url(url):
+def normalize_page_url(url):
     """Accept only unambiguous HTTPS page paths, before URL normalization."""
     if not isinstance(url, str) or not url or len(url) > 4096 or not url.isascii():
         raise ValueError('Invalid website URL')
@@ -184,7 +184,7 @@ class SignedOutSession:
 
         if not callable(authorize_page):
             raise ValueError('Page authorization callback is required')
-        url = _page_url(url)
+        url = normalize_page_url(url)
         if urlsplit(url).hostname.lower().rstrip('.') != self.company_host:
             raise ValueError('Initial page must be on the company domain')
         async with self._lock:
@@ -194,7 +194,7 @@ class SignedOutSession:
             async def fetch():
                 nonlocal url
                 for _ in range(6):
-                    url = _page_url(url)
+                    url = normalize_page_url(url)
                     if _page_excluded(url, self.company, self.client_id, self._skill_index):
                         raise ValueError('Protocol destinations are not website pages')
                     await _authorize_url(url, authorize_page)

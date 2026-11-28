@@ -642,6 +642,55 @@ def test_page_tool_enforces_operator_urls_and_bounds_output(monkeypatch):
         host.loop.call_soon_threadsafe(host.loop.stop)
 
 
+def test_prepare_page_common_argument_shapes_are_actionable(monkeypatch):
+    import poppy_hermes as module
+    import poppy_hermes.api as api
+    calls = []
+    monkeypatch.setattr(api, 'call_api', lambda action, **kwargs: calls.append((action, kwargs)) or {'success': True, 'session': 's'})
+    class Context:
+        def __init__(self): self.tools = {}
+        def register_tool(self, **kwargs): self.tools[kwargs['name']] = kwargs
+    ctx = Context()
+    module.register(ctx)
+    handler = ctx.tools['poppy_api']['handler']
+    article = 'https://company.example/help/returns'
+    for params in ({'action': 'prepare_page', 'domain': 'company.example', 'url': article},
+                   {'action': 'prepare_page', 'url': article},
+                   {'action': 'prepare_page', 'domain': 'company.example'}):
+        assert json.loads(handler(params))['success']
+        assert calls[-1][1]['domain'] == 'company.example' and 'url' not in calls[-1][1]
+    for params in ({'action': 'prepare_page', 'domain': 'other.example', 'url': article},
+                   {'action': 'prepare_page', 'url': 'http://company.example/help'},
+                   {'action': 'prepare_page', 'url': 'https://company.example/help?secret=1'},
+                   {'action': 'prepare_page', 'url': article, 'extra': True}):
+        result = json.loads(handler(params))
+        assert result['error'] == 'invalid_input' and result['example']['action'] == 'prepare_page'
+    assert len(calls) == 3
+    invalid = json.loads(handler({'action': 'read_page', 'url': article}))
+    assert invalid['example']['action'] == 'read_page'
+
+
+@pytest.mark.parametrize('identity', [False, True])
+def test_prepare_page_unsupported_protocol_before_identity_guidance(monkeypatch, identity):
+    import poppy_agent
+    import poppy_hermes.api as api
+    from types import SimpleNamespace
+    company = SimpleNamespace(protocol_version='0.4')
+    monkeypatch.setattr(api, 'identity_configured', lambda: identity)
+    async def discover(domain): return company
+    monkeypatch.setattr(poppy_agent, 'discover_async', discover)
+    monkeypatch.setattr(api, '_identity', lambda *args, **kwargs: ('client', 'signer', 'pairwise', None))
+    class Session:
+        def __init__(self, *args, **kwargs): self.company = company
+        async def __aenter__(self): raise ValueError('unsupported')
+    monkeypatch.setattr(api, 'SignedOutSession', Session)
+    host = api.APIHost()
+    try:
+        assert host.call('prepare_page', domain='example.com')['error'] == 'unsupported_protocol'
+    finally:
+        host.loop.call_soon_threadsafe(host.loop.stop)
+
+
 def test_page_tool_uses_signed_session_for_nonbrowser_page(monkeypatch):
     import httpx
     import poppy_agent.session as sdk

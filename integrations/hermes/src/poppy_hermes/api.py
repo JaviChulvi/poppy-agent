@@ -57,13 +57,17 @@ class APIHost:
                     if not isinstance(domain, str) or isinstance(api_index, bool) or not isinstance(api_index, int) or not 0 <= api_index < 20 or len(self.sessions) >= 32:
                         return {"success": False, "error": "invalid_input_or_session_limit"}
                     if not identity_configured():
-                        if action == 'prepare_skills':
+                        if action in ('prepare_skills', 'prepare_page'):
                             from poppy_agent import discover_async
                             from . import _task_route_status
                             try:
                                 company = await discover_async(domain)
                             except Exception:
-                                return {'success': False, 'error': 'discovery_failed', 'message': 'Could not discover the company; task guidance availability is unknown.'}
+                                return {'success': False, 'error': 'discovery_failed', 'message': 'Could not discover the company; availability is unknown.'}
+                            if action == 'prepare_page' and not company.protocol_version.startswith('1.'):
+                                return {'success': False, 'error': 'unsupported_protocol', 'message': 'Session preparation supports Poppy 1.x only.'}
+                            if action == 'prepare_page':
+                                return identity_error()
                             status = _task_route_status(company)
                             if status != 'available':
                                 messages = {'unsupported_protocol': 'Task guidance preparation supports Poppy 1.x only.',
