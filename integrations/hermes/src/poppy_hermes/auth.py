@@ -12,8 +12,8 @@ import unicodedata
 from pathlib import Path
 
 from cryptography.hazmat.primitives import serialization
-from poppy_agent import discover_async, _assert_safe_url, _fetch, _safe_client
-from poppy_agent.oauth import DeviceSignIn, DirectSignIn, OAuthError, Tokens
+from poppy_agent import discover_async, _assert_safe_url, _authorize_url, _fetch, _safe_client
+from poppy_agent.oauth import DeviceSignIn, DirectSignIn, OAuthError, Tokens, _url
 from poppy_agent.openapi import ReadOnlyAPI
 from poppy_agent.session import SignedOutSession
 from .host import _identity
@@ -129,7 +129,82 @@ async def _direct_sign_in(company, client_id, signer, pairwise, authorize, root,
             await flow.aclose()
 
 
-async def run(action, domain, scopes, *, operation=None, api_index=0, port=None):
+async def _disconnect_selected(root, domains):
+    selected = []
+    client_id, signer, pairwise, authorize = _identity(domains[0], destinations_env='POPPY_AUTH_DESTINATIONS')
+    anchor = await discover_async(domains[0])
+    issuer = anchor.identifier
+    metadata = anchor.issuer_metadata
+    if not isinstance(metadata, dict) or metadata.get('issuer') != issuer:
+        raise ValueError('Selected issuer metadata is invalid')
+    endpoint = metadata['revocation_endpoint']
+    _url(endpoint)
+    await _assert_safe_url(endpoint)
+    flow = None
+    try:
+        for domain in domains:
+            _, path = _state(domain)
+            stored = _read(path)
+            if stored is None:
+                raise ValueError('A selected credential was not found')
+            selected_client, _, selected_pairwise, selected_authorize = _identity(domain, destinations_env='POPPY_AUTH_DESTINATIONS')
+            company = anchor if domain == domains[0] else await discover_async(domain)
+            if (company.identifier != issuer or selected_client != client_id or
+                    not isinstance(company.issuer_metadata, dict) or company.issuer_metadata.get('issuer') != issuer or
+                    company.issuer_metadata.get('revocation_endpoint') != endpoint):
+                raise ValueError('Selected issuer metadata does not match')
+            if selected_authorize is not None:
+                await _authorize_url(endpoint, selected_authorize)
+            if stored.get('refresh_status') == 'revoked':
+                if stored.get('issuer', issuer) != issuer:
+                    raise ValueError('Selected credential issuer changed')
+                selected.append((domain, path, stored, None))
+                continue
+            if (stored.get('domain', '').lower().rstrip('.') != domain or stored.get('issuer') != company.identifier
+                    or stored.get('client_id') != client_id or stored.get('user_id') != await selected_pairwise(issuer)):
+                raise ValueError('Selected credential identity does not match')
+            tokens = _unpack(stored)
+            if tokens.refresh_status not in ('ready', 'unknown') or not isinstance(tokens.refresh_token, str) or not tokens.refresh_token:
+                raise ValueError('Selected credential cannot be revoked')
+            selected.append((domain, path, stored, tokens))
+
+        if any(tokens is not None for _, _, _, tokens in selected):
+            flow = DeviceSignIn(anchor, client_id, signer, authorize_destination=authorize)
+        failed = False
+        for domain, path, stored, tokens in selected:
+            if tokens is None:
+                print(_display(domain) + ': already revoked locally')
+                continue
+            stored['refresh_status'] = 'unknown'
+            _write(root, path, stored)
+            try:
+                await flow.revoke(tokens)
+            except Exception:
+                failed = True
+                print(_display(domain) + ': revocation failed or outcome unknown; credential retained')
+            finally:
+                saved = {'refresh_status': 'revoked', 'issuer': issuer} if tokens.refresh_status == 'revoked' else _pack(tokens, domain)
+                if tokens.refresh_status != 'revoked':
+                    saved['access_expires_at'] = stored.get('access_expires_at')
+                _write(root, path, saved)
+            if tokens.refresh_status == 'revoked':
+                print(_display(domain) + ': revocation accepted')
+        print('Only selected credentials were processed; account-wide revocation is not confirmed.')
+        if failed:
+            raise ValueError('Some selected revocations failed')
+    finally:
+        if flow is not None:
+            await flow.aclose()
+
+
+async def run(action, domain, scopes, *, operation=None, api_index=0, port=None, same_account=()):
+    if same_account:
+        if action != 'disconnect':
+            raise ValueError('Same-account selection requires disconnect')
+        domains = list(dict.fromkeys(value.lower().rstrip('.') for value in (domain, *same_account)))
+        if any(not value or len(value) > 253 or any(c in value for c in '/?#@:') or any(ord(c) < 33 or ord(c) == 127 for c in value) for value in domains):
+            raise ValueError('Invalid selected domain')
+        domain = domains[0]
     root, path = _state(domain)
     lock_fd = os.open(root / '.oauth.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
@@ -137,6 +212,9 @@ async def run(action, domain, scopes, *, operation=None, api_index=0, port=None)
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
             raise ValueError('Credential lock is not private')
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        if same_account:
+            await _disconnect_selected(root, domains)
+            return
         stored = _read(path)
         if action == 'status':
             print('Not connected' if stored is None else 'Credential status: ' + _display(stored['refresh_status']))
@@ -251,12 +329,12 @@ async def run(action, domain, scopes, *, operation=None, api_index=0, port=None)
                     else:
                         await flow.revoke(tokens)
                 finally:
-                    saved = ({'refresh_status': 'revoked'} if tokens.refresh_status == 'revoked'
+                    saved = ({'refresh_status': 'revoked', 'issuer': tokens.issuer} if tokens.refresh_status == 'revoked'
                              else _pack(tokens, domain, issued_at=issued_at if refreshed else None))
                     if not refreshed and tokens.refresh_status != 'revoked':
                         saved['access_expires_at'] = stored.get('access_expires_at')
                     _write(root, path, saved)
-                print('Refreshed' if action == 'refresh' else 'Disconnected')
+                print('Refreshed' if action == 'refresh' else _display(domain) + ': revocation accepted for this credential; account-wide revocation is not confirmed')
         finally:
             await flow.aclose()
     finally:
@@ -271,11 +349,12 @@ def main():
     parser.add_argument('--operation')
     parser.add_argument('--api-index', type=int, default=0)
     parser.add_argument('--port', type=int)
+    parser.add_argument('--same-account', action='append', default=[], metavar='DOMAIN', help='also disconnect this explicitly selected same-account domain')
     args = parser.parse_args()
     if not os.isatty(0) or not os.isatty(1):
         parser.error('Use a private interactive terminal')
     try:
-        asyncio.run(run(args.action, args.domain, args.scope, operation=args.operation, api_index=args.api_index, port=args.port))
+        asyncio.run(run(args.action, args.domain, args.scope, operation=args.operation, api_index=args.api_index, port=args.port, same_account=args.same_account))
     except Exception as exc:
         print('Sign-in operation failed:', exc.code if isinstance(exc, OAuthError) else 'configuration or state error')
         raise SystemExit(1)

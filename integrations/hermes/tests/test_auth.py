@@ -8,6 +8,131 @@ from poppy_agent.oauth import Tokens, OAuthError
 from poppy_hermes import auth
 
 
+def test_selected_disconnect_preflight_partial_failure_and_retry(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv('POPPY_STATE_DIR', str(tmp_path))
+    monkeypatch.setenv('POPPY_USER_ID', 'local-user')
+    monkeypatch.setenv('POPPY_CLIENT_ID', 'client')
+    async def pairwise(issuer): return 'pairwise-user'
+    monkeypatch.setattr(auth, '_identity', lambda *a, **kw: ('client', None, pairwise, lambda url: True))
+    async def discover(domain):
+        return SimpleNamespace(identifier='https://issuer.example', issuer_metadata={
+            'issuer': 'https://issuer.example', 'revocation_endpoint': 'https://issuer.example/revoke'})
+    async def safe(url): pass
+    monkeypatch.setattr(auth, 'discover_async', discover)
+    monkeypatch.setattr(auth, '_assert_safe_url', safe)
+    calls = []
+    class Flow:
+        def __init__(self, *args, **kwargs): pass
+        async def revoke(self, token):
+            calls.append(token.refresh_token)
+            if token.refresh_token == 'secret-b' and calls.count('secret-b') == 1:
+                token.refresh_status = 'unknown'
+                raise OAuthError('network_error')
+            token.refresh_status = 'revoked'
+        async def aclose(self): pass
+    monkeypatch.setattr(auth, 'DeviceSignIn', Flow)
+    for domain, secret in [('a.example', 'secret-a'), ('b.example', 'secret-b')]:
+        root, path = auth._state(domain)
+        token = Tokens('access-secret', 'Bearer', secret, frozenset({'read'}), None,
+                       issuer='https://issuer.example', client_id='client', user_id='pairwise-user')
+        auth._write(root, path, auth._pack(token, domain))
+    with pytest.raises(ValueError):
+        asyncio.run(auth.run('disconnect', 'A.EXAMPLE.', [], same_account=['b.example', 'a.example']))
+    assert calls == ['secret-a', 'secret-b']
+    assert auth._read(auth._state('a.example')[1]) == {'refresh_status': 'revoked', 'issuer': 'https://issuer.example'}
+    assert auth._read(auth._state('b.example')[1])['refresh_status'] == 'unknown'
+    asyncio.run(auth.run('disconnect', 'a.example', [], same_account=['b.example']))
+    assert calls == ['secret-a', 'secret-b', 'secret-b']
+    assert auth._read(auth._state('b.example')[1]) == {'refresh_status': 'revoked', 'issuer': 'https://issuer.example'}
+    output = capsys.readouterr().out
+    assert 'already revoked locally' in output and 'secret' not in output
+
+
+@pytest.mark.parametrize('mismatch', ['issuer', 'client_id', 'user_id', 'domain', 'missing'])
+def test_selected_disconnect_rejects_mismatch_before_revocation(monkeypatch, tmp_path, mismatch):
+    monkeypatch.setenv('POPPY_STATE_DIR', str(tmp_path))
+    monkeypatch.setenv('POPPY_USER_ID', 'user')
+    monkeypatch.setenv('POPPY_CLIENT_ID', 'client')
+    async def pairwise(issuer): return 'pairwise'
+    monkeypatch.setattr(auth, '_identity', lambda *a, **kw: ('client', None, pairwise, None))
+    async def discover(domain):
+        return SimpleNamespace(identifier='https://issuer.example', issuer_metadata={
+            'issuer': 'https://issuer.example', 'revocation_endpoint': 'https://issuer.example/revoke'})
+    async def safe(url): pass
+    monkeypatch.setattr(auth, 'discover_async', discover)
+    monkeypatch.setattr(auth, '_assert_safe_url', safe)
+    class Flow:
+        def __init__(self, *args, **kwargs): pass
+        async def revoke(self, token): pytest.fail('must validate every grant before revoking')
+        async def aclose(self): pass
+    monkeypatch.setattr(auth, 'DeviceSignIn', Flow)
+    for domain in ('a.example', 'b.example'):
+        root, path = auth._state(domain)
+        token = Tokens('access', 'Bearer', 'refresh', frozenset({'read'}), None,
+                       issuer='https://issuer.example', client_id='client', user_id='pairwise')
+        data = auth._pack(token, domain)
+        if domain == 'b.example':
+            if mismatch == 'missing': continue
+            data[mismatch] = 'different'
+        auth._write(root, path, data)
+    with pytest.raises(ValueError):
+        asyncio.run(auth.run('disconnect', 'a.example', [], same_account=['b.example']))
+    assert auth._read(auth._state('a.example')[1])['refresh_status'] == 'ready'
+
+
+@pytest.mark.parametrize('problem', ['issuer', 'endpoint', 'authority', 'revoked_anchor_issuer'])
+def test_selected_disconnect_verifies_every_issuer_and_destination(monkeypatch, tmp_path, problem):
+    monkeypatch.setenv('POPPY_STATE_DIR', str(tmp_path))
+    monkeypatch.setenv('POPPY_USER_ID', 'user')
+    monkeypatch.setenv('POPPY_CLIENT_ID', 'client')
+    async def pairwise(issuer): return 'pairwise'
+    def identity(domain, **kwargs):
+        return 'client', None, pairwise, lambda url: not (problem == 'authority' and domain == 'b.example')
+    monkeypatch.setattr(auth, '_identity', identity)
+    async def discover(domain):
+        issuer = 'https://other.example' if domain == 'b.example' and problem == 'issuer' else 'https://issuer.example'
+        endpoint = 'https://evil.example/revoke' if domain == 'b.example' and problem == 'endpoint' else 'https://issuer.example/revoke'
+        return SimpleNamespace(identifier=issuer, issuer_metadata={'issuer': issuer, 'revocation_endpoint': endpoint})
+    async def safe(url): pass
+    monkeypatch.setattr(auth, 'discover_async', discover)
+    monkeypatch.setattr(auth, '_assert_safe_url', safe)
+    class Flow:
+        def __init__(self, *args, **kwargs): pytest.fail('preflight must reject before creating a revocation flow')
+    monkeypatch.setattr(auth, 'DeviceSignIn', Flow)
+    for domain in ('a.example', 'b.example'):
+        root, path = auth._state(domain)
+        token = Tokens('a', 'Bearer', 'r', frozenset({'read'}), None,
+                       issuer='https://issuer.example', client_id='client', user_id='pairwise')
+        data = auth._pack(token, domain)
+        if problem == 'revoked_anchor_issuer' and domain == 'a.example':
+            data = {'refresh_status': 'revoked', 'issuer': 'https://other.example'}
+        auth._write(root, path, data)
+    with pytest.raises(Exception):
+        asyncio.run(auth.run('disconnect', 'a.example', [], same_account=['b.example']))
+    assert auth._read(auth._state('b.example')[1])['refresh_status'] == 'ready'
+
+
+@pytest.mark.parametrize('variable', ['POPPY_USER_ID', 'POPPY_CLIENT_ID'])
+def test_selected_disconnect_never_reads_other_user_or_client(monkeypatch, tmp_path, variable):
+    monkeypatch.setenv('POPPY_STATE_DIR', str(tmp_path))
+    monkeypatch.setenv('POPPY_USER_ID', 'user')
+    monkeypatch.setenv('POPPY_CLIENT_ID', 'client')
+    root, other_path = auth._state('b.example')
+    auth._write(root, other_path, {'refresh_status': 'ready', 'refresh_token': 'secret'})
+    monkeypatch.setenv(variable, 'different')
+    async def pairwise(issuer): return 'pairwise'
+    monkeypatch.setattr(auth, '_identity', lambda *a, **kw: ('client', None, pairwise, None))
+    async def discover(domain):
+        return SimpleNamespace(identifier='https://issuer.example', issuer_metadata={
+            'issuer': 'https://issuer.example', 'revocation_endpoint': 'https://issuer.example/revoke'})
+    async def safe(url): pass
+    monkeypatch.setattr(auth, 'discover_async', discover)
+    monkeypatch.setattr(auth, '_assert_safe_url', safe)
+    with pytest.raises(ValueError):
+        asyncio.run(auth.run('disconnect', 'a.example', [], same_account=['b.example']))
+    assert auth._read(other_path)['refresh_token'] == 'secret'
+
+
 def test_operator_flow_and_persistent_ownership(monkeypatch, tmp_path, capsys):
     monkeypatch.setenv('POPPY_STATE_DIR', str(tmp_path))
     monkeypatch.setenv('POPPY_USER_ID', 'local-user')
@@ -44,6 +169,10 @@ def test_operator_flow_and_persistent_ownership(monkeypatch, tmp_path, capsys):
     assert auth._read(path)['refresh_token'] == 'NEW-REFRESH'
     asyncio.run(auth.run('disconnect', 'example.com', []))
     assert auth._read(path)['refresh_status'] == 'revoked'
+    assert auth._read(path)['issuer'] == 'https://issuer.example'
+    output = capsys.readouterr().out
+    assert 'example.com: revocation accepted for this credential' in output
+    assert 'account-wide revocation is not confirmed' in output and 'NEW-REFRESH' not in output
     asyncio.run(auth.run('sign-in', 'example.com', ['read']))
     assert calls[:3] == [('scopes', ['read']), ('refresh', 'ready'), ('revoke', 'ready')]
     monkeypatch.setenv('POPPY_USER_ID', 'another')
