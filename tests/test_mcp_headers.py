@@ -29,3 +29,9 @@ def test_null_missing_and_invalid_values():
     assert argument_headers(paths, {}) == argument_headers(paths, {'v': None}) == {}
     for value in (True, 2**53, 1.5, '1'):
         with pytest.raises(ValueError): argument_headers(paths, {'v': value})
+
+
+def test_example_and_default_values_are_data_not_schema():
+    schema = {'type': 'object', 'properties': {'note': {'type': 'object', 'default': {'x-mcp-header': 'not-an-annotation'},
+              'examples': [{'x-mcp-header': 'also-data'}]}}}
+    assert header_paths(schema) == []

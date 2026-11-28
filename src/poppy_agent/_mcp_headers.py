@@ -39,7 +39,7 @@ def header_paths(schema):
                         if not isinstance(prop, str):
                             raise ValueError('Invalid property')
                         stack.append((sub, path + (prop,), True, True))
-                elif key != 'x-mcp-header':
+                elif key not in ('x-mcp-header', 'default', 'examples', 'example', 'const', 'enum'):
                     stack.append((child, path + (str(key),), False, False))
         elif isinstance(node, list):
             for index, child in enumerate(node):
