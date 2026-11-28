@@ -1,0 +1,83 @@
+"""Single-use loopback browser binding for an operator's Direct Sign-In."""
+import asyncio
+import secrets
+from http.cookies import CookieError, SimpleCookie
+from urllib.parse import urlsplit
+
+
+class DirectLoopback:
+    def __init__(self):
+        self.ticket = secrets.token_urlsafe(32)
+        self.cookie_name = 'poppy_' + secrets.token_hex(12)
+        self.cookie = secrets.token_urlsafe(32)
+        self.authorization_url = None
+        self.opened = False
+        self.callback = asyncio.get_running_loop().create_future()
+
+    async def open(self, port):
+        self.server = await asyncio.start_server(self._handle, '127.0.0.1', port, limit=16384)
+        self.port = self.server.sockets[0].getsockname()[1]
+        self.redirect_uri = f'http://127.0.0.1:{self.port}/callback'
+        return self
+
+    @property
+    def launch_url(self):
+        return f'http://127.0.0.1:{self.port}/start/{self.ticket}'
+
+    async def close(self):
+        self.server.close()
+        await self.server.wait_closed()
+
+    async def _handle(self, reader, writer):
+        try:
+            raw = await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), 5)
+            lines = raw.decode('iso-8859-1').split('\r\n')
+            method, target, version = lines[0].split(' ')
+            headers = {}
+            for line in lines[1:]:
+                if not line:
+                    continue
+                name, value = line.split(':', 1)
+                name = name.lower()
+                if name in headers:
+                    raise ValueError('duplicate header')
+                headers[name] = value.strip()
+            if (method != 'GET' or version not in ('HTTP/1.0', 'HTTP/1.1')
+                    or headers.get('host') != f'127.0.0.1:{self.port}' or not target.startswith('/')
+                    or target.startswith('//') or len(target) > 8192):
+                raise ValueError('invalid request')
+            path = urlsplit(target)
+            extra = []
+            if path.path == '/start/' + self.ticket and not path.query and not self.opened and self.authorization_url:
+                self.opened = True
+                location = self.authorization_url
+                if '\r' in location or '\n' in location:
+                    raise ValueError('invalid authorization URL')
+                extra = [('Location', location), ('Set-Cookie', f'{self.cookie_name}={self.cookie}; HttpOnly; SameSite=Lax; Path=/; Max-Age=180')]
+                status, body = '302 Found', b'Continue in your browser.'
+            elif path.path == '/callback' and self.opened and not self.callback.done():
+                cookies = SimpleCookie()
+                cookies.load(headers.get('cookie', ''))
+                proof = cookies.get(self.cookie_name)
+                if proof is None or not secrets.compare_digest(proof.value, self.cookie):
+                    raise ValueError('browser binding missing')
+                self.callback.set_result(self.redirect_uri + ('?' + path.query if path.query else ''))
+                extra = [('Location', '/done'), ('Set-Cookie', f'{self.cookie_name}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0')]
+                status, body = '303 See Other', b'Return to your terminal.'
+            elif path.path == '/done':
+                status, body = '200 OK', b'Return to your terminal.'
+            else:
+                raise ValueError('unknown request')
+            lines = [f'HTTP/1.1 {status}', 'Content-Type: text/plain; charset=utf-8',
+                     'Cache-Control: no-store', 'Referrer-Policy: no-referrer',
+                     "Content-Security-Policy: default-src 'none'", 'Connection: close',
+                     f'Content-Length: {len(body)}']
+            lines.extend(f'{key}: {value}' for key, value in extra)
+            writer.write(('\r\n'.join(lines) + '\r\n\r\n').encode('ascii') + body)
+            await writer.drain()
+        except (asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, UnicodeError, ValueError, CookieError):
+            writer.write(b'HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
