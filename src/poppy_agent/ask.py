@@ -27,21 +27,21 @@ def _fingerprint(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode()).hexdigest()
 
 
-def _capability(profile):
+def _capability(profile, *, business):
     entries = _entry(profile, CAPABILITY)
     caps = profile.get('ucp', {}).get('capabilities', {})
     if (len(entries) != 1 or caps.get(CAPABILITY) != entries
-            or entries[0].get('spec') not in (SPEC, SPEC + '/')
+            or entries[0].get('spec', SPEC if business else None) not in (SPEC, SPEC + '/')
             or entries[0].get('schema') != SCHEMA):
         raise ProtocolError('Ask capability is not supported')
 
 
-def _services(profile):
+def _services(profile, *, business):
     services = profile.get('ucp', {}).get('services', {})
     entries = services.get('dev.ucp.common', []) if isinstance(services, dict) else []
     return [entry for entry in entries if isinstance(entry, dict)
             and entry.get('transport') == 'mcp' and entry.get('version') == VERSION
-            and entry.get('schema') == SERVICE_SCHEMA] if isinstance(entries, list) else []
+            and entry.get('schema', SERVICE_SCHEMA if business else None) == SERVICE_SCHEMA] if isinstance(entries, list) else []
 
 
 def _advertised(company):
@@ -86,12 +86,12 @@ async def ask_business(domain, query, *, platform_profile_url, client_id, pairwi
         business = await _ucp_profile(company, None, None)
         async with _safe_client() as client:
             platform, _ = await _fetch(client, platform_profile_url, None)
-            for profile in (business, platform):
+            for profile, is_business in ((business, True), (platform, False)):
                 ucp = profile.get('ucp')
                 if not isinstance(ucp, dict) or ucp.get('version') != VERSION:
                     raise ProtocolError('Unsupported UCP version')
-                _capability(profile)
-            business_services, platform_services = _services(business), _services(platform)
+                _capability(profile, business=is_business)
+            business_services, platform_services = _services(business, business=True), _services(platform, business=False)
             if len(business_services) != 1 or len(platform_services) != 1 or not isinstance(business_services[0].get('endpoint'), str):
                 raise ProtocolError('Common MCP service is not supported')
             url = await _validate_endpoint(business_services[0]['endpoint'], company, session.company_host, authorize_destination)

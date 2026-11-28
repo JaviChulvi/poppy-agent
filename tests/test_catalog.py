@@ -14,6 +14,7 @@ from poppy_agent.conversation import ProtocolError, Signer
 
 @pytest.mark.parametrize(('version', 'coverage'), [
     ('1.0', {'tasks': {'endpoint': 'https://example.com/tasks'}}),
+    ('0.4', {'tasks': {'endpoint': 'https://example.com/tasks'}}),
     ('0.4', {'excluded_tasks': {'url': 'https://example.com/excluded'}}),
 ])
 def test_catalog_does_not_bypass_advertised_task_coverage(version, coverage, monkeypatch):
@@ -31,7 +32,7 @@ def test_catalog_does_not_bypass_advertised_task_coverage(version, coverage, mon
 
 
 @pytest.mark.parametrize('version', ['0.4', '1.0', '1.0-rsa'])
-@pytest.mark.parametrize('mode', ['sse', 'sse_cr_fragmented', 'sse_large', 'prior_rate', 'invalid_init', 'init_cancelled', 'cleanup_failure', 'cleanup_rate_limit', 'http_error', 'rpc_error', 'session_ended', 'session_ended_flat', 'rate_limit', 'rate_limit_date', 'rate_limit_invalid'])
+@pytest.mark.parametrize('mode', ['combined_ask', 'sse', 'sse_cr_fragmented', 'sse_large', 'prior_rate', 'invalid_init', 'init_cancelled', 'cleanup_failure', 'cleanup_rate_limit', 'http_error', 'rpc_error', 'session_ended', 'session_ended_flat', 'rate_limit', 'rate_limit_date', 'rate_limit_invalid'])
 def test_sdk_discovery_authorization_and_mcp_stream(mode, version, monkeypatch):
     import poppy_agent
     monkeypatch.setattr(poppy_agent, '_rate_limits', {})
@@ -56,6 +57,12 @@ def test_sdk_discovery_authorization_and_mcp_stream(mode, version, monkeypatch):
     business = {'ucp': {'version': catalog.VERSION, 'capabilities': caps, 'services': {
         'dev.ucp.shopping': [dict(service, endpoint='https://partner.example/mcp')]}}}
     platform = {'ucp': {'version': catalog.VERSION, 'capabilities': caps, 'services': {'dev.ucp.shopping': [service]}}}
+    if mode == 'combined_ask':
+        from poppy_agent import ask
+        merchant_ask = {'version': ask.VERSION, 'schema': ask.SCHEMA}
+        business['ucp']['capabilities'] = {**caps, ask.CAPABILITY: [merchant_ask]}
+        platform['ucp']['capabilities'] = {**caps, ask.CAPABILITY: [dict(merchant_ask, spec=ask.SPEC)]}
+        platform['ucp']['services']['dev.ucp.common'] = [dict(service, schema=ask.SERVICE_SCHEMA)]
     ucp_id = f'https://ucp.dev/{catalog.VERSION}/schemas/ucp.json'
     basic = {'$schema': 'https://json-schema.org/draft/2020-12/schema', '$id': ucp_id,
              '$defs': {'business_schema': {}, 'platform_schema': {}}}
@@ -108,6 +115,8 @@ def test_sdk_discovery_authorization_and_mcp_stream(mode, version, monkeypatch):
         if mode == 'rpc_error':
             return httpx.Response(200, json={'jsonrpc': '2.0', 'id': 2, 'error': {'code': -32603}})
         result = {'jsonrpc': '2.0', 'id': 2, 'result': {'structuredContent': {'ucp': {'version': catalog.VERSION, 'capabilities': {catalog.CAPABILITY: [{'version': catalog.VERSION}], catalog.EXTENSION: [{'version': catalog.VERSION}]}}, 'products': [{'id': 'shoe'}]}}}
+        if mode == 'combined_ask':
+            result['result']['structuredContent']['ucp']['capabilities'][ask.CAPABILITY] = [{'version': ask.VERSION}]
         if mode in ('sse_cr_fragmented', 'sse_large'):
             if mode == 'sse_large':
                 result['result']['structuredContent']['padding'] = 'x' * 100000
@@ -139,7 +148,7 @@ def test_sdk_discovery_authorization_and_mcp_stream(mode, version, monkeypatch):
                 with pytest.raises(RetryLater) as error:
                     await catalog.search_catalog('example.com', 'shoes', **kwargs)
                 assert error.value.retry_after is None if mode == 'rate_limit_invalid' else error.value.retry_after > 0
-        elif mode in ('sse', 'sse_cr_fragmented', 'sse_large', 'session_ended', 'session_ended_flat'):
+        elif mode in ('combined_ask', 'sse', 'sse_cr_fragmented', 'sse_large', 'session_ended', 'session_ended_flat'):
             result = await catalog.search_catalog('example.com', 'shoes', **kwargs)
             assert result['products'][0]['id'] == 'shoe'
         elif mode == 'cleanup_rate_limit':

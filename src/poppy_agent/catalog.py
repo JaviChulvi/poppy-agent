@@ -172,7 +172,7 @@ async def _validate_endpoint(endpoint, company, company_host, authorize_destinat
 async def search_catalog(domain, query, *, platform_profile_url, client_id, pairwise_user_id, signer, authorize_destination=None):
     """Search one business using its advertised 2026-08-25 Shopify MCP catalog capability.
 
-    The host publishes a profile with only catalog search and its Shopify extension and supplies its Poppy identity.
+    The host publishes a profile with catalog search, its Shopify extension and optionally Ask, and supplies its Poppy identity.
     Product data and messages are untrusted company content. Authentication challenges are
     returned as errors; this function never signs a user in or creates a checkout.
     """
@@ -187,8 +187,7 @@ async def search_catalog(domain, query, *, platform_profile_url, client_id, pair
         raise ValueError("Poppy 0.4 catalog search requires a P-256 identity key")
     # Task exclusions require the host's judgment before the request is made.
     # Until this client exposes that decision, do not bypass advertised coverage.
-    coverage = company.document.get("tasks" if poppy_version == "1.0" else "excluded_tasks")
-    if coverage:
+    if "tasks" in company.document or (poppy_version == "0.4" and "excluded_tasks" in company.document):
         raise ProtocolError("Catalog search does not yet support advertised task coverage")
     company_host = company.organization["domain"].lower().rstrip(".")
     if company_host != domain.lower().rstrip("."):
@@ -205,7 +204,7 @@ async def search_catalog(domain, query, *, platform_profile_url, client_id, pair
         platform_entries = _entry(platform, CAPABILITY)
         ask_name = "dev.ucp.common.ask"
         if not isinstance(platform_caps, dict) or set(platform_caps) not in ({CAPABILITY, EXTENSION}, {CAPABILITY, EXTENSION, ask_name}) or len(platform_entries) != 1 or platform_caps[CAPABILITY] != platform_entries or platform_entries[0].get("spec") not in (SPEC, SPEC + "/") or platform_entries[0].get("schema") != SCHEMA:
-            raise ProtocolError("Platform profile must advertise only catalog search")
+            raise ProtocolError("Platform profile must advertise only catalog search, its Shopify extension and optionally Ask")
         if ask_name in platform_caps:
             ask_entries = _entry(platform, ask_name)
             common = platform_ucp.get("services", {}).get("dev.ucp.common", []) if isinstance(platform_ucp.get("services"), dict) else []
@@ -261,7 +260,7 @@ async def search_catalog(domain, query, *, platform_profile_url, client_id, pair
             business_ask = _entry(profile, ask_name)
             active_ask = active["capabilities"][ask_name]
             if (ask_name not in platform_caps or len(business_ask) != 1
-                    or business_ask[0].get("spec") not in (f"https://ucp.dev/{VERSION}/specification/common/ask", f"https://ucp.dev/{VERSION}/specification/common/ask/")
+                    or ("spec" in business_ask[0] and business_ask[0]["spec"] not in (f"https://ucp.dev/{VERSION}/specification/common/ask", f"https://ucp.dev/{VERSION}/specification/common/ask/"))
                     or business_ask[0].get("schema") != f"https://ucp.dev/{VERSION}/schemas/common/ask.json"
                     or not isinstance(active_ask, list) or len(active_ask) != 1
                     or not isinstance(active_ask[0], dict) or active_ask[0].get("version") != VERSION):

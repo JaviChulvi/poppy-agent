@@ -11,13 +11,17 @@ from poppy_agent import ask, catalog, session
 from poppy_agent.conversation import ProtocolError, Signer
 
 
-def test_ask_real_transport_and_bound_followup(monkeypatch):
+@pytest.mark.parametrize('abbreviated', [False, True])
+def test_ask_real_transport_and_bound_followup(monkeypatch, abbreviated):
     cap = {'version': ask.VERSION, 'spec': ask.SPEC, 'schema': ask.SCHEMA}
     service = {'version': ask.VERSION, 'transport': 'mcp', 'schema': ask.SERVICE_SCHEMA}
     profile = {'ucp': {'version': ask.VERSION, 'capabilities': {ask.CAPABILITY: [cap]},
                        'services': {'dev.ucp.common': [dict(service, endpoint='https://partner.example/mcp')]}}}
     platform = {'ucp': {'version': ask.VERSION, 'capabilities': {ask.CAPABILITY: [cap]},
                         'services': {'dev.ucp.common': [service]}}}
+    if abbreviated:
+        profile['ucp']['capabilities'][ask.CAPABILITY] = [dict(version=ask.VERSION, schema=ask.SCHEMA)]
+        del profile['ucp']['services']['dev.ucp.common'][0]['schema']
     company = SimpleNamespace(protocol_version='1.0', identifier='https://example.com', source_url='https://example.com/.well-known/poppy.json',
         organization={'domain': 'example.com'}, document={'extensions': {'ucp': [{'version': '1'}]},
         'agent': {'protocols': [{'type': 'ucp', 'endpoint': 'https://example.com/.well-known/ucp'}]}})
