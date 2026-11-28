@@ -190,7 +190,7 @@ class MCPClient:
             extra = argument_headers(header_paths(self.tools[name]['inputSchema']), arguments) if self.version == '2026-07-28' else None
             result, _ = await self._exchange('tools/call', {'name': name, 'arguments': arguments}, extra_headers=extra)
             if self.version == '2026-07-28' and result.get('resultType') == 'input_required':
-                raise ProtocolError('MCP tool needs additional input; request cancelled', code='mcp_input_required')
+                raise ProtocolError('MCP tool needs additional input; request was not continued', code='mcp_input_required')
             if self.version == '2026-07-28' and result.get('resultType') != 'complete':
                 raise ProtocolError('Invalid MCP tool result')
             return result
