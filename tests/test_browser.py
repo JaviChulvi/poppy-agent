@@ -130,3 +130,36 @@ def test_join_endpoint_at_origin_is_normalized(monkeypatch):
     asyncio.run(run())
     assert browser.page.url == 'https://example.com/'
     assert str(requests[0].url) == 'https://example.com/authorize'
+
+
+def test_page_close_failure_discards_joined_context(monkeypatch):
+    install(monkeypatch)
+    class BrokenPage(Page):
+        async def aclose(self): raise RuntimeError('secret')
+    class BrokenBrowser(Browser):
+        async def open_join(self, endpoint):
+            self.page = BrokenPage(endpoint)
+            return self.page
+    browser = BrokenBrowser()
+    async def run():
+        async with make_session() as session:
+            await session.task_coverage()
+            with pytest.raises(BrowserJoinError) as exc:
+                await join_browser(session, browser)
+            assert 'secret' not in str(exc.value)
+            assert browser.discarded
+    asyncio.run(run())
+
+
+def test_discard_failure_is_reported_without_details(monkeypatch):
+    install(monkeypatch)
+    class BrokenBrowser(Browser):
+        async def open_join(self, endpoint): raise ValueError('secret')
+        async def discard(self): raise ValueError('secret')
+    async def run():
+        async with make_session() as session:
+            await session.task_coverage()
+            with pytest.raises(BrowserJoinError, match='disposal failed') as exc:
+                await join_browser(session, BrokenBrowser())
+            assert 'secret' not in str(exc.value)
+    asyncio.run(run())

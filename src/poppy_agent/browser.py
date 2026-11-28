@@ -86,6 +86,8 @@ async def join_browser(session, browser):
                 raise BrowserJoinError('Browser join navigation changed')
             # The trusted adapter submits the original form in the original browser context.
             await _browser_call(page.submit)
+            await _browser_call(page.aclose)
+            page = None
             completed = True
         except (BrowserJoinError, ProtocolError):
             raise
@@ -103,4 +105,4 @@ async def join_browser(session, browser):
                 try:
                     await browser.discard()
                 except Exception:
-                    pass
+                    raise BrowserJoinError('Browser context disposal failed; do not use it') from None
