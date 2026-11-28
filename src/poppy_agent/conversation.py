@@ -194,7 +194,7 @@ class SignedOutConversation:
         if not protocol or (protocol.get("access") == "signed_in" and not self.allow_signed_in_only):
             raise UnsupportedConversation("Company does not advertise a supported Poppy conversation")
         self._signed_in_only = protocol.get("access") == "signed_in"
-        endpoint = protocol["endpoint"]
+        endpoint = str(httpx.URL(protocol["endpoint"]))
         target = urlsplit(endpoint)
         if target.scheme != "https" or not target.hostname or target.port not in (None, 443) or target.username or target.password or target.query or target.fragment:
             raise ValueError("Conversation endpoint is not on the company domain")

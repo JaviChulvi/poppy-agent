@@ -320,3 +320,25 @@ def test_auth_challenge_does_not_resolve_earlier_unknown_mutation(monkeypatch):
             assert c.uncertain_message_id == 'same'
             with pytest.raises(OutcomeUnknown): await c.send('different', wait=0)
     asyncio.run(run())
+
+
+def test_normalized_endpoint_requires_its_exact_resource_token(monkeypatch):
+    key = ec.generate_private_key(ec.SECP256R1())
+    sent = []
+    seen = []
+    _install_company(monkeypatch, lambda req: sent.append(req) or httpx.Response(201, json=_page()),
+                     endpoint='https://example.com/a/../conversations')
+    async def metadata(client, url, *args, **kwargs):
+        seen.append(url)
+        return {'resource': 'https://example.com/conversations', 'authorization_servers': ['https://example.com']}, None
+    monkeypatch.setattr(openapi_module, '_fetch', metadata)
+    async def run():
+        async with conversation(key) as c:
+            await c.attach_account(tokens(key), account_key='account', required_scopes={'read'}, authorize_account=lambda method, url, body: True)
+            with pytest.raises(ProtocolError) as exc: await c.send('question', wait=0)
+            assert exc.value.code == 'account_preflight_failed' and not sent
+            await c.attach_account(tokens(key, resource='https://example.com/conversations'), account_key='account', required_scopes={'read'}, authorize_account=lambda method, url, body: True)
+            await c.send('question', wait=0)
+    asyncio.run(run())
+    assert seen == ['https://example.com/.well-known/oauth-protected-resource/conversations'] * 2
+    assert str(sent[0].url).startswith('https://example.com/conversations?')
