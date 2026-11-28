@@ -1,0 +1,419 @@
+import asyncio
+import base64
+import json
+from urllib.parse import parse_qs
+
+import httpx
+import pytest
+from cryptography.hazmat.primitives.asymmetric import ec
+
+from poppy_agent import DiscoveryResult
+from poppy_agent.conversation import Signer
+from poppy_agent.oauth import DeviceSignIn, OAuthError
+
+
+def claims(jwt):
+    part = jwt.split('.')[1]
+    return json.loads(base64.urlsafe_b64decode(part + '=' * (-len(part) % 4)))
+
+
+def setup(monkeypatch, handler):
+    async def safe(*args):
+        pass
+    monkeypatch.setattr('poppy_agent.oauth._assert_safe_url', safe)
+    metadata = {'issuer': 'https://auth.example', 'grant_types_supported': ['refresh_token', 'urn:ietf:params:oauth:grant-type:device_code'],
+                'device_authorization_endpoint': 'https://auth.example/device', 'token_endpoint': 'https://auth.example/token',
+                'revocation_endpoint': 'https://auth.example/revoke', 'dpop_signing_alg_values_supported': ['ES256']}
+    company = DiscoveryResult('example.com', 'https://example.com/.well-known/poppy.json', '1.0',
+                              {'name': 'Example', 'domain': 'example.com'}, {}, {'auth': {}}, identifier=metadata['issuer'], issuer_metadata=metadata)
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    return DeviceSignIn(company, 'https://agent.example/client.json', Signer(ec.generate_private_key(ec.SECP256R1()), 'key'), http=client)
+
+
+def test_device_poll_nonce_rotation_refresh_and_revocation(monkeypatch):
+    requests = []
+    async def handler(request):
+        form = parse_qs(request.content.decode())
+        assertion = claims(form['client_assertion'][0])
+        assert assertion['aud'] == 'https://auth.example' and assertion['iss'] == assertion['sub'] == 'https://agent.example/client.json'
+        assert assertion['exp'] - assertion['iat'] <= 300
+        requests.append((request, form))
+        if request.url.path == '/device':
+            assert form['scope'] == ['read write'] and 'resource' not in form
+            return httpx.Response(200, json={'device_code': 'secret-code', 'user_code': 'USER', 'verification_uri': 'https://auth.example/verify', 'expires_in': 120, 'interval': 1})
+        if request.url.path == '/revoke':
+            assert form['token'] == ['rotated'] and form['token_type_hint'] == ['refresh_token']
+            return httpx.Response(200)
+        proof = claims(request.headers['dpop'])
+        assert proof['htu'] == 'https://auth.example/token' and proof['htm'] == 'POST'
+        if len(requests) == 2:
+            return httpx.Response(400, json={'error': 'use_dpop_nonce'}, headers={'DPoP-Nonce': 'nonce'})
+        assert proof['nonce'] == 'nonce'
+        if form['grant_type'] == ['refresh_token']:
+            return httpx.Response(200, json={'access_token': 'next', 'token_type': 'DPoP', 'refresh_token': 'rotated', 'scope': 'read'})
+        return httpx.Response(200, json={'access_token': 'access', 'token_type': 'DPoP', 'refresh_token': 'refresh', 'scope': 'read write'})
+    flow = setup(monkeypatch, handler)
+    async def run():
+        shown = await flow.start(['read', 'write'])
+        assert shown['organization'] == 'Example' and 'device_code' not in shown
+        with pytest.raises(OAuthError, match='poll_too_early'):
+            await flow.poll()
+        flow._next_poll = 0
+        tokens = await flow.poll()
+        assert tokens.scopes == {'read', 'write'}
+        assert claims(tokens.dpop('GET', 'https://api.example/a?q=1'))['ath']
+        refreshed = await flow.refresh(tokens, scopes=['read'])
+        assert refreshed.refresh_token == 'rotated' and refreshed.grant_scopes == {'read', 'write'}
+        await flow.revoke(refreshed)
+        assert len({claims(form['client_assertion'][0])['jti'] for _, form in requests}) == len(requests)
+        await flow.http.aclose()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('case', ['untrusted_link', 'overgrant', 'declined', 'expired'])
+def test_reject_bad_or_expired_device_grants(monkeypatch, case):
+    async def handler(request):
+        if request.url.path == '/device':
+            return httpx.Response(200, json={'device_code': 'secret', 'user_code': 'ABC', 'verification_uri': 'https://evil.example' if case == 'untrusted_link' else 'https://auth.example', 'expires_in': 30, 'interval': 1})
+        if case == 'declined':
+            return httpx.Response(400, json={'error': 'access_denied'})
+        return httpx.Response(200, json={'access_token': 'a', 'refresh_token': 'r', 'token_type': 'Bearer', 'scope': 'read write'})
+    flow = setup(monkeypatch, handler)
+    async def run():
+        if case == 'untrusted_link':
+            with pytest.raises(OAuthError, match='invalid_verification_uri'):
+                await flow.start(['read'])
+        else:
+            await flow.start(['read'])
+            flow._next_poll = 0
+            if case == 'expired':
+                flow._deadline = 0
+            with pytest.raises(OAuthError, match={'overgrant': 'invalid_response', 'declined': 'access_denied', 'expired': 'expired_token'}[case]):
+                await flow.poll()
+        await flow.http.aclose()
+    asyncio.run(run())
+
+
+def test_reject_token_cross_issuer_and_preserve_scope(monkeypatch):
+    async def handler(request):
+        if request.url.path == '/device':
+            return httpx.Response(200, json={'device_code': 's', 'user_code': 'u', 'verification_uri': 'https://auth.example', 'expires_in': 30, 'interval': 1})
+        return httpx.Response(200, json={'access_token': 'a', 'refresh_token': 'r', 'token_type': 'Bearer'})
+    flow = setup(monkeypatch, handler)
+    async def run():
+        await flow.start(['read', 'write'])
+        flow._next_poll = 0
+        tokens = await flow.poll()
+        other = setup(monkeypatch, handler)
+        other.client_id = 'https://other.example/client.json'
+        with pytest.raises(OAuthError, match='token_identity_mismatch'):
+            await other.refresh(tokens)
+        with pytest.raises(OAuthError, match='token_identity_mismatch'):
+            await other.revoke(tokens)
+        await flow.http.aclose()
+        await other.http.aclose()
+    asyncio.run(run())
+
+
+def test_rate_limit_shared_across_flows_and_endpoints(monkeypatch):
+    from poppy_agent.oauth import Tokens
+    monkeypatch.setattr('poppy_agent._rate_limits', {})
+    calls = []
+    async def handler(request):
+        calls.append(request.url.path)
+        return httpx.Response(429, headers={'Retry-After': '60'}, content=b'')
+    first = setup(monkeypatch, handler)
+    second = setup(monkeypatch, handler)
+    token = Tokens('access', 'Bearer', 'refresh', frozenset({'read'}), None,
+                   issuer=first.company.identifier, client_id=first.client_id)
+    async def run():
+        with pytest.raises(OAuthError) as error:
+            await first.start(['read'])
+        assert error.value.code == 'retry_later' and error.value.retry_after > 0
+        with pytest.raises(OAuthError) as error:
+            await second.refresh(token)
+        assert error.value.code == 'retry_later' and error.value.retry_after > 0
+        assert token.refresh_status == 'ready'
+        assert calls == ['/device']
+        await first.http.aclose()
+        await second.http.aclose()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('case', ['timeout', 'server_error', 'server_error_with_oauth_code', 'invalid_response', 'cancelled'])
+def test_refresh_uncertain_outcome_prevents_reuse(monkeypatch, case):
+    from poppy_agent.oauth import Tokens
+    requests = []
+    async def handler(request):
+        requests.append(request)
+        if case == 'timeout':
+            raise httpx.ReadTimeout('lost response', request=request)
+        if case == 'cancelled':
+            raise asyncio.CancelledError()
+        if case == 'server_error':
+            return httpx.Response(503, text='unavailable')
+        if case == 'server_error_with_oauth_code':
+            return httpx.Response(503, json={'error': 'invalid_grant'})
+        return httpx.Response(200, json={'access_token': 'a'})
+    flow = setup(monkeypatch, handler)
+    token = Tokens('access', 'Bearer', 'refresh', frozenset({'read'}), None,
+                   issuer=flow.company.identifier, client_id=flow.client_id)
+    async def run():
+        with pytest.raises(asyncio.CancelledError if case == 'cancelled' else OAuthError) as error:
+            await flow.refresh(token)
+        if case != 'cancelled':
+            assert error.value.code == 'refresh_outcome_unknown'
+        assert token.refresh_status == 'unknown'
+        with pytest.raises(OAuthError, match='refresh_outcome_unknown'):
+            await flow.refresh(token)
+        assert len(requests) == 1
+        await flow.http.aclose()
+    asyncio.run(run())
+
+
+def test_refresh_rotation_blocks_old_token_and_definite_rejection_allows_retry(monkeypatch):
+    from poppy_agent.oauth import Tokens
+    calls = []
+    async def handler(request):
+        calls.append(request)
+        if len(calls) == 1:
+            return httpx.Response(400, json={'error': 'invalid_scope'})
+        return httpx.Response(200, json={'access_token': 'new', 'refresh_token': 'rotated', 'token_type': 'Bearer'})
+    flow = setup(monkeypatch, handler)
+    token = Tokens('access', 'Bearer', 'refresh', frozenset({'read'}), None,
+                   issuer=flow.company.identifier, client_id=flow.client_id)
+    async def run():
+        with pytest.raises(OAuthError, match='invalid_scope'):
+            await flow.refresh(token)
+        assert token.refresh_status == 'ready'
+        new = await flow.refresh(token)
+        assert token.refresh_status == 'replaced' and new.refresh_status == 'ready'
+        with pytest.raises(OAuthError, match='refresh_token_replaced'):
+            await flow.refresh(token)
+        assert len(calls) == 2
+        await flow.http.aclose()
+    asyncio.run(run())
+
+
+def test_refresh_transfers_ownership_even_without_rotation(monkeypatch):
+    from poppy_agent.oauth import Tokens
+    calls = []
+    async def handler(request):
+        calls.append(request.url.path)
+        if len(calls) == 1:
+            return httpx.Response(200, json={'access_token': 'first', 'token_type': 'Bearer'})
+        if request.url.path == '/token':
+            return httpx.Response(200, json={'access_token': 'second', 'refresh_token': 'rotated', 'token_type': 'Bearer'})
+        return httpx.Response(200)
+    flow = setup(monkeypatch, handler)
+    token = Tokens('access', 'Bearer', 'refresh', frozenset({'read'}), None,
+                   issuer=flow.company.identifier, client_id=flow.client_id)
+    async def run():
+        first, other = await asyncio.gather(flow.refresh(token), flow.refresh(token), return_exceptions=True)
+        assert first.refresh_token == 'refresh'
+        assert isinstance(other, OAuthError) and other.code == 'refresh_token_replaced'
+        with pytest.raises(OAuthError, match='refresh_token_replaced'):
+            await flow.revoke(token)
+        second = await flow.refresh(first)
+        assert first.refresh_status == 'replaced' and second.refresh_token == 'rotated'
+        with pytest.raises(OAuthError, match='refresh_token_replaced'):
+            await flow.refresh(first)
+        await flow.revoke(second)
+        assert second.refresh_status == 'revoked'
+        with pytest.raises(OAuthError, match='refresh_token_revoked'):
+            await flow.refresh(second)
+        assert calls == ['/token', '/token', '/revoke']
+        await flow.http.aclose()
+    asyncio.run(run())
+
+
+def direct_setup(monkeypatch, handler, *, par=False, redirect_uri='https://agent.example/callback', registered=None):
+    from poppy_agent.oauth import DirectSignIn
+    base = setup(monkeypatch, handler)
+    base.metadata['grant_types_supported'].append('authorization_code')
+    base.metadata['authorization_endpoint'] = 'https://auth.example/authorize'
+    if par:
+        base.metadata['pushed_authorization_request_endpoint'] = 'https://auth.example/par'
+        base.metadata['require_pushed_authorization_requests'] = True
+    return DirectSignIn(base.company, base.client_id, base.signer, redirect_uri=redirect_uri,
+                        registered_redirect_uris=registered if registered is not None else [redirect_uri], authorize_callback=lambda proof: proof == 'trusted', http=base.http)
+
+
+@pytest.mark.parametrize('par', [False, True])
+def test_direct_sign_in_pkce_and_dpop_binding(monkeypatch, par):
+    import hashlib
+    from urllib.parse import urlencode, urlsplit
+    from poppy_agent.conversation import _b64
+    requests = []
+    async def handler(request):
+        form = parse_qs(request.content.decode())
+        requests.append((request, form))
+        assert claims(form['client_assertion'][0])['aud'] == 'https://auth.example'
+        if request.url.path == '/par':
+            assert form['prompt'] == ['consent'] and form['code_challenge_method'] == ['S256']
+            assert request.headers.get('dpop')
+            return httpx.Response(201, json={'request_uri': 'urn:example:request', 'expires_in': 60})
+        assert request.url.path == '/token' and form['grant_type'] == ['authorization_code']
+        assert form['redirect_uri'] == ['https://agent.example/callback']
+        challenge = _b64(hashlib.sha256(form['code_verifier'][0].encode()).digest())
+        expected = requests[0][1]['code_challenge'][0] if par else authorize['code_challenge'][0]
+        assert challenge == expected
+        assert request.headers.get('dpop')
+        if par:
+            def header(jwt):
+                part = jwt.split('.')[0]
+                return json.loads(base64.urlsafe_b64decode(part + '=' * (-len(part) % 4)))
+            assert header(request.headers['dpop'])['jwk'] == header(requests[0][0].headers['dpop'])['jwk']
+        return httpx.Response(200, json={'access_token': 'access', 'refresh_token': 'refresh', 'token_type': 'DPoP', 'scope': 'read'})
+    flow = direct_setup(monkeypatch, handler, par=par)
+    async def run():
+        result = await flow.start(['read'])
+        authorize.update(parse_qs(urlsplit(result['authorization_url']).query))
+        if par:
+            assert set(authorize) == {'client_id', 'request_uri'} and result['expires_in'] == 60
+            state = requests[0][1]['state'][0]
+        else:
+            assert authorize['prompt'] == ['consent'] and authorize['code_challenge_method'] == ['S256']
+            state = authorize['state'][0]
+        callback = 'https://agent.example/callback?' + urlencode({'state': state, 'iss': 'https://auth.example', 'code': 'code-secret'})
+        token = await flow.finish(callback, provenance='trusted')
+        assert token.scopes == {'read'} and token.dpop_key is flow.dpop_key
+        with pytest.raises(OAuthError, match='authorization_not_pending'):
+            await flow.finish(callback, provenance='trusted')
+        await flow.http.aclose()
+    authorize = {}
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('alteration', ['state', 'issuer', 'callback', 'duplicate', 'missing_issuer'])
+def test_direct_rejects_untrusted_callback(monkeypatch, alteration):
+    from urllib.parse import urlencode, urlsplit
+    async def handler(request):
+        pytest.fail('Untrusted callback must not cause a token request')
+    flow = direct_setup(monkeypatch, handler)
+    async def run():
+        result = await flow.start(['read'])
+        state = parse_qs(urlsplit(result['authorization_url']).query)['state'][0]
+        params = {'state': state, 'iss': 'https://auth.example', 'code': 'secret'}
+        path = 'https://agent.example/callback'
+        if alteration == 'state':
+            params['state'] = 'wrong'
+        elif alteration == 'issuer':
+            params['iss'] = 'https://other.example'
+        elif alteration == 'missing_issuer':
+            del params['iss']
+        elif alteration == 'callback':
+            path = 'https://other.example/callback'
+        callback = path + '?' + urlencode(params) + ('&state=other' if alteration == 'duplicate' else '')
+        with pytest.raises(OAuthError, match='invalid_authorization_response'):
+            await flow.finish(callback, provenance='trusted')
+        await flow.http.aclose()
+    asyncio.run(run())
+
+
+def test_direct_registered_redirect_par_required_and_decline(monkeypatch):
+    from urllib.parse import urlencode, urlsplit
+    async def handler(request):
+        pytest.fail('No network request expected')
+    with pytest.raises(ValueError, match='Invalid redirect URI'):
+        direct_setup(monkeypatch, handler, registered=['https://agent.example/other'])
+    flow = direct_setup(monkeypatch, handler, redirect_uri='http://127.0.0.1:9000/callback')
+    async def run():
+        flow.metadata['require_pushed_authorization_requests'] = True
+        with pytest.raises(OAuthError, match='par_required'):
+            await flow.start(['read'])
+        flow.metadata.pop('require_pushed_authorization_requests')
+        result = await flow.start(['read'])
+        state = parse_qs(urlsplit(result['authorization_url']).query)['state'][0]
+        query = urlencode({'state': state, 'iss': 'https://auth.example', 'error': 'access_denied'})
+        with pytest.raises(OAuthError, match='access_denied'):
+            await flow.finish('http://127.0.0.1:9000/callback?' + query, provenance='trusted')
+        with pytest.raises(OAuthError, match='authorization_not_pending'):
+            await flow.finish('http://127.0.0.1:9000/callback?' + query, provenance='trusted')
+        await flow.http.aclose()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('response', [httpx.Response(200, json={'request_uri': 'urn:x', 'expires_in': 60}),
+                                     httpx.Response(201, json={'request_uri': 'urn:x', 'expires_in': 0}),
+                                     httpx.Response(201, json={'request_uri': '', 'expires_in': 60})])
+def test_direct_rejects_invalid_par_response(monkeypatch, response):
+    async def handler(request):
+        return response
+    flow = direct_setup(monkeypatch, handler, par=True)
+    async def run():
+        with pytest.raises(OAuthError, match='invalid_response'):
+            await flow.start(['read'])
+        with pytest.raises(OAuthError, match='authorization_not_pending'):
+            await flow.finish('https://agent.example/callback', provenance='trusted')
+        await flow.http.aclose()
+    asyncio.run(run())
+
+
+def test_direct_rejects_redirect_on_other_https_host(monkeypatch):
+    async def handler(request):
+        pytest.fail('No request expected')
+    with pytest.raises(ValueError, match='Invalid redirect URI'):
+        direct_setup(monkeypatch, handler, redirect_uri='https://other.example/callback')
+
+
+@pytest.mark.parametrize('redirect,registered', [
+    ('http://127.0.0.1:43123/callback', 'http://127.0.0.1/callback'),
+    ('http://[::1]:43123/callback?mode=local', 'http://[::1]:9/callback?mode=local'),
+])
+def test_direct_accepts_registered_loopback_different_port(monkeypatch, redirect, registered):
+    async def handler(request):
+        pytest.fail('No network request expected')
+    flow = direct_setup(monkeypatch, handler, redirect_uri=redirect, registered=[registered])
+    asyncio.run(flow.http.aclose())
+
+
+@pytest.mark.parametrize('redirect,registered', [
+    ('http://127.0.0.1:1234/other', 'http://127.0.0.1/callback'),
+    ('http://127.0.0.1:1234/callback?x=2', 'http://127.0.0.1/callback?x=1'),
+    ('http://127.0.0.2:1234/callback', 'http://127.0.0.1/callback'),
+    ('http://127.0.0.1:1234/callback', 'https://127.0.0.1/callback'),
+    ('https://agent.example:444/callback', 'https://agent.example:443/callback'),
+    ('http://localhost:1234/callback', 'http://localhost/callback'),
+])
+def test_direct_rejects_non_port_redirect_changes(monkeypatch, redirect, registered):
+    async def handler(request):
+        pytest.fail('No network request expected')
+    with pytest.raises(ValueError):
+        direct_setup(monkeypatch, handler, redirect_uri=redirect, registered=[registered])
+
+
+def test_direct_valid_callback_requires_initiating_user_provenance(monkeypatch):
+    from urllib.parse import urlencode, urlsplit
+    requests = []
+    async def handler(request):
+        requests.append(request)
+        pytest.fail('Wrong-user callback must never exchange the code')
+    flow = direct_setup(monkeypatch, handler)
+    async def run():
+        result = await flow.start(['read'])
+        state = parse_qs(urlsplit(result['authorization_url']).query)['state'][0]
+        url = 'https://agent.example/callback?' + urlencode({'state': state, 'iss': 'https://auth.example', 'code': 'secret'})
+        with pytest.raises(OAuthError, match='callback_not_authorized'):
+            await flow.finish(url, provenance='wrong-user')
+        with pytest.raises(OAuthError, match='authorization_not_pending'):
+            await flow.finish(url, provenance='trusted')
+        assert not requests
+        await flow.http.aclose()
+    asyncio.run(run())
+
+
+def test_direct_rejects_missing_provenance_even_if_callback_accepts(monkeypatch):
+    from urllib.parse import urlencode, urlsplit
+    async def handler(request):
+        pytest.fail('Missing evidence must not reach token endpoint')
+    flow = direct_setup(monkeypatch, handler)
+    flow.authorize_callback = lambda evidence: True
+    async def run():
+        result = await flow.start(['read'])
+        state = parse_qs(urlsplit(result['authorization_url']).query)['state'][0]
+        url = 'https://agent.example/callback?' + urlencode({'state': state, 'iss': 'https://auth.example', 'code': 'secret'})
+        with pytest.raises(OAuthError, match='callback_not_authorized'):
+            await flow.finish(url, provenance=None)
+        await flow.http.aclose()
+    asyncio.run(run())

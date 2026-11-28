@@ -1,0 +1,404 @@
+"""Host-controlled OAuth authorization; credentials remain with the host."""
+import asyncio
+import hashlib
+import ipaddress
+import json
+import re
+import secrets
+import time
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+import httpx
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
+
+from . import _assert_safe_url, _authorize_url, _rate_limited, _retry_delay, _safe_client
+from .conversation import _b64, _jwt
+
+_DEVICE_GRANT = 'urn:ietf:params:oauth:grant-type:device_code'
+_ASSERTION = 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer'
+_SCOPE = re.compile(r'^[\x21\x23-\x5b\x5d-\x7e]+$')
+
+
+class OAuthError(Exception):
+    """A sanitized authorization error. The code never contains server text."""
+    def __init__(self, code, *, retry_after=None):
+        super().__init__(code)
+        self.code = code
+        self.retry_after = retry_after
+
+
+def _scopes(value):
+    if not isinstance(value, (list, tuple, set, frozenset)) or not value or any(not isinstance(s, str) or not _SCOPE.fullmatch(s) for s in value):
+        raise ValueError('At least one valid scope is required')
+    return frozenset(value)
+
+
+def _url(value):
+    try:
+        p = urlsplit(value)
+        if p.scheme != 'https' or not p.hostname or p.username is not None or p.password is not None or p.port not in (None, 443) or p.fragment:
+            raise ValueError
+        return p
+    except (TypeError, ValueError):
+        raise OAuthError('invalid_metadata') from None
+
+
+class Tokens:
+    """Credentials for one user. Persist securely together with the DPoP key."""
+    def __init__(self, access_token, token_type, refresh_token, scopes, dpop_key, expires_in=None, grant_scopes=None, issuer=None, client_id=None, refresh_status="ready"):
+        self.access_token, self.token_type, self.refresh_token = access_token, token_type, refresh_token
+        self.scopes, self.dpop_key, self.expires_in = scopes, dpop_key, expires_in
+        self.grant_scopes = grant_scopes if grant_scopes is not None else scopes
+        self.issuer, self.client_id = issuer, client_id
+        if refresh_status not in ("ready", "unknown", "replaced", "revoked"):
+            raise ValueError("Invalid refresh status")
+        self.refresh_status = refresh_status
+        self._refresh_lock = asyncio.Lock()
+
+    def dpop(self, method, url, nonce=None):
+        if self.dpop_key is None:
+            raise OAuthError('dpop_unavailable')
+        return _proof(self.dpop_key, method, url, nonce, self.access_token)
+
+
+def _proof(key, method, url, nonce=None, access_token=None):
+    p = _url(url)
+    numbers = key.public_key().public_numbers()
+    jwk = {'kty': 'EC', 'crv': 'P-256', 'x': _b64(numbers.x.to_bytes(32, 'big')), 'y': _b64(numbers.y.to_bytes(32, 'big'))}
+    claims = {'jti': secrets.token_urlsafe(24), 'htm': method.upper(), 'htu': urlunsplit((p.scheme, p.netloc, p.path or '/', '', '')), 'iat': int(time.time())}
+    if nonce:
+        claims['nonce'] = nonce
+    if access_token is not None:
+        claims['ath'] = _b64(hashlib.sha256(access_token.encode()).digest())
+    return _jwt({'typ': 'dpop+jwt', 'alg': 'ES256', 'jwk': jwk}, claims, key)
+
+
+class _OAuthClient:
+    """Shared issuer, credential and transport handling for one user."""
+    def __init__(self, company, client_id, signer, *, authorize_destination=None, http=None):
+        metadata = company.issuer_metadata
+        if not isinstance(metadata, dict) or metadata.get('issuer') != company.identifier:
+            raise OAuthError('invalid_issuer')
+        _url(client_id)
+        self.company, self.client_id, self.signer, self.metadata = company, client_id, signer, metadata
+        self.authorize_destination = authorize_destination
+        self.http = http or _safe_client()
+        self._owns_http = http is None
+        self.dpop_key = None
+        if 'dpop_signing_alg_values_supported' in metadata:
+            if not isinstance(metadata['dpop_signing_alg_values_supported'], list) or 'ES256' not in metadata['dpop_signing_alg_values_supported']:
+                raise OAuthError('dpop_unavailable')
+            self.dpop_key = ec.generate_private_key(ec.SECP256R1())
+        self._device_code = None
+        self._nonce = None
+        self._lock = asyncio.Lock()
+
+    async def aclose(self):
+        if self._owns_http:
+            await self.http.aclose()
+
+    def _assertion(self):
+        now = int(time.time())
+        key = self.signer.key
+        alg = 'PS384' if isinstance(key, rsa.RSAPrivateKey) else 'ES256'
+        return _jwt({'alg': alg, 'typ': 'JWT', 'kid': self.signer.key_id},
+                    {'iss': self.client_id, 'sub': self.client_id, 'aud': self.company.identifier,
+                     'iat': now, 'exp': now + 300, 'jti': secrets.token_urlsafe(24)}, key)
+
+    async def _post(self, endpoint, data, *, dpop_key=None, expected_status=None):
+        _url(endpoint)
+        await _assert_safe_url(endpoint)
+        if self.authorize_destination is not None:
+            await _authorize_url(endpoint, self.authorize_destination)
+        for attempt in range(2):
+            remaining = _rate_limited("oauth:" + self.company.identifier)
+            if remaining is None or remaining > 0:
+                raise OAuthError("retry_later", retry_after=remaining)
+            headers = {'Accept-Encoding': 'identity'}
+            if dpop_key:
+                headers['DPoP'] = _proof(dpop_key, 'POST', endpoint, self._nonce)
+            form = {**data, 'client_id': self.client_id, 'client_assertion_type': _ASSERTION, 'client_assertion': self._assertion()}
+            try:
+                async with self.http.stream('POST', endpoint, data=form, headers=headers, follow_redirects=False, timeout=20) as response:
+                    if response.status_code == 429:
+                        delay = _retry_delay(response.headers.get('retry-after', ''))
+                        remaining = _rate_limited('oauth:' + self.company.identifier, delay) if delay is not None else None
+                        raise OAuthError('retry_later', retry_after=remaining)
+                    if response.headers.get('content-encoding', 'identity').lower() != 'identity':
+                        raise OAuthError('invalid_response')
+                    async def read_body():
+                        raw = bytearray()
+                        async for chunk in response.aiter_bytes():
+                            raw.extend(chunk)
+                            if len(raw) > 65536:
+                                raise OAuthError('invalid_response')
+                        return raw
+                    raw = await asyncio.wait_for(read_body(), timeout=20)
+                    status, nonce = response.status_code, response.headers.get('DPoP-Nonce')
+                parsed = json.loads(raw) if raw else {}
+            except (httpx.TimeoutException, asyncio.TimeoutError):
+                raise OAuthError('request_timeout') from None
+            except (httpx.HTTPError, ValueError, UnicodeDecodeError):
+                raise OAuthError('request_failed') from None
+            if not isinstance(parsed, dict):
+                raise OAuthError('invalid_response')
+            if dpop_key and nonce and len(nonce) <= 1024:
+                self._nonce = nonce
+            if status == 400 and parsed.get('error') == 'use_dpop_nonce' and nonce and dpop_key and attempt == 0:
+                continue
+            if status < 200 or status >= 300:
+                code = parsed.get('error') if 400 <= status < 500 else None
+                allowed = {'authorization_pending', 'slow_down', 'access_denied', 'expired_token', 'invalid_grant', 'invalid_scope', 'invalid_client', 'unauthorized_client', 'invalid_target', 'use_dpop_nonce'}
+                raise OAuthError(code if isinstance(code, str) and code in allowed else 'request_failed')
+            if expected_status is not None and status != expected_status:
+                raise OAuthError('invalid_response')
+            return parsed
+        raise OAuthError('request_failed')
+
+    def _tokens(self, data, requested, previous, key, grant_scopes=None):
+        access, kind, refresh = data.get('access_token'), data.get('token_type'), data.get('refresh_token', previous)
+        if not isinstance(access, str) or not access or not isinstance(refresh, str) or not refresh or not isinstance(kind, str) or kind.lower() not in ('bearer', 'dpop') or (kind.lower() == 'dpop' and key is None):
+            raise OAuthError('invalid_response')
+        scope = data.get('scope')
+        try:
+            granted = _scopes(scope.split(' ') if isinstance(scope, str) else requested if scope is None else [])
+        except ValueError:
+            raise OAuthError('invalid_response') from None
+        if not granted <= requested:
+            raise OAuthError('invalid_response')
+        expiry = data.get('expires_in')
+        if expiry is not None and (isinstance(expiry, bool) or not isinstance(expiry, int) or expiry < 0):
+            raise OAuthError('invalid_response')
+        return Tokens(access, kind, refresh, granted, key, expiry, grant_scopes, self.company.identifier, self.client_id)
+
+    async def refresh(self, tokens, *, scopes=None, resource=None):
+        self._check_tokens(tokens)
+        requested = tokens.grant_scopes if scopes is None else _scopes(scopes)
+        if not requested <= tokens.grant_scopes:
+            raise ValueError('Refresh scopes exceed the grant')
+        form = {'grant_type': 'refresh_token', 'refresh_token': tokens.refresh_token}
+        if scopes is not None:
+            form['scope'] = ' '.join(sorted(requested))
+        if resource is not None:
+            _url(resource)
+            form['resource'] = resource
+        async with tokens._refresh_lock:
+            if tokens.refresh_status != 'ready':
+                raise OAuthError({'unknown': 'refresh_outcome_unknown', 'replaced': 'refresh_token_replaced', 'revoked': 'refresh_token_revoked'}[tokens.refresh_status])
+            tokens.refresh_status = 'unknown'
+            try:
+                data = await self._post(self.metadata['token_endpoint'], form, dpop_key=tokens.dpop_key)
+                refreshed = self._tokens(data, requested, tokens.refresh_token, tokens.dpop_key, tokens.grant_scopes)
+            except OAuthError as exc:
+                if exc.code in {'retry_later', 'invalid_grant', 'invalid_scope', 'invalid_client', 'unauthorized_client', 'invalid_target', 'use_dpop_nonce'}:
+                    tokens.refresh_status = 'ready'
+                    raise
+                raise OAuthError('refresh_outcome_unknown') from None
+            tokens.refresh_status = 'replaced'
+            return refreshed
+
+    def _check_tokens(self, tokens):
+        if not isinstance(tokens, Tokens) or tokens.issuer != self.company.identifier or tokens.client_id != self.client_id:
+            raise OAuthError('token_identity_mismatch')
+
+    async def revoke(self, tokens):
+        self._check_tokens(tokens)
+        async with tokens._refresh_lock:
+            if tokens.refresh_status in ('replaced', 'revoked'):
+                raise OAuthError('refresh_token_' + tokens.refresh_status)
+            previous = tokens.refresh_status
+            tokens.refresh_status = 'unknown'
+            try:
+                await self._post(self.metadata['revocation_endpoint'], {'token': tokens.refresh_token, 'token_type_hint': 'refresh_token'})
+            except OAuthError as exc:
+                if exc.code in {'retry_later', 'invalid_client', 'unauthorized_client'}:
+                    tokens.refresh_status = previous
+                raise
+            tokens.refresh_status = 'revoked'
+
+
+class DeviceSignIn(_OAuthClient):
+    """One user and one company; host displays the safe verification details."""
+    async def start(self, scopes):
+        async with self._lock:
+            if self.company.document.get('auth', {}).get('disabled') is True:
+                raise OAuthError('sign_in_disabled')
+            if _DEVICE_GRANT not in self.metadata.get('grant_types_supported', []):
+                raise OAuthError('device_sign_in_unavailable')
+            requested_scopes = _scopes(scopes)
+            data = await self._post(self.metadata['device_authorization_endpoint'], {'scope': ' '.join(sorted(requested_scopes))})
+            device, user, uri = data.get('device_code'), data.get('user_code'), data.get('verification_uri')
+            expires, interval = data.get('expires_in'), data.get('interval', 5)
+            if any(not isinstance(v, str) or not v for v in (device, user, uri)) or any(isinstance(v, bool) or not isinstance(v, int) or v <= 0 for v in (expires, interval)):
+                raise OAuthError('invalid_response')
+            def valid_link(link):
+                host = _url(link).hostname.lower().rstrip('.')
+                allowed = (urlsplit(self.company.identifier).hostname.lower().rstrip('.'), self.company.organization['domain'].lower().rstrip('.'))
+                return any(host == base or host.endswith('.' + base) for base in allowed)
+            if not valid_link(uri) or (data.get('verification_uri_complete') is not None and not valid_link(data['verification_uri_complete'])):
+                raise OAuthError('invalid_verification_uri')
+            self.requested_scopes = requested_scopes
+            self._device_code, self._deadline, self._interval = device, time.monotonic() + expires, interval
+            self._next_poll = time.monotonic() + interval
+            return {'organization': self.company.organization['name'], 'domain': self.company.organization['domain'], 'user_code': user, 'verification_uri': uri, 'verification_uri_complete': data.get('verification_uri_complete'), 'expires_in': expires, 'interval': interval}
+
+    @property
+    def poll_after(self):
+        """Seconds until the next permitted poll, accounting for slow_down."""
+        return max(0.0, self._next_poll - time.monotonic()) if self._device_code else None
+
+    async def poll(self):
+        async with self._lock:
+            if not self._device_code or time.monotonic() >= self._deadline:
+                self._device_code = None
+                raise OAuthError('expired_token')
+            delay = self._next_poll - time.monotonic()
+            if delay > 0:
+                raise OAuthError('poll_too_early')
+            self._next_poll = time.monotonic() + self._interval
+            try:
+                data = await self._post(self.metadata['token_endpoint'], {'grant_type': _DEVICE_GRANT, 'device_code': self._device_code}, dpop_key=self.dpop_key)
+            except OAuthError as exc:
+                if exc.code in ('slow_down', 'request_timeout'):
+                    self._interval = self._interval * 2 if exc.code == 'request_timeout' else self._interval + 5
+                    self._next_poll = time.monotonic() + self._interval
+                if exc.code in ('access_denied', 'expired_token'):
+                    self._device_code = None
+                raise
+            tokens = self._tokens(data, self.requested_scopes, None, self.dpop_key)
+            self._device_code = None
+            return tokens
+
+
+
+class DirectSignIn(_OAuthClient):
+    """One pending authorization request, held by the host for one user."""
+    def __init__(self, company, client_id, signer, *, redirect_uri, registered_redirect_uris,
+                 authorize_callback, authorize_destination=None, http=None):
+        if not callable(authorize_callback):
+            raise ValueError('Trusted callback authorization is required')
+        if not isinstance(registered_redirect_uris, (list, tuple, set, frozenset)):
+            raise ValueError('Redirect URI must match a registered URI')
+        try:
+            parts = urlsplit(redirect_uri)
+            loopback = False
+            if parts.hostname:
+                try:
+                    loopback = ipaddress.ip_address(parts.hostname).is_loopback
+                except ValueError:
+                    pass
+            if (not parts.hostname or parts.username is not None or parts.password is not None or parts.fragment
+                    or not (parts.scheme == 'https' or (parts.scheme == 'http' and loopback))):
+                raise ValueError
+            parts.port
+            client_host = _url(client_id).hostname
+            if parts.scheme == 'https' and parts.hostname.lower() != client_host.lower():
+                raise ValueError
+            registered = redirect_uri in registered_redirect_uris
+            if not registered and parts.scheme == 'http' and loopback:
+                for candidate in registered_redirect_uris:
+                    try:
+                        original = urlsplit(candidate)
+                        original.port
+                        if (original.scheme == 'http' and original.hostname == parts.hostname
+                                and original.username is None and original.password is None and not original.fragment
+                                and original.path == parts.path and original.query == parts.query):
+                            registered = True
+                            break
+                    except (TypeError, ValueError):
+                        continue
+            if not registered:
+                raise ValueError('Redirect URI must match a registered URI')
+            static = parse_qsl(parts.query, keep_blank_values=True, max_num_fields=100)
+            if any(k in {'state', 'iss', 'code', 'error'} for k, _ in static):
+                raise ValueError
+        except (ValueError, TypeError):
+            raise ValueError('Invalid redirect URI') from None
+        super().__init__(company, client_id, signer, authorize_destination=authorize_destination, http=http)
+        self.authorize_callback = authorize_callback
+        self.redirect_uri = redirect_uri
+        self._redirect_parts = parts
+        self._redirect_query = static
+        self._state = None
+
+    async def start(self, scopes):
+        async with self._lock:
+            if self.company.document.get('auth', {}).get('disabled') is True:
+                raise OAuthError('sign_in_disabled')
+            if 'authorization_code' not in self.metadata.get('grant_types_supported', []):
+                raise OAuthError('direct_sign_in_unavailable')
+            requested = _scopes(scopes)
+            endpoint = self.metadata.get('authorization_endpoint')
+            parts = _url(endpoint)
+            if self.authorize_destination is not None:
+                await _authorize_url(endpoint, self.authorize_destination)
+            try:
+                existing = parse_qsl(parts.query, keep_blank_values=True, max_num_fields=100)
+            except ValueError:
+                raise OAuthError('invalid_metadata') from None
+            reserved = {'response_type', 'client_id', 'redirect_uri', 'scope', 'state', 'code_challenge', 'code_challenge_method', 'request_uri', 'prompt'}
+            if any(key in reserved for key, _ in existing):
+                raise OAuthError('invalid_metadata')
+            verifier = secrets.token_urlsafe(64)
+            state = secrets.token_urlsafe(32)
+            params = {'response_type': 'code', 'client_id': self.client_id, 'redirect_uri': self.redirect_uri,
+                      'scope': ' '.join(sorted(requested)), 'state': state,
+                      'code_challenge': _b64(hashlib.sha256(verifier.encode('ascii')).digest()),
+                      'code_challenge_method': 'S256', 'prompt': 'consent'}
+            par = self.metadata.get('pushed_authorization_request_endpoint')
+            if self.metadata.get('require_pushed_authorization_requests') is True and not par:
+                raise OAuthError('par_required')
+            if par:
+                result = await self._post(par, params, dpop_key=self.dpop_key, expected_status=201)
+                request_uri, expires = result.get('request_uri'), result.get('expires_in')
+                try:
+                    if (not isinstance(request_uri, str) or len(request_uri) > 4096 or not urlsplit(request_uri).scheme
+                            or any(ord(c) < 33 or ord(c) == 127 for c in request_uri)
+                            or isinstance(expires, bool) or not isinstance(expires, int) or expires <= 0):
+                        raise ValueError
+                except ValueError:
+                    raise OAuthError('invalid_response') from None
+                params = {'client_id': self.client_id, 'request_uri': request_uri}
+            else:
+                expires = None
+            self._state, self._verifier, self._requested_scopes = state, verifier, requested
+            url = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(existing + list(params.items())), ''))
+            return {'authorization_url': url, 'expires_in': expires}
+
+    async def finish(self, callback_url, *, provenance):
+        async with self._lock:
+            if self._state is None:
+                raise OAuthError('authorization_not_pending')
+            try:
+                parts = urlsplit(callback_url)
+                expected = self._redirect_parts
+                if (parts.scheme, parts.netloc, parts.path) != (expected.scheme, expected.netloc, expected.path) or parts.fragment:
+                    raise ValueError
+                pairs = parse_qsl(parts.query, keep_blank_values=True, max_num_fields=100)
+                for item in self._redirect_query:
+                    pairs.remove(item)
+                values = {}
+                for key, value in pairs:
+                    if key in {'state', 'iss', 'code', 'error'}:
+                        if key in values:
+                            raise ValueError
+                        values[key] = value
+                if not secrets.compare_digest(values.get('state', ''), self._state) or values.get('iss') != self.company.identifier:
+                    raise ValueError
+                if bool(values.get('code')) == bool(values.get('error')):
+                    raise ValueError
+            except (ValueError, TypeError):
+                raise OAuthError('invalid_authorization_response') from None
+            verifier, requested = self._verifier, self._requested_scopes
+            self._state = self._verifier = None
+            try:
+                approved = provenance is not None and await asyncio.to_thread(self.authorize_callback, provenance)
+            except Exception:
+                raise OAuthError('callback_not_authorized') from None
+            if approved is not True:
+                raise OAuthError('callback_not_authorized')
+            if 'error' in values:
+                raise OAuthError('access_denied' if values['error'] == 'access_denied' else 'authorization_failed')
+            data = await self._post(self.metadata['token_endpoint'], {'grant_type': 'authorization_code', 'code': values['code'],
+                                    'redirect_uri': self.redirect_uri, 'code_verifier': verifier}, dpop_key=self.dpop_key)
+            return self._tokens(data, requested, None, self.dpop_key)
