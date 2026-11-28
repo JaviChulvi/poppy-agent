@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "poppy-hermes"
-version = "0.1.25"
+version = "0.1.26"
 description = "Hermes integration for the Poppy Python SDK"
 readme = "README.md"
 requires-python = ">=3.10"

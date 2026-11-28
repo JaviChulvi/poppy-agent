@@ -4,9 +4,25 @@ import os
 import re
 from urllib.parse import urlsplit
 from poppy_agent.search import SearchError, search
-from .host import catalog, converse, identity_configured
+from .host import catalog, converse, identity_configured, local_review
 
 from poppy_agent import DiscoveryError, discover
+
+
+def _local_origin(session_id=None):
+    try:
+        from gateway import session_context
+        key = session_context.bound_session_key()
+        platform = session_context._SESSION_PLATFORM.get()
+        bound_id = session_context._SESSION_ID.get()
+        profile = session_context._SESSION_PROFILE.get()
+        if (platform != 'local' or not isinstance(key, str) or not key
+                or not isinstance(bound_id, str) or not bound_id or not isinstance(profile, str)
+                or (session_id and session_id != bound_id)):
+            return None
+        return (key, bound_id, profile)
+    except (ImportError, AttributeError, LookupError):
+        return None
 
 
 def _task_route_status(result):
@@ -57,6 +73,30 @@ def _sign_in_capabilities(result):
 
 
 def register(ctx):
+    def review_command(raw_args, *, source=None, session_id='', session_key='', platform=''):
+        try:
+            from hermes_cli.plugin_choices import asker_bound
+            if not asker_bound() or platform != 'local' or getattr(getattr(source, 'platform', None), 'value', None) != 'local':
+                raise ValueError
+            origin = _local_origin(session_id)
+            if (origin is None or origin[0] != session_key
+                    or origin[2] != (getattr(source, 'profile', None) or '')):
+                raise ValueError
+        except (ImportError, AttributeError, ValueError):
+            return json.dumps({'success': False, 'error': 'local_review_unavailable'})
+        args = raw_args.split()
+        if len(args) not in (1, 2):
+            return json.dumps({'success': False, 'error': 'invalid_input', 'message': 'Use /poppy-review SESSION [CODE].'})
+        return json.dumps(local_review(args[0], args[1] if len(args) == 2 else None, origin=origin), ensure_ascii=True)
+
+    register_command = getattr(ctx, 'register_command', None)
+    if callable(register_command):
+        try:
+            register_command('poppy-review', review_command, description='Review one held Poppy action',
+                             args_hint='SESSION [CODE]', argument_mode='text')
+        except TypeError:
+            register_command('poppy-review', review_command, description='Review one held Poppy action',
+                             args_hint='SESSION [CODE]')
     def handle(params, **kwargs):
         try:
             result = discover(params.get("domain"))
@@ -130,6 +170,9 @@ def register(ctx):
                 return json.dumps({"success": False, "error": "unsupported_conversation",
                                    "message": "The company does not advertise a signed-out Poppy 1.x conversation supported by this tool. UCP Ask and MCP are not supported by this tool."})
         options = {"retry": params.get("retry", False)} if action in ("handoff", "cancel_handoff") else {}
+        origin = _local_origin(kwargs.get('session_id'))
+        if origin is not None:
+            options['origin'] = origin
         return json.dumps(converse(action, domain=domain, text=text, session=session, **options), ensure_ascii=True)
 
     ctx.register_tool(
