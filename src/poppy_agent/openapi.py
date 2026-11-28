@@ -1,4 +1,5 @@
 """Bounded signed-out GET calls described by a company's advertised OpenAPI document."""
+import json
 import math
 import re
 import httpx
@@ -41,14 +42,19 @@ class ReadOnlyAPI:
         if not isinstance(document.get("paths"), dict):
             raise OpenAPIError("Missing paths")
 
-    @classmethod
-    async def load(cls, session, *, api_index=0, authorize_destination=None):
-        apis = [api for api in session.company.document.get("apis", []) if isinstance(api, dict) and api.get("type") == "openapi"]
+    @staticmethod
+    def _description_url(company, api_index):
+        apis = [api for api in company.document.get("apis", []) if isinstance(api, dict) and api.get("type") == "openapi"]
         if isinstance(api_index, bool) or not isinstance(api_index, int) or api_index < 0 or api_index >= len(apis):
             raise OpenAPIError("OpenAPI description not advertised")
         url = apis[api_index].get("url")
         if not isinstance(url, str):
             raise OpenAPIError("Invalid description URL")
+        return url
+
+    @classmethod
+    async def load(cls, session, *, api_index=0, authorize_destination=None):
+        url = cls._description_url(session.company, api_index)
         host = urlsplit(session.company.source_url).hostname
         if urlsplit(url).hostname != host:
             if authorize_destination is None:
@@ -57,6 +63,52 @@ class ReadOnlyAPI:
         async with _safe_client() as client:
             document, _ = await _fetch(client, url, None)
         return cls(session, document, url)
+
+    @classmethod
+    async def inspect(cls, company, *, api_index=0, operation_id=None, authorize_destination=None):
+        """Inspect a public advertised description, without a Session or operation request."""
+        if not isinstance(company.protocol_version, str) or not re.fullmatch(r"1\.(0|[1-9][0-9]*)", company.protocol_version):
+            raise OpenAPIError("OpenAPI inspection requires Poppy 1.x")
+        if operation_id is not None and (not isinstance(operation_id, str) or not operation_id or len(operation_id) > 200):
+            raise OpenAPIError("Invalid operation ID")
+        url = cls._description_url(company, api_index)
+        async with _safe_client() as client:
+            document, _ = await _fetch(client, url, authorize_destination)
+        api = cls(None, document, url)
+        result = {"anonymous_operations": [], "account_operations": [], "truncated": False}
+        operations_by_id = api._operations()
+        components = document.get("components")
+        schemes = components.get("securitySchemes", {}) if isinstance(components, dict) else {}
+        if not isinstance(schemes, dict):
+            schemes = {}
+        def supported_alternative(option):
+            if not isinstance(option, dict):
+                return False
+            if not option:
+                return True
+            if len(option) != 1:
+                return False
+            name, scopes = next(iter(option.items()))
+            scheme = schemes.get(name)
+            return (isinstance(scheme, dict) and scheme.get("type") == "oauth2"
+                    and isinstance(scopes, list) and all(isinstance(scope, str) for scope in scopes))
+
+        count = 0
+        for key, operations in (("anonymous_operations", api.operations()), ("account_operations", api.account_operations())):
+            for operation in operations:
+                if operation_id is not None and operation["operation_id"] != operation_id:
+                    continue
+                spec = operations_by_id[operation["operation_id"]][2]
+                security = spec.get("security", document.get("security"))
+                operation["other_auth_options_present"] = (isinstance(security, list)
+                    and any(not supported_alternative(option) for option in security))
+                result[key].append(operation)
+                count += 1
+                if count > 100 or len(json.dumps(result, ensure_ascii=True)) > 24000:
+                    result[key].pop()
+                    result["truncated"] = True
+                    return result
+        return result
 
     def _operations(self):
         operations = {}

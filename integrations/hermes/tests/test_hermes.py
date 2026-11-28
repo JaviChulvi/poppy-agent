@@ -28,6 +28,7 @@ def test_installed_hermes_requires_sdk_with_catalog():
     dependency = next(Requirement(item) for item in requires("poppy-hermes")
                       if Requirement(item).name == "poppy-agent")
     assert "0.1.11" not in dependency.specifier
+    assert "0.1.12" not in dependency.specifier
     assert version("poppy-agent") in dependency.specifier
 
 
@@ -1057,3 +1058,121 @@ def test_sign_in_capabilities_ignore_unverified_issuer_and_preserve_disabled():
     value = _sign_in_capabilities(company)
     assert value['direct']['advertised'] is True and value['direct']['enabled'] is False
     assert value['device']['advertised'] is False and value['device']['enabled'] is False
+
+
+def test_api_inspection_tool_returns_published_scopes_without_identity(monkeypatch):
+    from types import SimpleNamespace
+    import poppy_agent
+    import poppy_hermes as plugin
+    import poppy_hermes.api as module
+
+    company = SimpleNamespace(
+        organization={'domain': 'stacktr.ee'}, source_url='https://stacktr.ee/.well-known/poppy.json',
+        identifier='https://api.stacktr.ee', protocol_version='1.0',
+        document={'auth': {}}, issuer_metadata={'issuer': 'https://api.stacktr.ee',
+                                              'grant_types_supported': ['authorization_code']})
+    async def discover(domain):
+        assert domain == 'stacktr.ee'
+        return company
+    async def inspect(selected, *, api_index, operation_id, authorize_destination=None):
+        assert selected is company and api_index == 0 and operation_id == 'getSitesByIdOrSlugActivity'
+        assert authorize_destination is None
+        return {'anonymous_operations': [], 'account_operations': [{'operation_id': operation_id,
+                 'scope_options': [['sites:read']], 'other_auth_options_present': True}], 'truncated': False}
+    monkeypatch.setattr(poppy_agent, 'discover_async', discover)
+    monkeypatch.setattr(module.ReadOnlyAPI, 'inspect', inspect)
+    monkeypatch.setattr(module, '_identity', lambda *args, **kwargs: pytest.fail('identity must not load'))
+    monkeypatch.setattr(module, 'SignedOutSession', lambda *args, **kwargs: pytest.fail('session must not start'))
+    monkeypatch.delenv('POPPY_API_DESTINATIONS', raising=False)
+    for key in ('POPPY_CLIENT_ID', 'POPPY_KEY_PATH', 'POPPY_KEY_ID', 'POPPY_USER_ID', 'POPPY_SINGLE_USER'):
+        monkeypatch.delenv(key, raising=False)
+    host = object.__new__(module.APIHost)
+    host.lock, host.sessions = asyncio.Lock(), {}
+    monkeypatch.setattr(module, 'call_api', lambda action, **kw: asyncio.run(host._call(action, **kw)))
+    class Context:
+        tools = {}
+        def register_tool(self, **kwargs): self.tools[kwargs['name']] = kwargs
+    context = Context()
+    plugin.register(context)
+    raw = context.tools['poppy_api']['handler']({'action': 'inspect', 'domain': 'stacktr.ee',
+                                                  'operation_id': 'getSitesByIdOrSlugActivity'})
+    result = json.loads(raw)
+    assert result['success'] and result['sign_in']['account_authorization'] == 'not_checked'
+    assert result['lookup_status'] == 'matched'
+    assert 'missing operation is inconclusive' in context.tools['poppy_api']['schema']['description']
+    assert result['inspection']['account_operations'][0]['scope_options'] == [['sites:read']]
+    assert result['inspection']['account_operations'][0]['other_auth_options_present']
+    assert not result['inspection']['truncated'] and not host.sessions
+    assert 'does not authorize' in result['message']
+
+
+def test_api_inspection_preserves_truncation_and_invalid_input(monkeypatch):
+    from types import SimpleNamespace
+    import poppy_agent
+    import poppy_hermes.api as module
+    company = SimpleNamespace(organization={'domain': 'example.com'}, source_url='https://example.com/.well-known/poppy.json',
+                              identifier='https://example.com', protocol_version='1.0', document={}, issuer_metadata=None)
+    async def discover(domain): return company
+    async def inspect(*args, **kwargs):
+        return {'anonymous_operations': [], 'account_operations': [], 'truncated': True}
+    monkeypatch.setattr(poppy_agent, 'discover_async', discover)
+    monkeypatch.setattr(module.ReadOnlyAPI, 'inspect', inspect)
+    host = object.__new__(module.APIHost)
+    host.lock, host.sessions = asyncio.Lock(), {}
+    async def run():
+        result = await host._call('inspect', domain='example.com', operation_id='unknown')
+        assert result['success'] and result['inspection']['truncated'] is True
+        assert result['lookup_status'] == 'inconclusive' and 'unsupported or omitted' in result['message']
+        for args in ({'domain': ''}, {'domain': 'example.com', 'api_index': True},
+                     {'domain': 'example.com', 'operation_id': ''}):
+            assert (await host._call('inspect', **args))['error'] == 'invalid_input'
+    asyncio.run(run())
+
+
+def test_api_inspection_accepts_verified_discovery_redirect_without_operator_policy(monkeypatch):
+    from types import SimpleNamespace
+    import poppy_agent
+    import poppy_hermes.api as module
+    company = SimpleNamespace(organization={'domain': 'new.example'}, source_url='https://new.example/.well-known/poppy.json',
+                              identifier='https://new.example', protocol_version='1.0', document={}, issuer_metadata=None)
+    async def discover(domain): return company
+    async def inspect(*args, **kwargs):
+        assert kwargs.get('authorize_destination') is None
+        return {'anonymous_operations': [], 'account_operations': [], 'truncated': False}
+    monkeypatch.setattr(poppy_agent, 'discover_async', discover)
+    monkeypatch.setattr(module.ReadOnlyAPI, 'inspect', inspect)
+    monkeypatch.delenv('POPPY_API_DESTINATIONS', raising=False)
+    host = object.__new__(module.APIHost)
+    host.lock, host.sessions = asyncio.Lock(), {}
+    async def run():
+        result = await host._call('inspect', domain='old.example')
+        assert result['success'] and result['domain'] == 'new.example'
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('method,security', [
+    ('post', None),
+    ('get', [{'apiKey': []}]),
+])
+def test_exact_inspection_missing_supported_operation_is_inconclusive(monkeypatch, method, security):
+    from types import SimpleNamespace
+    import poppy_agent
+    import poppy_agent.openapi as sdk
+    import poppy_hermes.api as module
+    company = SimpleNamespace(organization={'domain': 'example.com'}, source_url='https://example.com/.well-known/poppy.json',
+                              identifier='https://example.com', protocol_version='1.0', issuer_metadata=None,
+                              document={'apis': [{'type': 'openapi', 'url': 'https://example.com/schema'}]})
+    descriptor = {'openapi': '3.1.0', 'paths': {'/action': {method: {'operationId': 'doAction', 'security': security}}}}
+    async def discover(_): return company
+    async def fetch(*args, **kwargs): return descriptor, 'https://example.com/schema'
+    monkeypatch.setattr(poppy_agent, 'discover_async', discover)
+    monkeypatch.setattr(sdk, '_fetch', fetch)
+    host = object.__new__(module.APIHost)
+    host.lock, host.sessions = asyncio.Lock(), {}
+    async def run():
+        result = await host._call('inspect', domain='example.com', operation_id='doAction')
+        assert result['success'] and result['lookup_status'] == 'inconclusive'
+        assert result['inspection']['anonymous_operations'] == []
+        assert result['inspection']['account_operations'] == []
+        assert 'unsupported or omitted' in result['message']
+    asyncio.run(run())

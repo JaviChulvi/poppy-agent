@@ -71,6 +71,8 @@ class DirectLoopback:
                 raise ValueError('invalid request')
             path = urlsplit(target)
             extra = []
+            content_type = 'text/plain; charset=utf-8'
+            policy = "default-src 'none'"
             if path.path == '/start/' + self.ticket and not path.query and not self.opened and self.authorization_url:
                 self.opened = True
                 location = self.authorization_url
@@ -97,15 +99,19 @@ class DirectLoopback:
                     completion = (False, exc)
                 else:
                     completion = (True, result)
-                extra = [('Location', '/done'), ('Set-Cookie', f'{self.cookie_name}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0')]
-                status, body = '303 See Other', b'Return to your terminal.'
-            elif path.path == '/done':
-                status, body = '200 OK', b'Return to your terminal.'
+                extra = [('Set-Cookie', f'{self.cookie_name}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0')]
+                nonce = secrets.token_urlsafe(24)
+                content_type = 'text/html; charset=utf-8'
+                policy = f"default-src 'none'; script-src 'nonce-{nonce}'"
+                status = '200 OK'
+                body = (f'<!doctype html><meta charset="utf-8"><title>Return to terminal</title>'
+                        f'<script nonce="{nonce}">history.replaceState(null,"","/done")</script>'
+                        '<p>Return to your terminal for the result.</p>').encode('ascii')
             else:
                 raise ValueError('unknown request')
-            lines = [f'HTTP/1.1 {status}', 'Content-Type: text/plain; charset=utf-8',
+            lines = [f'HTTP/1.1 {status}', 'Content-Type: ' + content_type,
                      'Cache-Control: no-store', 'Referrer-Policy: no-referrer',
-                     "Content-Security-Policy: default-src 'none'", 'Connection: close',
+                     'Content-Security-Policy: ' + policy, 'Connection: close',
                      f'Content-Length: {len(body)}']
             lines.extend(f'{key}: {value}' for key, value in extra)
             writer.write(('\r\n'.join(lines) + '\r\n\r\n').encode('ascii') + body)
