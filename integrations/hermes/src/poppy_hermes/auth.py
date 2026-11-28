@@ -260,7 +260,9 @@ async def run(action, domain, scopes, *, operation=None, api_index=0, port=None,
         raise ValueError('Follow-up requires a conversation continuation')
     if replace and (action not in ('sign-in', 'direct-sign-in') or same_account):
         raise ValueError('Replacement requires a sign-in action')
-    if replace:
+    if reference and action not in ('sign-in', 'direct-sign-in', 'continue-conversation', 'direct-conversation'):
+        raise ValueError('Reference is not valid for this action')
+    if replace or (reference and action in ('sign-in', 'direct-sign-in')):
         desired = _scopes(scopes)
     if same_account:
         if action != 'disconnect':
@@ -290,6 +292,26 @@ async def run(action, domain, scopes, *, operation=None, api_index=0, port=None,
             await _disconnect_selected(root, domains)
             return
         stored = _read(path)
+        fresh_receipt = fresh_snapshot = None
+        if reference and action in ('sign-in', 'direct-sign-in'):
+            from .continuation import claim, _signed_out_checkpoint
+            with claim(domain, reference) as current:
+                fresh_receipt = current.data
+            checkpoint = fresh_receipt.get('checkpoint')
+            authorization = fresh_receipt.get('authorization')
+            if (not _signed_out_checkpoint(domain, checkpoint)
+                    or not isinstance(authorization, dict)
+                    or not isinstance(authorization.get('event_id'), str) or not authorization['event_id']
+                    or not isinstance(authorization.get('error'), str) or not authorization['error']
+                    or authorization['error'] == 'insufficient_scope'
+                    or not isinstance(authorization.get('task'), str) or not authorization['task']
+                    or not isinstance(authorization.get('scope'), str)):
+                raise ValueError('A matching unbound authorization event is required')
+            fresh_required = _scopes(authorization['scope'].split())
+            prior_scopes = _unpack(stored).grant_scopes if replace and stored is not None else frozenset()
+            if not fresh_required <= desired or not desired <= fresh_required | prior_scopes:
+                raise ValueError('Requested scopes must cover the event and may retain only prior grant scopes')
+            fresh_snapshot = json.dumps(fresh_receipt, sort_keys=True, ensure_ascii=True)
         if action == 'status':
             print('Not connected' if stored is None else 'Credential status: ' + _display(stored['refresh_status']))
             if stored and stored.get('cleanup_pending') is not None:
@@ -322,6 +344,11 @@ async def run(action, domain, scopes, *, operation=None, api_index=0, port=None,
             raise ValueError('No pending cleanup')
         client_id, signer, pairwise_user_id, authorize = _identity(domain, destinations_env='POPPY_AUTH_DESTINATIONS')
         company = await discover_async(domain)
+        if fresh_receipt is not None:
+            checkpoint = fresh_receipt['checkpoint']
+            if (checkpoint['issuer'] != company.identifier or checkpoint['client_id'] != client_id
+                    or checkpoint['user_id'] != await pairwise_user_id(company.identifier)):
+                raise ValueError('Continuation identity does not match the company')
         if stored is not None and stored['refresh_status'] != 'revoked' and stored['issuer'] != company.identifier:
             raise ValueError('Company issuer changed; existing credential retained')
         if replace:
@@ -368,10 +395,26 @@ async def run(action, domain, scopes, *, operation=None, api_index=0, port=None,
                 if tokens.issuer != company.identifier or tokens.client_id != client_id:
                     raise ValueError('New credential identity mismatch')
                 saved = _pack(tokens, domain, issued_at=issued_at)
+                saved['grant_instance'] = secrets.token_urlsafe(24)
                 if replace and tokens.refresh_token != old.refresh_token:
                     saved['cleanup_pending'] = stored
                 _write(root, path, saved)
                 print('Replacement saved' if replace else 'Connected')
+                if fresh_receipt is not None:
+                    missing = fresh_required - (tokens.grant_scopes & tokens.scopes)
+                    if missing or not isinstance(tokens.refresh_token, str) or not tokens.refresh_token:
+                        if missing:
+                            print('The new credential lacks requested scopes:', ', '.join(_display(scope) for scope in sorted(missing)))
+                        if not isinstance(tokens.refresh_token, str) or not tokens.refresh_token:
+                            print('The new credential has no refresh token for continuation.')
+                        print('The new grant was saved. The conversation still requires fresh sign-in with a renewable grant covering the requested scopes.')
+                    else:
+                        with claim(domain, reference) as current:
+                            if json.dumps(current.data, sort_keys=True, ensure_ascii=True) != fresh_snapshot:
+                                raise ValueError('Continuation changed during sign-in; the new credential was saved')
+                            current.data['fresh_authorization'] = {'event_id': authorization['event_id'],
+                                                                   'grant_instance': saved['grant_instance']}
+                            current.update(current.data)
                 if replace:
                     print('Granted scopes:', ', '.join(_display(scope) for scope in sorted(tokens.grant_scopes)))
                     if saved.get('cleanup_pending') is not None:
@@ -480,13 +523,13 @@ async def run(action, domain, scopes, *, operation=None, api_index=0, port=None,
         os.close(lock_fd)
 
 
-def _show_sign_in_guidance(company, domain, scopes, *, replace=False):
+def _show_sign_in_guidance(company, domain, scopes, *, replace=False, reference=None):
     from . import _sign_in_capabilities
     capabilities = _sign_in_capabilities(company)
     if capabilities['sign_in_disabled']:
         print('The company has disabled sign-in; no sign-in command is available.')
         return False
-    suffix = (' --replace' if replace else '') + ''.join(' --scope ' + shlex.quote(s) for s in sorted(scopes))
+    suffix = (' --replace' if replace else '') + (' --reference ' + shlex.quote(reference) if reference else '') + ''.join(' --scope ' + shlex.quote(s) for s in sorted(scopes))
     shown = False
     if capabilities['direct']['enabled'] is True:
         print('Private browser sign-in:', 'poppy-hermes-auth direct-sign-in ' + shlex.quote(domain) + ' --port PORT' + suffix)
@@ -566,18 +609,21 @@ async def _continue_locked(root, path, domain, reference, complete, lock_fd, sen
                        'result_audience': 'private operator terminal'}
             stored = _read(path)
             bound = data['checkpoint'].get('account_key')
+            fresh = authorization.get('error') != 'insufficient_scope'
+            if fresh and stored is not None and stored.get('cleanup_pending') is not None:
+                print('Previous credential cleanup is pending. Run cleanup for this domain before continuing.')
+                return
             if stored is not None and stored.get('refresh_status') == 'unknown':
                 print('The stored credential has an unknown refresh outcome; resolve it privately before continuing.')
                 return
             if stored is None or stored.get('refresh_status') != 'ready':
                 if bound:
-                    print('The bound account grant is unavailable; a new grant cannot currently be verified as the same merchant account for this conversation.')
+                    print('The bound account grant is unavailable; a new grant cannot be verified as the same merchant account for this conversation.')
                     return
                 print('A ready account grant is required.')
-                available = _show_sign_in_guidance(conversation.company, domain, required)
-                if authorization.get('error') != 'insufficient_scope':
-                    print('This receipt cannot yet verify the fresh sign-in for this authorization reason; continuation remains unavailable.')
-                elif available:
+                available = _show_sign_in_guidance(conversation.company, domain, required,
+                                                   reference=reference if fresh else None)
+                if available:
                     print('Then repeat this continuation with the same reference.')
                 return
             if (stored.get('domain', '').lower().rstrip('.') != domain.lower().rstrip('.')
@@ -588,20 +634,24 @@ async def _continue_locked(root, path, domain, reference, complete, lock_fd, sen
             selected_grant = stored.get('grant_instance')
             if bound and (not selected_grant or selected_grant != bound):
                 raise ValueError('This conversation is bound to a different local grant')
+            if fresh:
+                proof = data.get('fresh_authorization')
+                if (not isinstance(authorization.get('event_id'), str) or not authorization['event_id']
+                        or not isinstance(proof, dict) or not selected_grant
+                        or proof != {'event_id': authorization['event_id'], 'grant_instance': selected_grant}):
+                    if bound:
+                        print('The bound account grant cannot be replaced without verified merchant account continuity.')
+                        return
+                    print('This authorization requires a fresh sign-in for this event.')
+                    _show_sign_in_guidance(conversation.company, domain, required, replace=True, reference=reference)
+                    return
             if not selected_grant:
                 selected_grant = secrets.token_urlsafe(24)
                 stored['grant_instance'] = selected_grant
                 _write(root, path, stored)
-            if authorization.get('error') != 'insufficient_scope':
-                print('The company requested a fresh sign-in for an unrecognized authorization reason. '
-                      'This continuation cannot safely verify a replacement grant as the same account; no account request was sent.')
-                if not bound:
-                    _show_sign_in_guidance(conversation.company, domain, required, replace=True)
-                    print('This receipt cannot continue after replacement until same-account continuity can be verified.')
-                return
             if not required <= token.grant_scopes:
                 if bound:
-                    print('The bound grant lacks required scopes. A replacement grant cannot currently be verified as the same merchant account for this conversation.')
+                    print('The bound grant lacks required scopes. A replacement grant cannot be verified as the same merchant account for this conversation.')
                 else:
                     print('The existing grant lacks required scopes.')
                     _show_sign_in_guidance(conversation.company, domain, required, replace=True)
@@ -648,6 +698,7 @@ async def _continue_locked(root, path, domain, reference, complete, lock_fd, sen
             conversation.approve_task_coverage(lambda _: True, task=draft if send_follow_up else authorization.get('task'))
             stored = _read(path)
             if (not stored or stored.get('refresh_status') != 'ready'
+                    or (fresh and stored.get('cleanup_pending') is not None)
                     or stored.get('grant_instance') != selected_grant
                     or stored.get('issuer') != conversation.issuer or stored.get('client_id') != client_id
                     or stored.get('user_id') != conversation.user_id
@@ -728,6 +779,8 @@ async def _continue_locked(root, path, domain, reference, complete, lock_fd, sen
                     raise ValueError('Conversation response is too large to display safely')
                 print('Private conversation result:', output, flush=True)
                 requests = [event for event in getattr(page, 'events', []) if event.get('type') == 'authorization']
+                if requests and data.pop('fresh_authorization', None) is not None:
+                    receipt.update(data)
                 if len(requests) > 1:
                     print('Multiple authorization requests need review; the previous cursor was retained.')
                     return

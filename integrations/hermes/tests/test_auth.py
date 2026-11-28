@@ -47,7 +47,7 @@ def test_replace_preserves_new_grant_and_retries_cleanup(monkeypatch, tmp_path, 
     with pytest.raises(auth._CleanupFailed):
         asyncio.run(auth.run(action, 'example.com', ['keep', 'new'], port=1234, replace=True))
     saved = auth._read(path)
-    assert 'grant_instance' not in saved
+    assert saved['grant_instance'] and saved['grant_instance'] != 'old-grant'
     assert saved['grant_scopes'] == ['keep'] and saved['cleanup_pending']['refresh_status'] == 'unknown'
     assert saved['cleanup_pending']['refresh_token'] == 'old-secret'
     with pytest.raises(ValueError):
