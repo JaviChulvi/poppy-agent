@@ -169,6 +169,10 @@ def test_operator_flow_and_persistent_ownership(monkeypatch, tmp_path, capsys):
     assert auth._read(path)['refresh_token'] == 'NEW-REFRESH'
     asyncio.run(auth.run('disconnect', 'example.com', []))
     assert auth._read(path)['refresh_status'] == 'revoked'
+    assert auth._read(path)['issuer'] == 'https://issuer.example'
+    output = capsys.readouterr().out
+    assert 'example.com: revocation accepted for this credential' in output
+    assert 'account-wide revocation is not confirmed' in output and 'NEW-REFRESH' not in output
     asyncio.run(auth.run('sign-in', 'example.com', ['read']))
     assert calls[:3] == [('scopes', ['read']), ('refresh', 'ready'), ('revoke', 'ready')]
     monkeypatch.setenv('POPPY_USER_ID', 'another')

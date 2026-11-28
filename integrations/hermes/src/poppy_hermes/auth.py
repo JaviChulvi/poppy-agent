@@ -329,12 +329,12 @@ async def run(action, domain, scopes, *, operation=None, api_index=0, port=None,
                     else:
                         await flow.revoke(tokens)
                 finally:
-                    saved = ({'refresh_status': 'revoked'} if tokens.refresh_status == 'revoked'
+                    saved = ({'refresh_status': 'revoked', 'issuer': tokens.issuer} if tokens.refresh_status == 'revoked'
                              else _pack(tokens, domain, issued_at=issued_at if refreshed else None))
                     if not refreshed and tokens.refresh_status != 'revoked':
                         saved['access_expires_at'] = stored.get('access_expires_at')
                     _write(root, path, saved)
-                print('Refreshed' if action == 'refresh' else 'Disconnected')
+                print('Refreshed' if action == 'refresh' else _display(domain) + ': revocation accepted for this credential; account-wide revocation is not confirmed')
         finally:
             await flow.aclose()
     finally:
