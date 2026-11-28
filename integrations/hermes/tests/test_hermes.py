@@ -1040,7 +1040,7 @@ def test_discovery_reports_sign_in_capabilities_without_urls(monkeypatch, name, 
         assert data['direct']['enabled'] == data['direct']['advertised']
         assert data['device']['enabled'] == data['device']['advertised']
     assert data['direct']['sdk_flow_implemented'] and data['device']['sdk_flow_implemented']
-    assert not data['direct']['hermes_operator_flow_implemented'] and data['device']['hermes_operator_flow_implemented']
+    assert data['direct']['hermes_operator_flow_implemented'] and data['device']['hermes_operator_flow_implemented']
     assert data['account_authorization'] == 'not_checked'
     assert 'issuer.example' not in raw and 'secret-url' not in raw
 
