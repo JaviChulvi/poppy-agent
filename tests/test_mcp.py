@@ -409,3 +409,25 @@ def test_legacy_probe_can_fall_back_on_non_json_error(monkeypatch, status):
             client = MCPClient(session, 'https://example.com/mcp', authorize_tool=lambda *args: False)
             assert (await client.connect())['protocol_version'] == '2025-11-25'
     asyncio.run(run())
+
+
+def test_legacy_probe_fallback_on_http_200_method_not_found():
+    endpoint = 'https://example.com/mcp'
+    class Session:
+        sid = 'sid'
+        company = SimpleNamespace(document={'apis': [{'type': 'mcp', 'url': endpoint}]})
+        calls = []
+        async def _request(self, method, url, **kwargs):
+            body = kwargs['mcp_body']
+            self.calls.append(body['method'])
+            if body['method'] == 'server/discover':
+                return SimpleNamespace(status_code=200, data={'jsonrpc': '2.0', 'id': body['id'], 'error': {'code': -32601, 'message': 'Method not found'}})
+            if body['method'] == 'notifications/initialized':
+                return SimpleNamespace(status_code=202)
+            return SimpleNamespace(status_code=200, data={'jsonrpc': '2.0', 'id': body['id'], 'result': {'protocolVersion': '2025-11-25', 'capabilities': {'tools': {}}}}, headers={})
+    async def run():
+        session = Session()
+        client = MCPClient(session, endpoint, authorize_tool=lambda *args: False)
+        assert (await client.connect())['protocol_version'] == '2025-11-25'
+        assert session.calls == ['server/discover', 'initialize', 'notifications/initialized']
+    asyncio.run(run())

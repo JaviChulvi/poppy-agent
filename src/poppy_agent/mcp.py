@@ -70,6 +70,8 @@ class MCPClient:
         if not isinstance(data, dict) or data.get('jsonrpc') != '2.0' or data.get('id') != body['id']:
             raise ProtocolError('Invalid MCP response')
         if 'error' in data:
+            if probe and isinstance(data['error'], dict) and data['error'].get('code') == -32601:
+                return None, None
             raise ProtocolError('MCP server rejected request', code='mcp_error')
         if not isinstance(data.get('result'), dict):
             raise ProtocolError('Invalid MCP result')
