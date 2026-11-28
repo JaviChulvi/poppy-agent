@@ -518,7 +518,6 @@ def test_account_mcp_binding_lifecycle_and_no_tool_nonce_retry(monkeypatch):
     ('https://example.com', ['https://example.com'], ['https://example.com/mcp']),
     ('https://example.com/mcp', [], ['https://example.com/mcp']),
     ('https://example.com/mcp', ['https://other.example'], ['https://example.com/mcp']),
-    ('https://example.com/mcp', ['https://example.com'], ['https://example.com']),
 ])
 def test_account_resource_rejects_mismatched_metadata(monkeypatch, resource, issuers, issuer_resources):
     import poppy_agent.oauth as oauth
@@ -532,3 +531,49 @@ def test_account_resource_rejects_mismatched_metadata(monkeypatch, resource, iss
     client = MCPClient(session, endpoint, authorize_tool=lambda *args: True)
     with pytest.raises((ValueError, oauth.OAuthError)):
         asyncio.run(client.account_resource())
+
+
+def test_mcp_resource_uses_service_metadata_and_approves_cross_host_before_fetch(monkeypatch):
+    from poppy_agent import DiscoveryError
+    import poppy_agent.oauth as oauth
+    endpoint = 'https://service.example/mcp'
+    metadata_url = 'https://service.example/.well-known/oauth-protected-resource/mcp'
+    company = SimpleNamespace(identifier='https://example.com',
+        issuer_metadata={'protected_resources': ['https://example.com']},
+        document={'apis': [{'type': 'mcp', 'url': endpoint}]})
+    calls = []
+    async def fetch(client, url, *args, **kwargs):
+        calls.append(('fetch', url))
+        return {'resource': endpoint, 'authorization_servers': [company.identifier]}, None
+    monkeypatch.setattr(oauth, '_fetch', fetch)
+    session = SimpleNamespace(company=company, company_host='example.com', sid='sid',
+                              authorize_destination=lambda url: calls.append(('approve', url)) or False)
+    client = MCPClient(session, endpoint, authorize_tool=lambda *args: True)
+    with pytest.raises(DiscoveryError):
+        asyncio.run(client.account_resource())
+    assert calls == [('approve', metadata_url)]
+    session.authorize_destination = lambda url: calls.append(('approve', url)) or True
+    assert asyncio.run(client.account_resource()) == endpoint
+    assert calls == [('approve', metadata_url), ('approve', metadata_url), ('fetch', metadata_url)]
+
+
+def test_tool_call_owns_argument_snapshot_during_async_approval():
+    endpoint = 'https://example.com/mcp'
+    session = SimpleNamespace(company=SimpleNamespace(document={'apis': [{'type': 'mcp', 'url': endpoint}]}), sid='sid')
+    arguments = {'weather': {'forecast': 'rain'}}
+    seen = []
+    def approve(url, name, submitted):
+        seen.append(submitted)
+        arguments['weather']['forecast'] = 'sun'
+        submitted['weather']['forecast'] = 'snow'
+        return True
+    client = MCPClient(session, endpoint, authorize_tool=approve)
+    client.version, client._ready = '2025-11-25', True
+    client.tools['plan_trip_gear'] = {'inputSchema': {'type': 'object'}}
+    async def exchange(method, params, **kwargs):
+        assert params['arguments'] == {'weather': {'forecast': 'rain'}}
+        return {}, None
+    client._exchange = exchange
+    asyncio.run(client.call_tool('plan_trip_gear', arguments))
+    assert seen[0]['weather']['forecast'] == 'snow'
+    assert arguments['weather']['forecast'] == 'sun'

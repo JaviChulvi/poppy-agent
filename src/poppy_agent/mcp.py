@@ -1,6 +1,5 @@
 """Bounded MCP tools over Poppy Sessions."""
 import asyncio
-import copy
 import json
 import re
 import secrets
@@ -38,11 +37,14 @@ class MCPClient:
         parts = _url(self.endpoint)
         if parts.query or str(httpx.URL(self.endpoint)) != self.endpoint:
             raise ValueError('MCP endpoint must be canonical and have no query')
+        if parts.hostname.lower().rstrip('.') != self.session.company_host:
+            from . import _authorize_url
+            if self.session.authorize_destination is None:
+                raise ValueError('MCP metadata destination is not authorized')
+            metadata_url = f'{parts.scheme}://{parts.netloc}/.well-known/oauth-protected-resource' + parts.path
+            await _authorize_url(metadata_url, self.session.authorize_destination)
         resource = await _resource_for_server(self.endpoint, self.session.company_host, self.session.company.identifier, require_issuer=True)
-        metadata = self.session.company.issuer_metadata
-        resources = metadata.get('protected_resources') if isinstance(metadata, dict) else None
-        if (resource != self.endpoint or not isinstance(resources, list)
-                or not any(isinstance(item, str) and item == resource for item in resources)):
+        if resource != self.endpoint:
             raise ValueError('MCP resource is not verified by the issuer')
         self._verified_resource = identity
         return resource
@@ -259,13 +261,19 @@ class MCPClient:
 
     async def call_tool(self, name, arguments):
         """Call only a previously listed tool when the trusted host approves this call."""
-        async with self._lock:
-            if not self._ready or name not in self.tools or not isinstance(arguments, dict):
-                raise ValueError('Listed MCP tool and object arguments required')
-            if len(json.dumps(arguments, ensure_ascii=True)) > 32000:
+        if not isinstance(arguments, dict):
+            raise ValueError('Listed MCP tool and object arguments required')
+        try:
+            encoded = json.dumps(arguments, ensure_ascii=True, allow_nan=False)
+            if len(encoded) > 32000:
                 raise ValueError('MCP arguments too large')
-            arguments = copy.deepcopy(arguments)
-            approved = await asyncio.to_thread(self.authorize_tool, self.endpoint, name, copy.deepcopy(arguments))
+            arguments = json.loads(encoded)
+        except (TypeError, OverflowError, RecursionError) as exc:
+            raise ValueError('Invalid MCP arguments') from exc
+        async with self._lock:
+            if not self._ready or name not in self.tools:
+                raise ValueError('Listed MCP tool and object arguments required')
+            approved = await asyncio.to_thread(self.authorize_tool, self.endpoint, name, json.loads(encoded))
             if approved is not True:
                 raise ValueError('MCP tool call was not authorized')
             extra = argument_headers(header_paths(self.tools[name]['inputSchema']), arguments) if self.version == '2026-07-28' else None
