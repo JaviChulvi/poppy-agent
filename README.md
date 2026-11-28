@@ -206,7 +206,7 @@ if answer.continuation is not None:
     print(followup.answer)
 ```
 
-`answer.answer` is the merchant's plain-text reply. Keep any accompanying messages and links with the answer so users can check qualifications. A merchant can answer a single question without issuing a continuation. Only send a follow-up in the same conversation when the SDK returns a continuation. Treat its contents as private. [UCP Ask specification](https://ucp.dev/2026-08-25/specification/common/ask/)
+`answer.answer` is the merchant's plain-text reply. Keep any accompanying messages and links with the answer so users can check qualifications. This client uses MCP `2025-03-26` and declines endpoints also listed in the company's Poppy `apis`, which require a newer MCP revision. A merchant can answer a single question without issuing a continuation. Only send a follow-up in the same conversation when the SDK returns a continuation. Treat its contents as private. [UCP Ask specification](https://ucp.dev/2026-08-25/specification/common/ask/)
 
 ### Signed-out UCP catalog search
 
