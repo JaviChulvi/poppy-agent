@@ -7,7 +7,20 @@ from poppy_agent.conversation import ProtocolError, RetryLater
 from poppy_agent.mcp import MCPClient
 from poppy_agent.session import SignedOutSession
 from .api import APIHost
-from .host import _identity, identity_configured
+from .host import _identity, identity_configured, identity_error
+
+
+class _ToolNotBound(Exception):
+    pass
+
+
+def _bound_tools(domain, endpoint):
+    try:
+        bindings = json.loads(os.environ.get('POPPY_MCP_READ_ONLY', '{}'))
+        allowed = bindings.get(domain, {}).get(endpoint, [])
+        return allowed if isinstance(allowed, list) else []
+    except (ValueError, AttributeError, TypeError):
+        return []
 
 
 class MCPHost(APIHost):
@@ -19,7 +32,7 @@ class MCPHost(APIHost):
                     if not isinstance(domain, str) or not isinstance(task, str) or not task.strip() or len(task) > 1000 or not isinstance(api_index, int) or isinstance(api_index, bool) or not 0 <= api_index < 20 or len(self.sessions) >= 32:
                         return {'success': False, 'error': 'invalid_input_or_session_limit'}
                     if not identity_configured():
-                        return {'success': False, 'error': 'identity_not_configured'}
+                        return identity_error()
                     client_id, signer, pairwise, authorize = _identity(domain, destinations_env='POPPY_API_DESTINATIONS')
                     current = SignedOutSession(domain, client_id=client_id, pairwise_user_id=pairwise, signer=signer, authorize_destination=authorize)
                     await current.__aenter__()
@@ -35,16 +48,13 @@ class MCPHost(APIHost):
                         raise ValueError('MCP API not advertised')
                     endpoint = apis[api_index]['url']
                     def approve(url, tool, args):
-                        try:
-                            bindings = json.loads(os.environ.get('POPPY_MCP_READ_ONLY', '{}'))
-                            allowed = bindings.get(domain, {}).get(url, [])
-                            return isinstance(allowed, list) and tool in allowed
-                        except (ValueError, AttributeError, TypeError):
-                            return False
+                        if tool not in _bound_tools(current.domain, url):
+                            raise _ToolNotBound()
+                        return True
                     client = MCPClient(current, endpoint, authorize_tool=approve)
                     handle = secrets.token_urlsafe(24)
                     payload = {'success': True, 'session': handle, 'coverage_state': state, 'task_coverage': coverage, 'task': task,
-                               'message': 'Judge whether the user task matches an excluded task before invoking a tool; report an exclusion and its alternative. Only operator-bound tools may be invoked.'}
+                               'message': 'Judge whether the user task matches an excluded task before invoking a tool; report an exclusion and its alternative. Only operator-bound tools may be invoked. If a tool list has no operator_bound_indices, binding status is unknown.'}
                     if len(json.dumps(payload, ensure_ascii=True)) > 30000:
                         raise ValueError('Task coverage too large')
                     self.sessions[handle] = (current, client)
@@ -69,8 +79,17 @@ class MCPHost(APIHost):
                     if client.version is None:
                         await client.connect()
                     payload = {'success': True, **await client.list_tools(cursor=cursor), 'protocol_version': client.version}
+                    allowed = _bound_tools(current.domain, client.endpoint)
+                    bound = [i for i, tool in enumerate(payload['tools']) if tool['name'] in allowed]
+                    annotated = {**payload, 'operator_bound_indices': bound,
+                                 'operator_binding_note': 'Zero-based indices of locally bound tools on this page; other listed tools are unbound. Bindings are rechecked on every call.'}
+                    if len(json.dumps(annotated, ensure_ascii=True)) <= 30000:
+                        payload = annotated
                 elif action == 'call':
-                    result = await client.call_tool(name, arguments)
+                    try:
+                        result = await client.call_tool(name, arguments)
+                    except _ToolNotBound:
+                        return {'success': False, 'error': 'mcp_tool_not_authorized_locally', 'message': 'The operator has not bound this tool for this endpoint; no tool call was sent.'}
                     payload = {'success': result.get('isError') is not True, 'result': result}
                 else:
                     return {'success': False, 'error': 'invalid_input'}

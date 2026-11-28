@@ -18,10 +18,23 @@ from poppy_agent.catalog import search_catalog
 from poppy_agent.conversation import CloseOutcomeUnknown, OutcomeUnknown, ProtocolError, RetryLater, Signer, SignedOutConversation, UnsupportedConversation
 
 
+_IDENTITY_VARIABLES = ("POPPY_CLIENT_ID", "POPPY_KEY_PATH", "POPPY_KEY_ID", "POPPY_USER_ID")
+
+
 def identity_configured():
     return os.environ.get("POPPY_SINGLE_USER") == "1" and all(
-        os.environ.get(name) for name in ("POPPY_CLIENT_ID", "POPPY_KEY_PATH", "POPPY_KEY_ID", "POPPY_USER_ID")
+        os.environ.get(name) for name in _IDENTITY_VARIABLES
     )
+
+
+def identity_error(*, catalog=False):
+    missing = [name for name in _IDENTITY_VARIABLES if not os.environ.get(name)]
+    if os.environ.get("POPPY_SINGLE_USER") != "1":
+        missing.insert(0, "POPPY_SINGLE_USER=1")
+    if catalog and not os.environ.get("POPPY_UCP_PROFILE_URL"):
+        missing.append("POPPY_UCP_PROFILE_URL")
+    return {"success": False, "error": "identity_not_configured", "missing_configuration": missing,
+            "message": "Ask the operator to configure these values in the Hermes process running the Poppy tools only if it serves one user. Do not enable single-user mode on a multi-user gateway. A chat client's shell environment may not reach the gateway. Do not provide private keys in chat."}
 
 
 def _pairwise_user_id(path, user_id, issuer):
@@ -84,13 +97,9 @@ class Host:
         return asyncio.run_coroutine_threadsafe(self._catalog(domain, query), self.loop).result()
 
     async def _catalog(self, domain, query):
-        client_id = os.environ.get("POPPY_CLIENT_ID")
-        key_path = os.environ.get("POPPY_KEY_PATH")
-        key_id = os.environ.get("POPPY_KEY_ID")
-        user_id = os.environ.get("POPPY_USER_ID")
         profile_url = os.environ.get("POPPY_UCP_PROFILE_URL")
-        if os.environ.get("POPPY_SINGLE_USER") != "1" or not all((client_id, key_path, key_id, user_id, profile_url)):
-            return {"success": False, "error": "identity_not_configured"}
+        if not identity_configured() or not profile_url:
+            return identity_error(catalog=True)
         if len(self.catalog_tasks) >= 4:
             return {"success": False, "error": "catalog_busy"}
         task = asyncio.current_task()
@@ -146,12 +155,8 @@ class Host:
                 del self.session_locks[session]
 
     async def _call_locked(self, action, *, domain=None, text=None, session=None):
-        client_id = os.environ.get("POPPY_CLIENT_ID")
-        key_path = os.environ.get("POPPY_KEY_PATH")
-        key_id = os.environ.get("POPPY_KEY_ID")
-        user_id = os.environ.get("POPPY_USER_ID")
         if not identity_configured():
-            return {"success": False, "error": "identity_not_configured"}
+            return identity_error()
         conversation = None
         reply_received = False
         previous_cursor = None
@@ -162,7 +167,13 @@ class Host:
                 conversation = SignedOutConversation(domain, client_id=client_id, pairwise_user_id=pairwise,
                                                      signer=signer, tenant_id="hermes",
                                                      authorize_destination=authorize_destination)
-                await conversation.__aenter__()
+                try:
+                    await conversation.__aenter__()
+                except DiscoveryError as exc:
+                    if exc.code != "url_not_authorized":
+                        raise
+                    return {"success": False, "error": "conversation_failed", "reason": "destination_not_authorized",
+                            "message": "Conversation startup was blocked before sending the message. Ask the operator to verify the advertised destination and its conversation destination policy; do not add unverified hosts."}
                 handle = secrets.token_urlsafe(24)
                 self.sessions[handle] = conversation
                 self.starting.discard(asyncio.current_task())
