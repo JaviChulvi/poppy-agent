@@ -29,6 +29,39 @@ def _pairwise_user_id(path, user_id, issuer):
         return db.execute("SELECT value FROM pairwise_ids WHERE user_id = ? AND issuer = ?", (user_id, issuer)).fetchone()[0]
 
 
+def _identity(domain, *, destinations_env="POPPY_CONVERSATION_DESTINATIONS"):
+    client_id = os.environ.get("POPPY_CLIENT_ID")
+    key_path = os.environ.get("POPPY_KEY_PATH")
+    key_id = os.environ.get("POPPY_KEY_ID")
+    user_id = os.environ.get("POPPY_USER_ID")
+    if os.environ.get("POPPY_SINGLE_USER") != "1" or not all((client_id, key_path, key_id, user_id)):
+        raise ValueError("Identity not configured")
+    signer = Signer(load_pem_private_key(Path(key_path).read_bytes(), password=None), key_id)
+    root = Path(os.environ.get("POPPY_STATE_DIR", str(Path.home() / ".local/state/poppy-agent")))
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    root_stat = root.lstat()
+    if not stat.S_ISDIR(root_stat.st_mode) or root_stat.st_uid != os.getuid() or root_stat.st_mode & 0o077:
+        raise ValueError("State directory is not private")
+    db = root / "pairwise.sqlite3"
+    descriptor = os.open(db, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise ValueError("State database is not private")
+    finally:
+        os.close(descriptor)
+    async def pairwise(issuer):
+        return await asyncio.to_thread(_pairwise_user_id, db, user_id, issuer)
+    allowed_hosts = set()
+    for entry in os.environ.get(destinations_env, "").split(","):
+        company, separator, destination = entry.strip().lower().partition("=")
+        if separator and company.rstrip(".") == domain.lower().rstrip(".") and destination:
+            allowed_hosts.add(destination.rstrip("."))
+    def authorize_destination(url):
+        return urlsplit(url).hostname.lower().rstrip(".") in allowed_hosts
+    return client_id, signer, pairwise, authorize_destination if allowed_hosts else None
+
+
 class Host:
     """Own live sessions on one loop; opaque handles expire when Hermes restarts."""
     def __init__(self):
@@ -75,32 +108,10 @@ class Host:
         handle = session
         try:
             if action == "start":
-                signer = Signer(load_pem_private_key(Path(key_path).read_bytes(), password=None), key_id)
-                root = Path(os.environ.get("POPPY_STATE_DIR", str(Path.home() / ".local/state/poppy-agent")))
-                root.mkdir(mode=0o700, parents=True, exist_ok=True)
-                root_stat = root.lstat()
-                if not stat.S_ISDIR(root_stat.st_mode) or root_stat.st_uid != os.getuid() or root_stat.st_mode & 0o077:
-                    raise ValueError("State directory is not private")
-                db = root / "pairwise.sqlite3"
-                descriptor = os.open(db, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
-                try:
-                    info = os.fstat(descriptor)
-                    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-                        raise ValueError("State database is not private")
-                finally:
-                    os.close(descriptor)
-                async def pairwise(issuer):
-                    return await asyncio.to_thread(_pairwise_user_id, db, user_id, issuer)
-                allowed_hosts = set()
-                for entry in os.environ.get("POPPY_CONVERSATION_DESTINATIONS", "").split(","):
-                    company, separator, destination = entry.strip().lower().partition("=")
-                    if separator and company.rstrip(".") == domain.lower().rstrip(".") and destination:
-                        allowed_hosts.add(destination.rstrip("."))
-                def authorize_destination(url):
-                    return urlsplit(url).hostname.lower().rstrip(".") in allowed_hosts
+                client_id, signer, pairwise, authorize_destination = _identity(domain)
                 conversation = SignedOutConversation(domain, client_id=client_id, pairwise_user_id=pairwise,
                                                      signer=signer, tenant_id="hermes",
-                                                     authorize_destination=authorize_destination if allowed_hosts else None)
+                                                     authorize_destination=authorize_destination)
                 await conversation.__aenter__()
                 handle = secrets.token_urlsafe(24)
                 self.sessions[handle] = conversation
