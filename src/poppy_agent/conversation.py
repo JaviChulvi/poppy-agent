@@ -21,7 +21,7 @@ from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 _ID = re.compile(r"^[A-Za-z0-9_-]{1,256}$")
 _POST_REJECTIONS = {
     (400, "invalid_session"), (400, "session_ended"),
-    (400, "version_unsupported"), (400, "invalid_request"),
+    (400, "version_unsupported"), (400, "invalid_request"), (400, "coverage_required"),
     (403, "extension_required"), (404, "conversation_not_found"),
     (409, "conversation_closed"), (409, "direct_conversation_open"),
     (409, "request_id_conflict"), (409, "version_mismatch"),
@@ -161,6 +161,9 @@ class SignedOutConversation:
         self.http = _safe_client()
         try:
             await self._select_company(company)
+            self.company = company
+            self._coverage_sid = self._coverage_approved_sid = self._coverage_unavailable_sid = None
+            self._coverage_data = None
             self.issuer = company.identifier
             self.version = "1.0"
             self.selected_version = company.protocol_version
@@ -196,9 +199,71 @@ class SignedOutConversation:
         if not company.protocol_version.startswith("1."):
             raise UnsupportedConversation("Signed-out conversations require Poppy 1.x")
         self.endpoint = endpoint
+        self.company_host = company_host
 
     async def __aexit__(self, *_):
         await self.http.aclose()
+
+    @property
+    def coverage(self):
+        return self._coverage_data if self._coverage_sid == self.sid else None
+
+    async def task_coverage(self):
+        """Fetch task coverage for this conversation's current Session."""
+        async with self._lock:
+            return await self._load_coverage()
+
+    async def _load_coverage(self):
+        from .session import SignedOutSession, _validate_task_coverage
+        tasks = self.company.document.get('tasks')
+        self._coverage_approved_sid = None
+        if tasks is None:
+            self._coverage_sid, self._coverage_data = self.sid, None
+            return None
+        if not isinstance(tasks, dict) or not isinstance(tasks.get('endpoint'), str):
+            raise ProtocolError('Invalid task coverage')
+        endpoint = str(httpx.URL(tasks['endpoint']))
+        try:
+            result = await SignedOutSession._request_locked(self, 'GET', endpoint, lambda url: url == endpoint, False)
+        except ProtocolError as exc:
+            if (exc.status_code, exc.code) not in ((400, 'session_ended'), (400, 'version_unsupported')):
+                raise
+            if exc.code == 'version_unsupported':
+                from . import discover_async
+                company = await discover_async(self.domain)
+                if company.identifier != self.issuer or company.protocol_version == self.selected_version:
+                    raise
+                await self._select_company(company)
+                self.company, self.selected_version = company, company.protocol_version
+            self.sid = secrets.token_urlsafe(24)
+            self._coverage_sid = self._coverage_approved_sid = None
+            tasks = self.company.document.get('tasks')
+            if tasks is None:
+                self._coverage_sid, self._coverage_data = self.sid, None
+                return None
+            if not isinstance(tasks, dict) or not isinstance(tasks.get('endpoint'), str):
+                raise ProtocolError('Invalid task coverage')
+            endpoint = str(httpx.URL(tasks['endpoint']))
+            result = await SignedOutSession._request_locked(self, 'GET', endpoint, lambda url: url == endpoint, False)
+        if result.status_code != 200 or not isinstance(result.data, dict):
+            raise ProtocolError('Task coverage request failed', status_code=result.status_code)
+        self._coverage_data = _validate_task_coverage(result.data, self.company)
+        self._coverage_sid = self.sid
+        return self._coverage_data
+
+    def approve_task_coverage(self, authorize, *, task=None):
+        """Record a trusted host decision about this Session's exclusions."""
+        if self._coverage_sid != self.sid or not callable(authorize) or authorize(self._coverage_data) is not True:
+            raise ValueError('Task coverage was not approved for this session')
+        self._coverage_approved_sid = self.sid
+        self._coverage_approved_task = task
+
+    async def _ensure_coverage(self, task=None):
+        if self._coverage_sid != self.sid:
+            await self._load_coverage()
+        if (self._coverage_data and self._coverage_data.get('excluded_tasks')
+                and (self._coverage_approved_sid != self.sid or (task is not None and task != self._coverage_approved_task))):
+            raise ProtocolError('Task coverage requires host review', status_code=400, code='coverage_required')
 
     async def _request(self, method, path, *, params, body=None):
         try:
@@ -216,10 +281,18 @@ class SignedOutConversation:
                     if error is exc:
                         raise
                     raise exc from error
+                self.company = company
                 self.selected_version = company.protocol_version
             elif (exc.status_code, exc.code) != (400, "session_ended"):
                 raise
         self.sid = secrets.token_urlsafe(24)
+        self._coverage_sid = self._coverage_approved_sid = None
+        try:
+            await self._ensure_coverage()
+        except RetryLater:
+            raise
+        except Exception as exc:
+            raise ProtocolError("Recheck task coverage for the new session", status_code=400, code="coverage_required") from exc
         return await self._request_once(method, path, params=params, body=body)
 
     async def _request_once(self, method, path, *, params, body=None):
@@ -400,6 +473,7 @@ class SignedOutConversation:
             if request_cursor:
                 params["cursor"] = request_cursor
             path = "/" + self.conversation_id + "/messages" if self.conversation_id else ""
+            await self._ensure_coverage(text)
             try:
                 response = await self._request("POST", path, params=params, body=body)
             except BaseException as exc:
@@ -449,6 +523,7 @@ class SignedOutConversation:
             if not isinstance(request_id, str) or not _ID.fullmatch(request_id):
                 raise ValueError("Invalid request ID")
             path = "/" + self.conversation_id + "/handoff" + ("/cancel" if action == "cancel" else "")
+            await self._ensure_coverage()
             try:
                 response = await self._request("POST", path, params={}, body={"id": request_id})
             except BaseException as exc:
@@ -479,6 +554,7 @@ class SignedOutConversation:
             request_id = request_id or secrets.token_urlsafe(24)
             if not isinstance(request_id, str) or not _ID.fullmatch(request_id):
                 raise ValueError("Invalid request ID")
+            await self._ensure_coverage()
             try:
                 response = await self._request("POST", "/" + self.conversation_id + "/close",
                                                params={}, body={"id": request_id})
@@ -508,6 +584,7 @@ class SignedOutConversation:
             if self.cursor:
                 params["cursor"] = self.cursor
             recovered = False
+            await self._ensure_coverage()
             try:
                 page = await self._request("GET", "/" + self.conversation_id + "/events", params=params)
             except ProtocolError as exc:

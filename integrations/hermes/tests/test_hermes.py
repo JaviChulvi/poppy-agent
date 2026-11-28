@@ -740,3 +740,99 @@ def test_configured_start_discovers_once_through_sdk(monkeypatch, tmp_path, kind
     finally:
         host.loop.call_soon_threadsafe(host.loop.stop)
         host.thread.join()
+
+
+def test_conversation_coverage_requires_review_before_execute(monkeypatch):
+    import poppy_hermes.host as hermes
+    from poppy_agent.conversation import ProtocolError
+    monkeypatch.setattr(hermes, 'identity_configured', lambda: True)
+    monkeypatch.setattr(hermes, '_identity', lambda domain: ('client', 'signer', 'user', None))
+    calls = []
+    class Conversation:
+        coverage = {'excluded_tasks': [{'task': 'Close account'}]}
+        uncertain_message_id = None
+        cursor = None
+        approved = False
+        def __init__(self, *args, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): pass
+        def approve_task_coverage(self, callback, *, task):
+            assert callback(self.coverage) is True and task == 'Find opening hours'
+            self.approved = True
+        async def send(self, text, wait):
+            if not self.approved:
+                raise ProtocolError('review', status_code=400, code='coverage_required')
+            calls.append(text)
+            class Reply:
+                def model_dump(self, **kwargs): return {}
+            return Reply()
+    monkeypatch.setattr(hermes, 'SignedOutConversation', Conversation)
+    decision = [False]
+    host = hermes.Host()
+    try:
+        pending = host.call('start', domain='example.com', text='Find opening hours')
+        assert pending['error'] == 'coverage_review_required'
+        assert pending['task_coverage']['excluded_tasks'][0]['task'] == 'Close account'
+        assert calls == []
+        assert host.call('execute', session=pending['session'])['error'] == 'coverage_authorization_unavailable'
+        host.authorize_coverage = lambda task, coverage: decision[0] and task == 'Find opening hours'
+        assert host.call('execute', session=pending['session'])['error'] == 'coverage_not_authorized'
+        assert calls == []
+        decision[0] = True
+        result = host.call('execute', session=pending['session'])
+        assert result['success'] and calls == ['Find opening hours']
+        assert host.call('execute', session=pending['session'])['error'] == 'no_pending_coverage'
+    finally:
+        host.loop.call_soon_threadsafe(host.loop.stop)
+        host.thread.join()
+
+
+@pytest.mark.parametrize(('name', 'version', 'auth', 'grants', 'expected'), [
+    ('Holla', '1.0', {'disabled': True}, None, (None, None, True)),
+    ('Stacktree', '1.0', {}, ['refresh_token', 'authorization_code', 'urn:ietf:params:oauth:grant-type:device_code'], (True, True, True)),
+    ('Himalayas', '1.0', {}, ['refresh_token', 'authorization_code'], (True, False, True)),
+    ('Unknown', '1.0', {}, None, (None, None, True)),
+    ('Legacy', '0.4', {}, ['refresh_token', 'authorization_code'], (True, False, False)),
+])
+def test_discovery_reports_sign_in_capabilities_without_urls(monkeypatch, name, version, auth, grants, expected):
+    import json
+    from types import SimpleNamespace
+    import poppy_hermes as module
+    class Context:
+        def __init__(self): self.tools = {}
+        def register_tool(self, **kwargs): self.tools[kwargs['name']] = kwargs
+    ctx = Context()
+    module.register(ctx)
+    metadata = None if grants is None else {'issuer': 'https://issuer.example', 'grant_types_supported': grants,
+                                             'authorization_endpoint': 'https://issuer.example/secret-url'}
+    result = SimpleNamespace(organization={'name': name, 'domain': 'example.com'}, source_url='https://example.com/.well-known/poppy.json',
+        protocol_version=version, interfaces={'web': {}}, document={'auth': auth},
+        identifier='https://issuer.example', issuer_metadata=metadata)
+    monkeypatch.setattr(module, 'discover', lambda domain: result)
+    raw = ctx.tools['poppy_discover']['handler']({'domain': 'example.com'})
+    data = json.loads(raw)['sign_in']
+    assert (data['direct']['advertised'], data['device']['advertised'], data['poppy_1x']) == expected
+    assert data['sign_in_disabled'] is (name == 'Holla')
+    if name == 'Holla':
+        assert data['direct']['enabled'] is False and data['device']['enabled'] is False
+    else:
+        assert data['direct']['enabled'] == data['direct']['advertised']
+        assert data['device']['enabled'] == data['device']['advertised']
+    assert data['direct']['sdk_flow_implemented'] and data['device']['sdk_flow_implemented']
+    assert not data['direct']['hermes_operator_flow_implemented'] and data['device']['hermes_operator_flow_implemented']
+    assert data['account_authorization'] == 'not_checked'
+    assert 'issuer.example' not in raw and 'secret-url' not in raw
+
+
+def test_sign_in_capabilities_ignore_unverified_issuer_and_preserve_disabled():
+    from types import SimpleNamespace
+    from poppy_hermes import _sign_in_capabilities
+    company = SimpleNamespace(protocol_version='1.0', document={'auth': {}}, identifier='https://company.example',
+                              issuer_metadata={'issuer': 'https://other.example', 'grant_types_supported': ['authorization_code']})
+    value = _sign_in_capabilities(company)
+    assert value['issuer_metadata_verified'] is False and value['direct']['advertised'] is None
+    company.document['auth']['disabled'] = True
+    company.issuer_metadata['issuer'] = company.identifier
+    value = _sign_in_capabilities(company)
+    assert value['direct']['advertised'] is True and value['direct']['enabled'] is False
+    assert value['device']['advertised'] is False and value['device']['enabled'] is False

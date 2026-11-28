@@ -26,6 +26,49 @@ class SessionResponse:
     resource_metadata: str | None = None
 
 
+def _validate_task_coverage(data, company):
+    index = data.get('skill_index')
+    if index is not None:
+        if not isinstance(index, dict) or index.get('$schema') != 'https://schemas.agentskills.io/discovery/0.2.0/schema.json':
+            data.pop('skill_index', None)
+        elif isinstance(index.get('skills'), list):
+            index['skills'] = [entry for entry in index['skills'] if isinstance(entry, dict) and entry.get('type') == 'skill-md']
+        else:
+            data.pop('skill_index', None)
+    excluded = data.get('excluded_tasks', [])
+    if not isinstance(excluded, list):
+        raise ProtocolError('Invalid task coverage')
+    apis = {(a['type'], a['url']) for a in company.document.get('apis', [])
+            if isinstance(a, dict) and isinstance(a.get('type'), str) and isinstance(a.get('url'), str)}
+    for item in excluded:
+        if not isinstance(item, dict) or not isinstance(item.get('task'), str):
+            raise ProtocolError('Invalid task coverage')
+        alternative = item.get('alternative')
+        if alternative is not None:
+            if not isinstance(alternative, dict):
+                raise ProtocolError('Invalid task alternative')
+            refs = alternative.get('references', [])
+            if not isinstance(refs, list):
+                raise ProtocolError('Invalid task alternative')
+            valid = []
+            for ref in refs:
+                if not isinstance(ref, dict) or not isinstance(ref.get('type'), str) or not isinstance(ref.get('url'), str):
+                    continue
+                kind, url = ref['type'], ref['url']
+                try:
+                    parsed = urlsplit(url)
+                    web = (kind == 'web' and parsed.scheme == 'https' and parsed.hostname
+                           and parsed.username is None and parsed.password is None and parsed.port in (None, 443))
+                except ValueError:
+                    continue
+                api = (kind in ('openapi', 'mcp') and (kind, url) in apis and
+                       isinstance(ref.get('operation_id' if kind == 'openapi' else 'tool'), str))
+                if web or api:
+                    valid.append(ref)
+            alternative['references'] = valid
+    return data
+
+
 class SignedOutSession:
     """A host-owned identity and one session; company responses are untrusted data."""
 
@@ -87,7 +130,7 @@ class SignedOutSession:
                     raise ProtocolError('Task coverage unavailable', code='coverage_unavailable') from exc
                 raise
 
-    async def _request_locked(self, method, url, authorize_url, recover, mcp_body, mcp_headers, mcp_cleanup, mcp_on_headers, tokens):
+    async def _request_locked(self, method, url, authorize_url, recover, mcp_body=None, mcp_headers=None, mcp_cleanup=False, mcp_on_headers=None, tokens=None, *, body=None):
         await _assert_safe_url(url)
         await _authorize_url(url, authorize_url)
         host = urlsplit(url).hostname.lower().rstrip('.')
@@ -115,7 +158,7 @@ class SignedOutSession:
         response_started = False
         async def fetch():
             nonlocal response_started
-            async with self.http.stream(method, url, headers=headers, json=mcp_body,
+            async with self.http.stream(method, url, headers=headers, json=body if body is not None else mcp_body,
                                         follow_redirects=False, timeout=20) as response:
                 response_started = True
                 if (tokens and tokens.token_type.lower() == 'dpop' and response.status_code == 401
@@ -195,6 +238,8 @@ class SignedOutSession:
                     raise ProtocolError('MCP stream ended without a response')
                 if 300 <= response.status_code < 400:
                     raise ProtocolError('Redirect refused', status_code=response.status_code)
+                if body is not None and response.status_code == 204 and method == 'POST':
+                    return SessionResponse(response.status_code, None)
                 if mcp_cleanup and response.status_code in (200, 204, 405):
                     return SessionResponse(response.status_code, None, dict(response.headers))
                 if response.status_code == 202 and mcp_body is not None and 'id' not in mcp_body:
@@ -290,45 +335,6 @@ class SignedOutSession:
             result = await self._request('GET', endpoint, authorize_url=lambda url: url == endpoint, coverage=True, recover=False)
         if result.status_code != 200 or not isinstance(result.data, dict):
             raise ProtocolError('Task coverage request failed', status_code=result.status_code)
-        data = result.data
-        index = data.get('skill_index')
-        if index is not None:
-            if not isinstance(index, dict) or index.get('$schema') != 'https://schemas.agentskills.io/discovery/0.2.0/schema.json':
-                data.pop('skill_index', None)
-            elif isinstance(index.get('skills'), list):
-                index['skills'] = [entry for entry in index['skills'] if isinstance(entry, dict) and entry.get('type') == 'skill-md']
-            else:
-                data.pop('skill_index', None)
-        excluded = data.get('excluded_tasks', [])
-        if not isinstance(excluded, list):
-            raise ProtocolError('Invalid task coverage')
-        apis = {(a['type'], a['url']) for a in self.company.document.get('apis', [])
-                if isinstance(a, dict) and isinstance(a.get('type'), str) and isinstance(a.get('url'), str)}
-        for item in excluded:
-            if not isinstance(item, dict) or not isinstance(item.get('task'), str):
-                raise ProtocolError('Invalid task coverage')
-            alternative = item.get('alternative')
-            if alternative is not None:
-                if not isinstance(alternative, dict):
-                    raise ProtocolError('Invalid task alternative')
-                refs = alternative.get('references', [])
-                if not isinstance(refs, list):
-                    raise ProtocolError('Invalid task alternative')
-                valid = []
-                for ref in refs:
-                    if not isinstance(ref, dict) or not isinstance(ref.get('type'), str) or not isinstance(ref.get('url'), str):
-                        continue
-                    kind, url = ref['type'], ref['url']
-                    try:
-                        parsed = urlsplit(url)
-                        web = (kind == 'web' and parsed.scheme == 'https' and parsed.hostname
-                               and parsed.username is None and parsed.password is None and parsed.port in (None, 443))
-                    except ValueError:
-                        continue
-                    api = (kind in ('openapi', 'mcp') and (kind, url) in apis and
-                           isinstance(ref.get('operation_id' if kind == 'openapi' else 'tool'), str))
-                    if web or api:
-                        valid.append(ref)
-                alternative['references'] = valid
+        data = _validate_task_coverage(result.data, self.company)
         self._coverage_sid = self.sid
         return data
