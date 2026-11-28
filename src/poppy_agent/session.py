@@ -79,7 +79,7 @@ class SignedOutSession:
                     raise ProtocolError('Task coverage unavailable', code='coverage_unavailable') from exc
                 raise
 
-    async def _request_locked(self, method, url, authorize_url, recover):
+    async def _request_locked(self, method, url, authorize_url, recover, *, body=None):
         await _assert_safe_url(url)
         await _authorize_url(url, authorize_url)
         host = urlsplit(url).hostname.lower().rstrip('.')
@@ -100,7 +100,7 @@ class SignedOutSession:
         response_started = False
         async def fetch():
             nonlocal response_started
-            async with self.http.stream(method, url, headers=headers,
+            async with self.http.stream(method, url, headers=headers, json=body,
                                         follow_redirects=False, timeout=20) as response:
                 response_started = True
                 if response.status_code == 429:
@@ -117,6 +117,8 @@ class SignedOutSession:
                         raise ProtocolError('Response too large')
                 if 300 <= response.status_code < 400:
                     raise ProtocolError('Redirect refused', status_code=response.status_code)
+                if response.status_code == 204 and method == 'POST':
+                    return SessionResponse(response.status_code, None)
                 try:
                     data = json.loads(content)
                 except (ValueError, UnicodeDecodeError) as exc:

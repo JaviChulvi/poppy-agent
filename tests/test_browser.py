@@ -1,0 +1,132 @@
+import asyncio
+import base64
+import json
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from cryptography.hazmat.primitives.asymmetric import ec
+
+from poppy_agent.browser import BrowserJoinError, join_browser
+from poppy_agent.conversation import ProtocolError, Signer
+from poppy_agent.session import SignedOutSession
+import poppy_agent.browser as browser_module
+import poppy_agent.session as session_module
+
+
+class Page:
+    def __init__(self, url):
+        self.url, self.submitted, self.closed = url, False, False
+    async def read_code(self):
+        return 'browser-only-secret'
+    async def submit(self):
+        self.submitted = True
+    async def aclose(self):
+        self.closed = True
+
+
+class Browser:
+    def __init__(self, redirect=False):
+        self.redirect = redirect
+        self.page = None
+        self.discarded = False
+    async def discard(self):
+        self.discarded = True
+    async def open_join(self, endpoint):
+        self.page = Page('https://attacker.example/' if self.redirect else endpoint)
+        return self.page
+
+
+def install(monkeypatch, *, web=None, status=204):
+    company = SimpleNamespace(protocol_version='1.0', organization={'domain': 'example.com'},
+        source_url='https://example.com/.well-known/poppy.json', identifier='https://example.com',
+        document={'web': web or {'browser_session_endpoint': 'https://example.com/join'}})
+    async def discover(_): return company
+    async def safe(_): pass
+    sent = []
+    def handle(req):
+        sent.append(req)
+        return httpx.Response(status, json={'error': 'invalid_request'} if status != 204 else None)
+    monkeypatch.setattr(session_module, 'discover_async', discover)
+    monkeypatch.setattr(session_module, '_assert_safe_url', safe)
+    monkeypatch.setattr(browser_module, '_assert_safe_url', safe)
+    monkeypatch.setattr(session_module, '_rate_limited', lambda *args: 0)
+    monkeypatch.setattr(session_module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handle)))
+    return sent
+
+
+def make_session(**kw):
+    return SignedOutSession('example.com', client_id='https://agent.example/client', pairwise_user_id='user',
+                            signer=Signer(ec.generate_private_key(ec.SECP256R1()), 'key'), **kw)
+
+
+def test_join_authorizes_only_browser_code_then_submits(monkeypatch):
+    requests = install(monkeypatch)
+    browser = Browser()
+    async def run():
+        async with make_session() as session:
+            await session.task_coverage()
+            assert await join_browser(session, browser) is None
+    asyncio.run(run())
+    assert browser.page.submitted and browser.page.closed
+    req, = requests
+    assert req.method == 'POST' and str(req.url) == 'https://example.com/join/authorize'
+    assert json.loads(req.content) == {'code': 'browser-only-secret'}
+    assert req.headers['Poppy-Version'] == '1.0'
+    assert 'authorization' not in req.headers
+    payload = req.headers['Poppy-Session'].split('.')[1]
+    claims = json.loads(base64.urlsafe_b64decode(payload + '=' * (-len(payload) % 4)))
+    assert claims['htu'] == 'https://example.com/join/authorize' and claims['htm'] == 'POST' and 'ath' not in claims
+
+
+def test_redirect_or_failed_authorization_never_submits(monkeypatch):
+    requests = install(monkeypatch, status=400)
+    async def run():
+        async with make_session() as session:
+            await session.task_coverage()
+            redirected = Browser(redirect=True)
+            with pytest.raises(BrowserJoinError): await join_browser(session, redirected)
+            assert not redirected.page.submitted and redirected.page.closed and redirected.discarded and not requests
+            browser = Browser()
+            with pytest.raises(BrowserJoinError): await join_browser(session, browser)
+            assert not browser.page.submitted and browser.page.closed and browser.discarded
+    asyncio.run(run())
+
+
+def test_coverage_and_cross_host_approval_required(monkeypatch):
+    requests = install(monkeypatch, web={'browser_session_endpoint': 'https://other.example/join'})
+    async def run():
+        async with make_session() as session:
+            with pytest.raises(ProtocolError, match='coverage'): await join_browser(session, Browser())
+            await session.task_coverage()
+            with pytest.raises(BrowserJoinError): await join_browser(session, Browser())
+    asyncio.run(run())
+    assert not requests
+
+
+def test_adapter_errors_are_sanitized_and_context_discarded(monkeypatch):
+    install(monkeypatch)
+    class FailingBrowser(Browser):
+        async def open_join(self, endpoint):
+            raise BrowserJoinError('sensitive-browser-code')
+    browser = FailingBrowser()
+    async def run():
+        async with make_session() as session:
+            await session.task_coverage()
+            with pytest.raises(BrowserJoinError) as exc:
+                await join_browser(session, browser)
+            assert 'sensitive-browser-code' not in str(exc.value)
+            assert browser.discarded
+    asyncio.run(run())
+
+
+def test_join_endpoint_at_origin_is_normalized(monkeypatch):
+    requests = install(monkeypatch, web={'browser_session_endpoint': 'https://example.com'})
+    browser = Browser()
+    async def run():
+        async with make_session() as session:
+            await session.task_coverage()
+            await join_browser(session, browser)
+    asyncio.run(run())
+    assert browser.page.url == 'https://example.com/'
+    assert str(requests[0].url) == 'https://example.com/authorize'
