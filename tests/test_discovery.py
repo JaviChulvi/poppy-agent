@@ -304,6 +304,7 @@ def test_verified_issuer_and_authorized_metadata(monkeypatch):
     monkeypatch.setattr("poppy_agent._safe_client", client_for(handler))
     result = discover("example.com", authorize_url=lambda url: seen.append(url) or True)
     assert result.identifier == "https://auth.example/tenant"
+    assert result.issuer_metadata["issuer"] == result.identifier
     assert seen[-1] == "https://auth.example/.well-known/oauth-authorization-server/tenant"
 
 

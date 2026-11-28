@@ -77,3 +77,9 @@ python -m pytest -q
 ```
 
 This is an independent community project, not an official Poppy implementation. The project is licensed under Apache 2.0. See [release preparation](https://github.com/JaviChulvi/poppy-agent/blob/main/RELEASE.md) for the publication checklist.
+
+## Device sign-in (host API)
+
+`poppy_agent.oauth.DeviceSignIn` provides a host-controlled device grant for a company returned by `discover_async`. Construct it with the discovered company, the published client metadata URL and a `Signer`, then call `await start(scopes)` and show its organization, domain, verification URI and user code to the user. Call `await poll()` after `flow.poll_after` seconds; `OAuthError.code` reports `poll_too_early`, `authorization_pending`, `slow_down`, `access_denied` or `expired_token`. A successful poll returns host-owned `Tokens`. Close the flow with `await aclose()`.
+
+Keep tokens, the device code, client key and DPoP key out of model context and logs. Persist the refresh token, its issuer and client identity, granted scopes and DPoP private key together in secure host storage; the SDK does not provide a credential store. `refresh(tokens)` retains a rotated refresh token and its original DPoP key, and `revoke(tokens)` revokes it. The returned access token is not automatically attached to SDK conversations or task requests. A signed-in resource request must select the correct resource token and include both an access-token-bound Session JWT and, for a DPoP token, a DPoP proof with `ath`; `tokens.dpop(method, url, nonce)` creates the latter. Direct sign-in and PAR are not implemented.

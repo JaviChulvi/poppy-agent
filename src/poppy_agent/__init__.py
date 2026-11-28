@@ -75,6 +75,7 @@ class DiscoveryResult:
     document: dict[str, Any]
     document_source_url: str | None = None
     identifier: str | None = None
+    issuer_metadata: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -368,6 +369,7 @@ async def discover_async(domain: str, *, authorize_url: Callable[[str], bool] | 
         metadata, _ = await _fetch(client, resource + "/.well-known/oauth-protected-resource", authorize_url, optional=True)
         auth = document.get("auth", {})
         issuer = auth.get("issuer")
+        issuer_metadata = None
         if metadata is None:
             if issuer is not None:
                 raise DiscoveryError("invalid_metadata", "Issuer is not verified")
@@ -431,7 +433,7 @@ async def discover_async(domain: str, *, authorize_url: Callable[[str], bool] | 
                 raise DiscoveryError("invalid_document", "Sign-in requires an enabled issuer")
         return DiscoveryResult(domain, source, document["protocol_version"], document["organization"],
                                {key: document[key] for key in ("agent", "apis", "web") if key in document}, document,
-                               selected_url or source, issuer or resource)
+                               selected_url or source, issuer or resource, issuer_metadata)
 
 
 def discover(domain: str, *, authorize_url: Callable[[str], bool] | None = None, user_agent: str | None = None) -> DiscoveryResult:
