@@ -95,7 +95,8 @@ def test_forget_requires_confirmation_and_never_discovers(monkeypatch, tmp_path,
     assert 'remote revocation was not confirmed' in capsys.readouterr().out
 
 
-def test_read_requires_operator_consent_and_refreshes_legacy_token(monkeypatch, tmp_path, capsys):
+@pytest.mark.parametrize('required_scopes', [['sites:read'], []])
+def test_read_requires_operator_consent_and_refreshes_legacy_token(monkeypatch, tmp_path, capsys, required_scopes):
     monkeypatch.setenv('POPPY_STATE_DIR', str(tmp_path))
     monkeypatch.setenv('POPPY_USER_ID', 'user')
     monkeypatch.setenv('POPPY_CLIENT_ID', 'client')
@@ -108,7 +109,7 @@ def test_read_requires_operator_consent_and_refreshes_legacy_token(monkeypatch, 
         async def refresh(self, token, *, scopes, resource):
             seen.append(('refresh', scopes, resource))
             token.refresh_status = 'replaced'
-            return Tokens('new-secret', 'Bearer', 'rotated-secret', frozenset(scopes), None,
+            return Tokens('new-secret', 'Bearer', 'rotated-secret', frozenset(scopes or token.grant_scopes), None,
                           expires_in=60, grant_scopes=token.grant_scopes, issuer='issuer', client_id='client', resource=resource, user_id=token.user_id)
         async def aclose(self): pass
     class Session:
@@ -119,7 +120,7 @@ def test_read_requires_operator_consent_and_refreshes_legacy_token(monkeypatch, 
     class API:
         @classmethod
         async def load(cls, *a, **kw): return cls()
-        def account_operations(self): return [{'operation_id': 'activity', 'scope_options': [['sites:read']]}]
+        def account_operations(self): return [{'operation_id': 'activity', 'scope_options': [required_scopes]}]
         async def resource_for(self, *a, **kw): return 'https://api.example/service'
         async def signed_in_get(self, operation, token, parameters, *, authorize_account, **kw):
             seen.append(('read', operation, parameters, token.resource))
@@ -140,9 +141,9 @@ def test_read_requires_operator_consent_and_refreshes_legacy_token(monkeypatch, 
     saved = auth._read(path)
     assert saved['refresh_token'] == 'rotated-secret' and saved['resource'] == 'https://api.example/service'
     assert saved['access_expires_at'] is not None and saved['user_id'] == 'pairwise-user'
-    assert seen == [('refresh', ['sites:read'], 'https://api.example/service'), ('read', 'activity', {'id': 'page'}, 'https://api.example/service')]
+    assert seen == [('refresh', required_scopes or None, 'https://api.example/service'), ('read', 'activity', {'id': 'page'}, 'https://api.example/service')]
     output = capsys.readouterr().out
-    assert 'new-secret' not in output and 'rotated-secret' not in output
+    assert 'new-secret' not in output and 'rotated-secret' not in output and 'sites:read' in output
 
 
 def test_read_cancellation_does_not_refresh_or_send(monkeypatch, tmp_path):

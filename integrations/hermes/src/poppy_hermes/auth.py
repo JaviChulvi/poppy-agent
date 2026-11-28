@@ -157,12 +157,12 @@ async def run(action, domain, scopes, *, operation=None, api_index=0):
                     if selected is None:
                         raise ValueError('Account operation is not supported')
                     token = _unpack(stored)
-                    selected_scopes = next((option for option in selected['scope_options'] if option and set(option) <= token.grant_scopes), None)
+                    selected_scopes = next((option for option in selected['scope_options'] if set(option) <= token.grant_scopes), None)
                     if selected_scopes is None:
                         raise ValueError('Account grant does not cover this operation')
                     resource = await api.resource_for(operation, authorize_destination=api_authorize)
                     details = json.dumps({'company': company.organization, 'coverage': coverage, 'operation': selected,
-                                          'resource': resource, 'scopes': selected_scopes}, ensure_ascii=True)
+                                          'resource': resource, 'scopes': selected_scopes or sorted(token.grant_scopes)}, ensure_ascii=True)
                     if len(details) > 30000:
                         raise ValueError('Consent details are too large')
                     print('Review company, task coverage, operation, resource and scopes:', details)
@@ -176,7 +176,7 @@ async def run(action, domain, scopes, *, operation=None, api_index=0):
                     refreshed = False
                     issued_at = time.time()
                     try:
-                        token = await flow.refresh(token, scopes=selected_scopes, resource=resource)
+                        token = await flow.refresh(token, scopes=selected_scopes or None, resource=resource)
                         refreshed = True
                     finally:
                         saved = _pack(token, domain, issued_at=issued_at if refreshed else None)
