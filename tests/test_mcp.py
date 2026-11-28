@@ -301,3 +301,13 @@ def test_sse_single_large_chunk_scans_forward_once(monkeypatch, separator):
             assert result.data['result'] == {}
             assert counter.inspected <= len(payload)
     asyncio.run(run())
+
+
+def test_local_release_forgets_state_without_network():
+    endpoint = 'https://example.com/mcp'
+    session = SimpleNamespace(company=SimpleNamespace(document={'apis': [{'type': 'mcp', 'url': endpoint}]}), sid='sid')
+    client = MCPClient(session, endpoint, authorize_tool=lambda *args: False)
+    client.version, client.mcp_session, client._ready = '2025-11-25', 'remote-id', True
+    client.tools['read'] = {'name': 'read'}
+    asyncio.run(client.release_local())
+    assert client.version is None and client.mcp_session is None and not client._ready and not client.tools

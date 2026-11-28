@@ -57,6 +57,11 @@ class MCPHost(APIHost):
                     await current.__aexit__(None, None, None)
                     del self.sessions[session]
                     return {'success': True}
+                if action == 'release_local':
+                    await client.release_local()
+                    await current.__aexit__(None, None, None)
+                    del self.sessions[session]
+                    return {'success': True, 'remote_termination': 'unconfirmed'}
                 if action == 'proceed_without_coverage':
                     current.continue_without_task_coverage()
                     return {'success': True, 'coverage_state': 'unavailable'}

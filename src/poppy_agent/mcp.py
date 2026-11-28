@@ -102,6 +102,13 @@ class MCPClient:
         async with self._lock:
             await self._close_locked()
 
+    async def release_local(self):
+        """Forget local MCP state without requesting remote session termination."""
+        async with self._lock:
+            self._ready = False
+            self.version = self.mcp_session = None
+            self.tools.clear()
+
     async def list_tools(self, *, cursor=None):
         """Return one bounded page; caller uses nextCursor to request another."""
         async with self._lock:

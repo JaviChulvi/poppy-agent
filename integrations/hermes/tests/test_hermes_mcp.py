@@ -52,3 +52,26 @@ def test_discard_keeps_session_after_failed_remote_close(monkeypatch):
     assert 'handle' in host.sessions and not current.closed
     assert host.call('discard', session='handle')['success']
     assert 'handle' not in host.sessions and current.closed and client.attempts == 2
+
+
+def test_failed_discard_allows_local_release_without_remote_retry():
+    import poppy_hermes.mcp as module
+    from poppy_agent.conversation import ProtocolError
+    host = module.MCPHost()
+    class Session:
+        closed = False
+        async def __aexit__(self, *args): self.closed = True
+    class Client:
+        attempts = 0
+        released = False
+        async def close(self):
+            self.attempts += 1
+            raise ProtocolError('remote unavailable')
+        async def release_local(self): self.released = True
+    current, client = Session(), Client()
+    host.sessions['handle'] = (current, client)
+    assert not host.call('discard', session='handle')['success']
+    result = host.call('release_local', session='handle')
+    assert result == {'success': True, 'remote_termination': 'unconfirmed'}
+    assert client.attempts == 1 and client.released and current.closed
+    assert 'handle' not in host.sessions
