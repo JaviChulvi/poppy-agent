@@ -399,11 +399,37 @@ def test_hermes_discovery_reports_protocol_and_api_types(monkeypatch):
         interfaces={"agent": {"protocols": [{"type": "ucp", "description": "Product questions"}]}, "apis": [{"type": "mcp", "description": "Catalog"}], "web": {"disabled": True}},
         document={"extensions": {"ucp": [{"version": "1"}]}}))
     data = json.loads(ctx.tools["poppy_discover"]["handler"]({"domain": "example.com"}))
-    assert data["interfaces"] == {"conversation_protocols": ["ucp"], "api_types": ["mcp"], "openapi": [], "web_advertised": True, "web_disabled": True}
+    assert data["interfaces"] == {"conversation_protocols": ["ucp"], "api_types": ["mcp"], "openapi": [], "web_advertised": True, "web_disabled": True, "browser_mode": "disabled", "hermes_browser_join_implemented": False}
     assert data["agent_protocols"][0]["description"] == "Product questions"
     assert data["apis"][0]["description"] == "Catalog"
     assert data["extensions"] == [{"name": "ucp", "versions": ["1"]}]
     assert data["poppy_conversation_supported"] is False
+
+
+@pytest.mark.parametrize('version', ['0.4', '1.0'])
+@pytest.mark.parametrize(('web', 'advertised', 'mode'), [
+    (None, False, 'ordinary_signed_out'),
+    ({}, True, 'ordinary_signed_out'),
+    ({'disabled': True}, True, 'disabled'),
+    ({'browser_session_endpoint': 'https://example.com/join'}, True, 'join_required'),
+])
+def test_hermes_discovery_browser_mode(monkeypatch, version, web, advertised, mode):
+    import json
+    from types import SimpleNamespace
+    import poppy_hermes as module
+    class Context:
+        tools = {}
+        def register_tool(self, **kwargs): self.tools[kwargs['name']] = kwargs
+    ctx = Context()
+    module.register(ctx)
+    interfaces = {} if web is None else {'web': web}
+    monkeypatch.setattr(module, 'discover', lambda _: SimpleNamespace(
+        organization={'name': 'Example', 'domain': 'example.com'}, source_url='https://example.com/.well-known/poppy.json',
+        protocol_version=version, interfaces=interfaces, document={}))
+    result = json.loads(ctx.tools['poppy_discover']['handler']({'domain': 'example.com'}))['interfaces']
+    assert result['web_advertised'] is advertised
+    assert result['browser_mode'] == mode
+    assert result['hermes_browser_join_implemented'] is False
 
 
 def test_hermes_discovery_redacts_untrusted_error(monkeypatch):
