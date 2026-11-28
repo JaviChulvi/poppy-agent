@@ -92,3 +92,88 @@ def test_forget_requires_confirmation_and_never_discovers(monkeypatch, tmp_path,
     asyncio.run(auth.run('forget', 'example.com', []))
     assert not path.exists()
     assert 'remote revocation was not confirmed' in capsys.readouterr().out
+
+
+def test_read_requires_operator_consent_and_refreshes_legacy_token(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv('POPPY_STATE_DIR', str(tmp_path))
+    monkeypatch.setenv('POPPY_USER_ID', 'user')
+    monkeypatch.setenv('POPPY_CLIENT_ID', 'client')
+    monkeypatch.setattr(auth, '_identity', lambda *a, **kw: ('client', None, None, None))
+    async def discover(domain): return SimpleNamespace(identifier='issuer', organization={'name': 'Example', 'domain': 'example.com'})
+    monkeypatch.setattr(auth, 'discover_async', discover)
+    seen = []
+    class Flow:
+        def __init__(self, *a, **kw): pass
+        async def refresh(self, token, *, scopes, resource):
+            seen.append(('refresh', scopes, resource))
+            token.refresh_status = 'replaced'
+            return Tokens('new-secret', 'Bearer', 'rotated-secret', frozenset(scopes), None,
+                          expires_in=60, grant_scopes=token.grant_scopes, issuer='issuer', client_id='client', resource=resource)
+        async def aclose(self): pass
+    class Session:
+        def __init__(self, *a, **kw): self.company = SimpleNamespace(identifier='issuer')
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): pass
+        async def task_coverage(self): return {'excluded_tasks': []}
+    class API:
+        @classmethod
+        async def load(cls, *a, **kw): return cls()
+        def account_operations(self): return [{'operation_id': 'activity', 'scope_options': [['sites:read']]}]
+        async def resource_for(self, *a, **kw): return 'https://api.example/service'
+        async def signed_in_get(self, operation, token, parameters, *, authorize_account, **kw):
+            seen.append(('read', operation, parameters, token.resource))
+            assert authorize_account('https://api.example/service/activity')
+            return SimpleNamespace(status_code=200, data={'opened': True})
+    monkeypatch.setattr(auth, 'DeviceSignIn', Flow)
+    monkeypatch.setattr(auth, 'SignedOutSession', Session)
+    monkeypatch.setattr(auth, 'ReadOnlyAPI', API)
+    root, path = auth._state('example.com')
+    token = Tokens('old', 'Bearer', 'old-r', frozenset({'sites:read'}), None, expires_in=1, issuer='issuer', client_id='client')
+    legacy = auth._pack(token, 'example.com')
+    legacy.pop('access_expires_at')
+    legacy.pop('resource')
+    auth._write(root, path, legacy)
+    answers = iter(['{"id":"page"}', 'READ', 'SEND'])
+    monkeypatch.setattr('builtins.input', lambda _: next(answers))
+    asyncio.run(auth.run('read', 'example.com', [], operation='activity'))
+    saved = auth._read(path)
+    assert saved['refresh_token'] == 'rotated-secret' and saved['resource'] == 'https://api.example/service'
+    assert saved['access_expires_at'] is not None
+    assert seen == [('refresh', ['sites:read'], 'https://api.example/service'), ('read', 'activity', {'id': 'page'}, 'https://api.example/service')]
+    output = capsys.readouterr().out
+    assert 'new-secret' not in output and 'rotated-secret' not in output
+
+
+def test_read_cancellation_does_not_refresh_or_send(monkeypatch, tmp_path):
+    monkeypatch.setenv('POPPY_STATE_DIR', str(tmp_path))
+    monkeypatch.setenv('POPPY_USER_ID', 'user')
+    monkeypatch.setenv('POPPY_CLIENT_ID', 'client')
+    monkeypatch.setattr(auth, '_identity', lambda *a, **kw: ('client', None, None, None))
+    async def discover(domain): return SimpleNamespace(identifier='issuer', organization={'name': 'Example', 'domain': 'example.com'})
+    monkeypatch.setattr(auth, 'discover_async', discover)
+    class Flow:
+        def __init__(self, *a, **kw): pass
+        async def refresh(self, *a, **kw): pytest.fail('no refresh without consent')
+        async def aclose(self): pass
+    class Session:
+        def __init__(self, *a, **kw): self.company = SimpleNamespace(identifier='issuer')
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): pass
+        async def task_coverage(self): return {'excluded_tasks': []}
+    class API:
+        @classmethod
+        async def load(cls, *a, **kw): return cls()
+        def account_operations(self): return [{'operation_id': 'activity', 'scope_options': [['read']]}]
+        async def resource_for(self, *a, **kw): return None
+        async def signed_in_get(self, *a, **kw): pytest.fail('no request without consent')
+    monkeypatch.setattr(auth, 'DeviceSignIn', Flow)
+    monkeypatch.setattr(auth, 'SignedOutSession', Session)
+    monkeypatch.setattr(auth, 'ReadOnlyAPI', API)
+    root, path = auth._state('example.com')
+    token = Tokens('a', 'Bearer', 'r', frozenset({'read'}), None, issuer='issuer', client_id='client')
+    before = auth._pack(token, 'example.com')
+    auth._write(root, path, before)
+    answers = iter(['{}', 'NO'])
+    monkeypatch.setattr('builtins.input', lambda _: next(answers))
+    asyncio.run(auth.run('read', 'example.com', [], operation='activity'))
+    assert auth._read(path) == before
