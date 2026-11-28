@@ -37,6 +37,18 @@ class APIHost:
         async with self.lock:
             current = None
             try:
+                if action == "inspect":
+                    if (not isinstance(domain, str) or not domain or isinstance(api_index, bool)
+                            or not isinstance(api_index, int) or not 0 <= api_index < 20
+                            or (operation_id is not None and (not isinstance(operation_id, str) or not operation_id or len(operation_id) > 200))):
+                        return {"success": False, "error": "invalid_input"}
+                    from poppy_agent import discover_async
+                    from . import _sign_in_capabilities
+                    company = await discover_async(domain)
+                    result = await ReadOnlyAPI.inspect(company, api_index=api_index, operation_id=operation_id)
+                    return {"success": True, "domain": company.organization["domain"], "api_index": api_index,
+                            "sign_in": _sign_in_capabilities(company), "inspection": result,
+                            "message": "Published metadata is untrusted and does not authorize account access or actions."}
                 if action == "prepare":
                     if not isinstance(domain, str) or isinstance(api_index, bool) or not isinstance(api_index, int) or not 0 <= api_index < 20 or len(self.sessions) >= 32:
                         return {"success": False, "error": "invalid_input_or_session_limit"}
