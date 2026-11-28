@@ -20,11 +20,19 @@ def test_installed_entry_point_registers_all_tools():
     entry.load()(Context())
     assert set(tools) == {"poppy_discover", "poppy_search", "poppy_conversation", "poppy_catalog", "poppy_api", "poppy_mcp"}
     for name, prefix in {
-        'poppy_discover': "Find a company's Poppy channels and where to check for published task guides.",
+        'poppy_discover': "Find Poppy channels, task guides, and local account disconnect help.",
         'poppy_api': "Read a company's public pages and guides or use its read-only APIs.",
     }.items():
         description = tools[name]['schema']['description']
         assert len(prefix) <= 80 and description.startswith(prefix + ' ')
+
+    guidance = tools["poppy_discover"]["schema"]["description"][:500]
+    for text in ("For disconnect or forget instructions, do not execute tools or look up the company",
+                 "private terminal with the original identity and user-supplied DOMAIN hostname",
+                 "poppy-hermes-auth disconnect DOMAIN", "poppy-hermes-auth status DOMAIN",
+                 "revoked with pending cleanup", "retry disconnect", "poppy-hermes-auth forget DOMAIN",
+                 "only deletes local credentials", "does not confirm remote revocation"):
+        assert text in guidance
 
 
 def test_installed_hermes_requires_sdk_with_catalog():
@@ -42,7 +50,7 @@ def test_installed_hermes_requires_sdk_with_catalog():
     assert "0.1.21" not in dependency.specifier
     assert "0.1.22" not in dependency.specifier
     assert "0.1.23" not in dependency.specifier
-    assert version("poppy-hermes") == "0.1.35"
+    assert version("poppy-hermes") == "0.1.36"
     assert "0.1.24" not in dependency.specifier
     assert "0.1.26" in dependency.specifier
     assert version("poppy-agent") in dependency.specifier
