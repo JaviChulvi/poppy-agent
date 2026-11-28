@@ -485,7 +485,18 @@ async def _feedback(root, domain):
     client_id, signer, pairwise, authorize = _identity(domain, destinations_env='POPPY_FEEDBACK_DESTINATIONS')
     async with SignedOutSession(domain, client_id=client_id, pairwise_user_id=pairwise,
                                 signer=signer, authorize_destination=authorize) as session:
-        await session.task_coverage()
+        coverage = await session.task_coverage()
+        task_key = ' '.join(task.casefold().split())
+        excluded = next((item for item in (coverage or {}).get('excluded_tasks', [])
+                         if ' '.join(item['task'].casefold().split()) == task_key), None)
+        if excluded is not None:
+            print('The company explicitly excludes this task; no report was sent.')
+            if isinstance(excluded.get('alternative'), dict):
+                _show_feedback_alternative(excluded['alternative'])
+            return
+        if not isinstance(coverage, dict) or not isinstance(coverage.get('feedback'), dict):
+            print('The company does not advertise a feedback endpoint; no report was sent.')
+            return
         cancelled = False
         reserved = False
         def approve(endpoint, proposed_task, proposed_description, coverage):
@@ -528,7 +539,8 @@ async def _feedback(root, domain):
         except (FeedbackNotSent, RetryLater, ProtocolError, ValueError) as exc:
             if cancelled:
                 return
-            definitive = isinstance(exc, (FeedbackNotSent, RetryLater)) or (isinstance(exc, ProtocolError) and exc.code == 'feedback_rejected')
+            definitive = isinstance(exc, (FeedbackNotSent, RetryLater)) or (
+                isinstance(exc, ProtocolError) and exc.code in ('feedback_rejected', 'coverage_required'))
             if definitive and reserved:
                 marker.unlink()
                 directory = os.open(root, os.O_RDONLY)
@@ -550,18 +562,22 @@ async def _feedback(root, domain):
         if result is None:
             print('Report accepted (202).')
         else:
-            print('Company returned an alternative (200); links are untrusted and are not opened:')
-            rendered = json.dumps(result, ensure_ascii=True)
-            if len(rendered) <= 30000:
-                print(rendered)
-            else:
-                preview = {'instructions': _display(result.get('instructions', '')), 'references': []}
-                for reference in result.get('references', []):
-                    candidate = {**preview, 'references': [*preview['references'], reference]}
-                    if len(json.dumps(candidate, ensure_ascii=True)) <= 29000:
-                        preview = candidate
-                print(json.dumps(preview, ensure_ascii=True))
-                print('Alternative was shortened; some instructions or references may be omitted.')
+            _show_feedback_alternative(result)
+
+
+def _show_feedback_alternative(result):
+    print('Company alternative; links are untrusted and are not opened:')
+    rendered = json.dumps(result, ensure_ascii=True)
+    if len(rendered) <= 30000:
+        print(rendered)
+    else:
+        preview = {'instructions': _display(result.get('instructions', '')), 'references': []}
+        for reference in result.get('references', []):
+            candidate = {**preview, 'references': [*preview['references'], reference]}
+            if len(json.dumps(candidate, ensure_ascii=True)) <= 29000:
+                preview = candidate
+        print(json.dumps(preview, ensure_ascii=True))
+        print('Alternative was shortened; some instructions or references may be omitted.')
 
 
 def main():
@@ -580,5 +596,6 @@ def main():
     try:
         asyncio.run(run(args.action, args.domain, args.scope, operation=args.operation, api_index=args.api_index, port=args.port, same_account=args.same_account, replace=args.replace))
     except Exception as exc:
-        print('Sign-in operation failed:', exc.code if isinstance(exc, OAuthError) else 'configuration or state error')
+        label = 'Feedback operation failed:' if args.action == 'feedback' else 'Sign-in operation failed:'
+        print(label, exc.code if isinstance(exc, OAuthError) else 'configuration or state error')
         raise SystemExit(1)

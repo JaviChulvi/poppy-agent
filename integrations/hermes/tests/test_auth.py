@@ -514,7 +514,7 @@ def test_read_missing_scope_guides_replacement_without_refresh(monkeypatch, tmp_
         def __init__(self, *a, **kw): self.company = SimpleNamespace(identifier='issuer')
         async def __aenter__(self): return self
         async def __aexit__(self, *a): pass
-        async def task_coverage(self): return {}
+        async def task_coverage(self): return {'feedback': {'endpoint': 'https://example.com/feedback'}}
     class API:
         @classmethod
         async def load(cls, *a, **kw): return cls()
@@ -544,7 +544,7 @@ def test_feedback_approval_reserves_reference_across_runs(monkeypatch, tmp_path,
         def __init__(self, *args, **kwargs): pass
         async def __aenter__(self): return self
         async def __aexit__(self, *args): pass
-        async def task_coverage(self): return {}
+        async def task_coverage(self): return {'feedback': {'endpoint': 'https://example.com/feedback'}}
         async def send_feedback(self, task, description, *, authorize_report):
             calls.append((task, description))
             assert authorize_report('https://example.com/feedback', task, description, {'excluded_tasks': []})
@@ -571,7 +571,7 @@ def test_feedback_decline_does_not_reserve(monkeypatch, tmp_path, capsys):
         def __init__(self, *args, **kwargs): pass
         async def __aenter__(self): return self
         async def __aexit__(self, *args): pass
-        async def task_coverage(self): return {}
+        async def task_coverage(self): return {'feedback': {'endpoint': 'https://example.com/feedback'}}
         async def send_feedback(self, task, description, *, authorize_report):
             assert not authorize_report('https://example.com/feedback', task, description, {'excluded_tasks': []})
             raise ValueError('declined')
@@ -593,7 +593,7 @@ def test_feedback_429_releases_reference(monkeypatch, tmp_path, capsys):
         def __init__(self, *args, **kwargs): pass
         async def __aenter__(self): return self
         async def __aexit__(self, *args): pass
-        async def task_coverage(self): return {}
+        async def task_coverage(self): return {'feedback': {'endpoint': 'https://example.com/feedback'}}
         async def send_feedback(self, task, description, *, authorize_report):
             assert authorize_report('https://example.com/feedback', task, description, {})
             raise RetryLater(12)
@@ -621,7 +621,7 @@ def test_feedback_concurrent_reservation_and_no_oauth_lock(monkeypatch, tmp_path
         def __init__(self, *args, **kwargs): pass
         async def __aenter__(self): return self
         async def __aexit__(self, *args): pass
-        async def task_coverage(self): return {}
+        async def task_coverage(self): return {'feedback': {'endpoint': 'https://example.com/feedback'}}
         async def send_feedback(self, task, description, *, authorize_report):
             rendezvous.wait(timeout=5)
             if not authorize_report('https://example.com/feedback', task, description, {}):
@@ -688,3 +688,80 @@ def test_feedback_real_sdk_denied_destination_then_approved(monkeypatch, tmp_pat
     asyncio.run(auth.run('feedback', 'example.com', []))
     assert len(posts) == 1 and len(list(tmp_path.glob('feedback-*.json'))) == 1
     assert 'accepted (202)' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('rejection', ['session_ended', 'version_unsupported'])
+def test_feedback_rejected_session_allows_same_reference(monkeypatch, tmp_path, rejection):
+    import httpx
+    import poppy_agent.session as sdk_session
+    from poppy_agent.conversation import ProtocolError, Signer
+    monkeypatch.setenv('POPPY_STATE_DIR', str(tmp_path))
+    monkeypatch.setenv('POPPY_USER_ID', 'operator')
+    monkeypatch.setenv('POPPY_CLIENT_ID', 'client')
+    key = ec.generate_private_key(ec.SECP256R1())
+    async def pairwise(_): return 'user'
+    monkeypatch.setattr(auth, '_identity', lambda *a, **kw: ('client', Signer(key, 'key'), pairwise, None))
+    company = SimpleNamespace(protocol_version='1.0', organization={'domain': 'example.com'},
+        source_url='https://example.com/.well-known/poppy.json', identifier='https://example.com',
+        document={'tasks': {'endpoint': 'https://example.com/tasks'}, 'apis': []})
+    async def discover(_): return company
+    async def safe(_): pass
+    monkeypatch.setattr(sdk_session, 'discover_async', discover)
+    monkeypatch.setattr(sdk_session, '_assert_safe_url', safe)
+    monkeypatch.setattr(sdk_session, '_rate_limited', lambda *args: 0)
+    posts = []
+    def handler(req):
+        if req.method == 'GET':
+            return httpx.Response(200, json={'feedback': {'endpoint': 'https://example.com/feedback'}})
+        posts.append(req)
+        return httpx.Response(400, json={'error': rejection}) if len(posts) == 1 else httpx.Response(202)
+    monkeypatch.setattr(sdk_session, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    answers = iter(['case', 'task', 'description', 'SEND'] * 2)
+    monkeypatch.setattr('builtins.input', lambda _: next(answers))
+    with pytest.raises(ProtocolError) as exc:
+        asyncio.run(auth.run('feedback', 'example.com', []))
+    assert exc.value.code == ('coverage_required' if rejection == 'session_ended' else 'feedback_rejected')
+    assert len(posts) == 1 and not list(tmp_path.glob('feedback-*.json'))
+    if rejection == 'version_unsupported':
+        return  # Same advertised version: do not retry the unsupported version.
+    asyncio.run(auth.run('feedback', 'example.com', []))
+    assert len(posts) == 2 and len(list(tmp_path.glob('feedback-*.json'))) == 1
+
+
+@pytest.mark.parametrize('excluded', [False, True])
+def test_feedback_unavailable_or_excluded_explains_without_report(monkeypatch, tmp_path, capsys, excluded):
+    monkeypatch.setenv('POPPY_STATE_DIR', str(tmp_path))
+    monkeypatch.setenv('POPPY_USER_ID', 'operator')
+    monkeypatch.setenv('POPPY_CLIENT_ID', 'client')
+    monkeypatch.setattr(auth, '_identity', lambda *a, **kw: ('client', None, None, None))
+    class Session:
+        def __init__(self, *args, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): pass
+        async def task_coverage(self):
+            if not excluded: return {}
+            return {'feedback': {'endpoint': 'https://example.com/feedback'}, 'excluded_tasks': [
+                {'task': '  Find a Store ', 'alternative': {'instructions': 'Visit help',
+                 'references': [{'type': 'web', 'url': 'https://other.example/help'}]}}]}
+        async def send_feedback(self, *args, **kwargs): pytest.fail('no report should be sent')
+    monkeypatch.setattr(auth, 'SignedOutSession', Session)
+    answers = iter(['case', 'find a store', 'description'])
+    monkeypatch.setattr('builtins.input', lambda _: next(answers))
+    asyncio.run(auth.run('feedback', 'example.com', []))
+    output = capsys.readouterr().out
+    assert 'no report was sent' in output
+    assert ('explicitly excludes' if excluded else 'does not advertise') in output
+    if excluded: assert 'https://other.example/help' in output and 'Visit help' in output
+    assert not list(tmp_path.glob('feedback-*.json'))
+
+
+def test_feedback_main_uses_safe_operation_label(monkeypatch, capsys):
+    import sys
+    monkeypatch.setattr(sys, 'argv', ['poppy-hermes-auth', 'feedback', 'example.com'])
+    monkeypatch.setattr(os, 'isatty', lambda _: True)
+    async def fail(*args, **kwargs): raise ValueError('sensitive external text')
+    monkeypatch.setattr(auth, 'run', fail)
+    with pytest.raises(SystemExit): auth.main()
+    output = capsys.readouterr().out
+    assert 'Feedback operation failed:' in output
+    assert 'sensitive external text' not in output and 'Sign-in operation failed:' not in output

@@ -461,20 +461,23 @@ class SignedOutSession:
         if not recover:
             raise ProtocolError('Company rejected retry', status_code=400, code=error)
         if error == 'version_unsupported':
-            company = await discover_async(self.domain)
-            if (company.identifier != self.company.identifier or company.protocol_version == self.selected_version
-                    or not company.protocol_version.startswith('1.')):
-                raise ProtocolError('Company version is unsupported', status_code=400, code=error)
-            host = company.organization['domain'].lower().rstrip('.')
-            if host != self.domain.lower().rstrip('.'):
-                if self.authorize_destination is None:
-                    raise ValueError('Company discovery redirected to a different domain')
-                await _authorize_url(company.source_url, self.authorize_destination)
-            self.company, self.company_host = company, host
-            self.selected_version = company.protocol_version
+            await self._rediscover_version()
         self.sid = secrets.token_urlsafe(24)
         self._coverage_sid = None
         raise ProtocolError('Session changed; check task coverage again', status_code=400, code='coverage_required')
+
+    async def _rediscover_version(self):
+        company = await discover_async(self.domain)
+        if (company.identifier != self.company.identifier or company.protocol_version == self.selected_version
+                or not company.protocol_version.startswith('1.')):
+            raise ProtocolError('Company version is unsupported', status_code=400, code='version_unsupported')
+        host = company.organization['domain'].lower().rstrip('.')
+        if host != self.domain.lower().rstrip('.'):
+            if self.authorize_destination is None:
+                raise ValueError('Company discovery redirected to a different domain')
+            await _authorize_url(company.source_url, self.authorize_destination)
+        self.company, self.company_host = company, host
+        self.selected_version = company.protocol_version
 
     def continue_without_task_coverage(self):
         """Explicitly continue after no tasks response, for this Session only."""
@@ -589,8 +592,10 @@ class SignedOutSession:
                 raise FeedbackNotSent('Feedback could not be signed and was not sent') from exc
             self._feedback_reports[report_key] = 'unknown'
             dispatch_started = False
+            rejection = None
+            rejection_status = None
             async def submit():
-                nonlocal dispatch_started
+                nonlocal dispatch_started, rejection, rejection_status
                 async with _safe_client() as client:
                     if (self._feedback_coverage is not snapshot or self.sid != snapshot[0]
                             or self._coverage_sid != self.sid or time.time() >= self.delegation.expires - 30):
@@ -609,6 +614,8 @@ class SignedOutSession:
                         if 200 <= response.status_code < 300 and response.status_code not in (200, 202):
                             raise FeedbackOutcomeUnknown('Feedback may have been accepted; its response was unexpected')
                         if response.status_code not in (200, 202):
+                            rejection = 'feedback_rejected'
+                            rejection_status = response.status_code
                             if response.status_code == 400 and response.headers.get('content-encoding', 'identity').lower().strip() == 'identity':
                                 error_body = bytearray()
                                 async for chunk in response.aiter_bytes():
@@ -620,13 +627,7 @@ class SignedOutSession:
                                 except (ValueError, AttributeError, UnicodeDecodeError):
                                     error = None
                                 if error in ('session_ended', 'version_unsupported'):
-                                    self._feedback_reports.pop(report_key, None)
-                                    if error == 'session_ended':
-                                        self.sid = secrets.token_urlsafe(24)
-                                    self._coverage_sid = self._coverage_unavailable_sid = self._skill_index = self._feedback_coverage = None
-                                    self._skill_generation += 1
-                                    raise ProtocolError('Session or version changed; check task coverage again', status_code=400, code='coverage_required')
-                            self._feedback_reports.pop(report_key, None)
+                                    rejection = error
                             raise ProtocolError('Feedback request rejected', status_code=response.status_code, code='feedback_rejected')
                         self._feedback_reports[report_key] = 'sent'
                         if response.headers.get('content-encoding', 'identity').lower().strip() != 'identity':
@@ -655,15 +656,25 @@ class SignedOutSession:
                             raise FeedbackOutcomeUnknown('Feedback was accepted but its response could not be read') from exc
             try:
                 return await asyncio.wait_for(submit(), timeout=30)
-            except (httpx.HTTPError, asyncio.TimeoutError) as exc:
-                if not dispatch_started:
-                    self._feedback_reports.pop(report_key, None)
-                    raise FeedbackNotSent('Feedback could not be dispatched') from exc
-                raise FeedbackOutcomeUnknown('Feedback outcome is unknown; do not resend automatically') from exc
             except Exception as exc:
+                if rejection is not None:
+                    self._feedback_reports.pop(report_key, None)
+                    if rejection in ('session_ended', 'version_unsupported'):
+                        self._coverage_sid = self._coverage_unavailable_sid = self._skill_index = self._feedback_coverage = None
+                        self._skill_generation += 1
+                        if rejection == 'version_unsupported':
+                            try:
+                                await self._rediscover_version()
+                            except Exception:
+                                raise ProtocolError('Feedback was rejected; version rediscovery did not select a new compatible version', status_code=400, code='feedback_rejected') from None
+                        self.sid = secrets.token_urlsafe(24)
+                        raise ProtocolError('Feedback was rejected; check task coverage again', status_code=400, code='coverage_required') from None
+                    raise ProtocolError('Feedback request rejected', status_code=rejection_status, code='feedback_rejected') from None
                 if not dispatch_started:
                     self._feedback_reports.pop(report_key, None)
                     raise FeedbackNotSent('Feedback could not be dispatched') from exc
+                if isinstance(exc, (httpx.HTTPError, asyncio.TimeoutError)):
+                    raise FeedbackOutcomeUnknown('Feedback outcome is unknown; do not resend automatically') from exc
                 raise
 
     async def read_skill(self, name):
