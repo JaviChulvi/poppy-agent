@@ -192,3 +192,82 @@ def test_fresh_open_after_parent_closed_or_expired_is_blocked(env, condition):
     else: env.receipt.expired = True
     with pytest.raises(console.DirectConsoleError): env.invoke('open')
     assert env.changes['calls'] == []
+
+
+@pytest.mark.parametrize('operation', ['read', 'close'])
+def test_child_recovery_after_parent_closed(env, operation):
+    env.open_state()
+    env.receipt.data['closed_observed'] = True
+    env.invoke(operation)
+    assert len(env.changes['calls']) == 1
+
+
+@pytest.mark.parametrize('operation', ['open', 'send'])
+def test_parent_closed_blocks_child_writes(env, operation):
+    env.open_state()
+    env.receipt.data['closed_observed'] = True
+    with pytest.raises(console.DirectConsoleError, match='parent conversation is closed'):
+        env.invoke(operation)
+    assert not env.changes['calls']
+
+
+@pytest.mark.parametrize('operation', ['read', 'close'])
+def test_child_challenge_allows_recovery_with_original_grant(env, operation):
+    env.open_state()
+    env.receipt.data['direct']['authorization_pending'] = True
+    env.invoke(operation)
+    assert env.receipt.data['direct']['authorization_pending'] is True
+    assert len(env.changes['calls']) == 1
+
+
+def test_child_challenge_blocks_send_and_preserves_new_challenge(env):
+    env.open_state()
+    env.changes['page'].events = [{'type': 'authorization'}]
+    env.invoke('read')
+    assert env.receipt.data['direct']['authorization_pending'] is True
+    with pytest.raises(console.DirectConsoleError, match='new scope consent is not supported'):
+        env.invoke('send')
+    assert len(env.changes['calls']) == 1
+
+
+@pytest.mark.parametrize('operation,method', [('open', 'start_direct'), ('send', 'send_user'), ('close', 'close')])
+def test_definite_rejection_restores_previous_child_state(env, monkeypatch, operation, method):
+    from poppy_agent.conversation import ProtocolError
+    if operation != 'open':
+        env.open_state()
+    before = copy.deepcopy(env.receipt.data)
+    async def reject(*args, **kwargs):
+        raise ProtocolError('rejected', status_code=400, code='invalid_request')
+    monkeypatch.setattr(console.SignedOutConversation, method, reject)
+    with pytest.raises(ProtocolError):
+        env.invoke(operation)
+    assert env.receipt.data == before
+
+
+def test_definite_retry_rejection_preserves_original_open_uncertainty(env, monkeypatch):
+    from poppy_agent.conversation import ProtocolError
+    env.changes['fail'] = True
+    with pytest.raises(TimeoutError):
+        env.invoke('open')
+    before = copy.deepcopy(env.receipt.data)
+    async def reject(*args, **kwargs):
+        raise ProtocolError('rejected', status_code=400, code='invalid_request')
+    monkeypatch.setattr(console.SignedOutConversation, 'start_direct', reject)
+    with pytest.raises(ProtocolError):
+        env.invoke('open')
+    assert env.receipt.data == before
+
+
+def test_rate_limit_restores_state_and_defers_requests(env, monkeypatch):
+    from poppy_agent.conversation import RetryLater
+    env.open_state()
+    before = copy.deepcopy(env.receipt.data['direct'])
+    async def reject(*args, **kwargs):
+        raise RetryLater(60)
+    monkeypatch.setattr(console.SignedOutConversation, 'send_user', reject)
+    with pytest.raises(RetryLater):
+        env.invoke('send')
+    assert env.receipt.data['direct'] == before
+    assert env.receipt.data['retry_at'] > console.time.time()
+    with pytest.raises(console.DirectConsoleError, match='wait'):
+        env.invoke('read')

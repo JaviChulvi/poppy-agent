@@ -9,7 +9,7 @@ import sys
 import time
 from urllib.parse import urlencode, urlsplit, parse_qsl
 
-from poppy_agent.conversation import SignedOutConversation
+from poppy_agent.conversation import ProtocolError, RetryLater, SignedOutConversation
 from poppy_agent.oauth import DeviceSignIn, _scopes
 from .auth import _identity, _read, _write, _unpack, _pack, _keep_cleanup
 from .continuation import DirectConsoleError, claim
@@ -23,6 +23,8 @@ async def run_account_direct(domain, operation, receipt, root, path, lock_fd):
     if operation not in ('open', 'read', 'send', 'close'):
         raise ValueError('Invalid direct operation')
     data = receipt.data
+    if data.get('retry_at', 0) > time.time():
+        raise DirectConsoleError('The company asked this conversation to wait before another request.')
     parent = data['checkpoint']
     grant = parent.get('account_key')
     if not grant:
@@ -164,6 +166,7 @@ async def run_account_direct(domain, operation, receipt, root, path, lock_fd):
                         and body == payload and child.cursor == cursor)
             await child.attach_account(token, account_key=grant, required_scopes=required, authorize_account=approve)
             data = copy.deepcopy(receipt.data)
+            before_request = copy.deepcopy(data)
             if operation == 'open':
                 state = {'status': 'opening', 'intent': {'operation': 'open', 'id': request_id, 'body_hash': body_hash}, 'ready': False}
             elif operation in ('send', 'close'):
@@ -172,19 +175,25 @@ async def run_account_direct(domain, operation, receipt, root, path, lock_fd):
                 if operation == 'close': state['status'] = 'closing'
             data['direct'] = state
             receipt.update(data)
-            if operation == 'open':
-                page = await child.start_direct(parent_id, text=text, request_id=request_id)
-            elif operation == 'send':
-                page = await child.send_user(text, message_id=request_id)
-            elif operation == 'close':
-                await child.close(request_id=request_id)
-                state['intent'] = None
-                data['direct'] = state
-                receipt.update(data)
-                print('Close accepted; use a strict read to confirm closure.')
-                return
-            else:
-                page = await child.read_events(wait=10, allow_cursor_replay=False)
+            try:
+                if operation == 'open':
+                    page = await child.start_direct(parent_id, text=text, request_id=request_id)
+                elif operation == 'send':
+                    page = await child.send_user(text, message_id=request_id)
+                elif operation == 'close':
+                    await child.close(request_id=request_id)
+                    state['intent'] = None
+                    data['direct'] = state
+                    receipt.update(data)
+                    print('Close accepted; use a strict read to confirm closure.')
+                    return
+                else:
+                    page = await child.read_events(wait=10, allow_cursor_replay=False)
+            except ProtocolError as exc:
+                if isinstance(exc, RetryLater) and exc.retry_after is not None:
+                    before_request['retry_at'] = time.time() + exc.retry_after
+                receipt.update(before_request)
+                raise
             _delivered(child, page, account_bound=True)
             if any(event.get('type') == 'authorization' for event in page.events):
                 state['authorization_pending'] = True
