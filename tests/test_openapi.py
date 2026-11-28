@@ -94,6 +94,7 @@ def test_catalog_only_lists_supported_operations():
     doc = example()
     doc['paths']['/servers'] = {'get': {'operationId': 'servers', 'servers': [{'url': 'https://example.com'}]}}
     doc['paths']['/body'] = {'get': {'operationId': 'body', 'requestBody': {'required': True}}}
+    doc['paths']['/bad/{'] = {'get': {'operationId': 'bad'}}
     doc['paths']['/missing/{name}'] = {'get': {'operationId': 'missing'}}
     api = ReadOnlyAPI(Session(), doc, 'https://example.com/openapi.json')
     assert [o['operation_id'] for o in api.operations()] == ['job']

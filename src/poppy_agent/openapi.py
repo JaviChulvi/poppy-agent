@@ -95,7 +95,8 @@ class ReadOnlyAPI:
                 self._server(entry, operation)
                 params = _parameters(entry, operation)
                 names = {p["name"] for p in params if p["in"] == "path"}
-                if set(re.findall(r"\{([^{}]+)\}", path)) != names or any(part in (".", "..") for part in path.split("/")) or path.startswith("//"):
+                plain_path = re.sub(r"\{[A-Za-z0-9_.-]+\}", "x", path)
+                if "{" in plain_path or "}" in plain_path or set(re.findall(r"\{([^{}]+)\}", path)) != names or any(part in (".", "..") for part in path.split("/")) or path.startswith("//"):
                     continue
                 result.append({"operation_id": name, "summary": str(operation.get("summary", ""))[:500], "description": str(operation.get("description", ""))[:1000], "parameters": params})
             except OpenAPIError:
