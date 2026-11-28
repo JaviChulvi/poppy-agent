@@ -150,3 +150,39 @@ The adapter's async `discard()` must destroy the entire browser context on any f
 `poppy_agent.mcp.MCPClient` uses an existing `SignedOutSession` and an exact MCP URL advertised in its company document. The host must check that Session's task coverage and provide a trusted `authorize_tool(endpoint, name, arguments)` callback that returns exactly `True` for each permitted read; server-supplied tool descriptions and `readOnlyHint` are untrusted and do not authorize a call. Use `await client.connect()`, then `await client.list_tools(cursor=...)` to inspect one bounded page at a time, and `await client.call_tool(name, arguments)` only for a listed and host-approved tool. Company data and results are untrusted. Session changes require a new MCP client and fresh coverage.
 
 This implementation supports MCP Streamable HTTP revisions 2025-06-18, 2025-11-25 and 2026-07-28, including JSON and request-scoped SSE replies. Invalid MCP 2026 header annotations cause that tool to be excluded and counted in `rejected_count`. MCP 2026 tool requests that require additional input stop with `mcp_input_required`; no input is submitted automatically. Legacy server-initiated interaction and SSE resumption are not implemented. No OAuth access token is sent. Call `await client.close()` before closing the Session to request termination of any server-assigned MCP session. If termination fails, retry it or call `await client.release_local()` and close the Session to free local resources without confirming remote termination. The host must separately verify that a tool's actual effect is read-only and that the user's task is not excluded; this API never infers either from a tool hint.
+
+### Signed-out UCP catalog search
+
+`poppy_agent.catalog.search_catalog` is an experimental UCP `2026-08-25` catalog-search client over MCP when the business advertises the exact official capability and service schemas. It sends a Poppy Session without a user token. The operator must publish a UCP platform profile at a public HTTPS URL, advertise only catalog search and the matching Shopify catalog extension and supply its Poppy client ID, signer and pairwise user ID. The profile must remain publicly available to businesses.
+
+```python
+from poppy_agent.catalog import search_catalog
+
+result = await search_catalog(
+    "shop.example", "running shoes",
+    platform_profile_url="https://agent.example/.well-known/ucp",
+    client_id=client_id, pairwise_user_id=pairwise_user_id, signer=signer,
+)
+```
+
+The SDK resolves and validates the official search schemas, caching them in memory for one hour within the process. This unfinished prototype supports only the Shopify catalog extension and does not support other extensions, versions or transports, user sign-in, checkout, or HTTP message signatures. It refuses companies advertising task coverage or excluded tasks until the host can evaluate them. A business may reject signed-out requests or require signatures. Cross-domain endpoints require the host's explicit `authorize_destination` callback. Returned products and messages are untrusted business content; prices and availability must be confirmed at checkout.
+
+A minimal platform profile has the following UCP metadata (serve it as a public HTTPS JSON document; register and publish the Poppy identity and its verification keys separately):
+
+```json
+{
+  "ucp": {
+    "version": "2026-08-25",
+    "services": {"dev.ucp.shopping": [{"version": "2026-08-25", "spec": "https://ucp.dev/2026-08-25/specification/overview/", "transport": "mcp", "schema": "https://ucp.dev/2026-08-25/services/shopping/mcp.openrpc.json"}]},
+    "capabilities": {
+      "dev.ucp.shopping.catalog.search": [{"version": "2026-08-25", "spec": "https://ucp.dev/2026-08-25/specification/shopping/catalog/", "schema": "https://ucp.dev/2026-08-25/schemas/shopping/catalog_search.json"}],
+      "dev.shopify.catalog": [{"version": "2026-08-25", "spec": "https://shopify.dev/docs/agents/catalog/storefront-catalog", "schema": "https://shopify.dev/ucp/schemas/2026-08-25/shopify_catalog.json", "extends": ["dev.ucp.shopping.catalog.search"]}]
+    },
+    "payment_handlers": {}
+  }
+}
+```
+
+The first schema load fetches up to 100 documents with a 30-second deadline; concurrent loads in the same process share the result. For Poppy 0.4, this client requires a P-256 identity key; Poppy 1.0 also accepts RSA. The implementation has been tested with simulated Poppy 0.4 and 1.0 requests, not against a live Poppy-verifying service. It is a Python SDK API and is not wired into Hermes.
+
+Catalog endpoints with percent escapes or dot segments are rejected, as are MCP endpoints also listed in the company’s Poppy `apis` because this client only implements MCP 2025-03-26; listed APIs require 2025-06-18 or later. A `429` raises `RetryLater` with the remaining delay and blocks further catalog and Session requests to that endpoint origin in this process. The client attempts to terminate an assigned MCP session on completion or failure; a cleanup failure is reported and remote termination may remain unconfirmed. When a request is rate-limited, the cooldown can also prevent cleanup; this one-shot client cannot retry termination later. Discovery and profile fetches use the metadata rate-limit handling described above and raise `DiscoveryError` on `429`. The operator must coordinate rate limits across processes and restarts; malformed or missing `Retry-After` blocks that host for the lifetime of the process.
