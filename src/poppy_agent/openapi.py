@@ -160,14 +160,14 @@ class ReadOnlyAPI:
 
     async def _resource_for_server(self, server):
         parts = urlsplit(server)
-        metadata_url = f'{parts.scheme}://{parts.netloc}/.well-known/oauth-protected-resource' + parts.path.rstrip('/')
+        metadata_url = f'{parts.scheme}://{parts.netloc}/.well-known/oauth-protected-resource' + parts.path
         async with _safe_client() as client:
             metadata, _ = await _fetch(client, metadata_url, None, optional=True)
         if metadata is not None and metadata.get('resource') == server:
             issuers = metadata.get('authorization_servers', [])
             if not isinstance(issuers, list) or (issuers and self.session.company.identifier not in issuers):
                 raise OpenAPIError('Resource issuer is not the company issuer')
-            if server.rstrip('/') != 'https://' + self.session.company_host:
+            if server != 'https://' + self.session.company_host:
                 return server
         return None
 
@@ -190,6 +190,7 @@ class ReadOnlyAPI:
             if not options or not any(option <= tokens.scopes for option in options):
                 raise OpenAPIError('Account scope is insufficient or unsupported')
             if (tokens.issuer != self.session.company.identifier or tokens.client_id != self.session.client_id
+                    or not tokens.user_id or tokens.user_id != self.session.user_id
                     or tokens.refresh_status != 'ready'):
                 raise OpenAPIError('Account is not valid for this session')
         server = self._server(entry, spec)
