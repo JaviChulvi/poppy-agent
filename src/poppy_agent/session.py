@@ -266,6 +266,8 @@ class SignedOutSession:
                 except (ValueError, UnicodeDecodeError) as exc:
                     if tokens and response.status_code in (401, 403):
                         return SessionResponse(response.status_code, None, None, error, required_scope, metadata_url)
+                    if mcp_body is not None and mcp_body.get('method') == 'server/discover' and response.status_code in (400, 404, 405):
+                        return SessionResponse(response.status_code, None, dict(response.headers), error, required_scope, metadata_url)
                     raise ProtocolError('Invalid JSON response', status_code=response.status_code) from exc
                 return SessionResponse(response.status_code, data, None if tokens else dict(response.headers), error, required_scope, metadata_url)
         try:

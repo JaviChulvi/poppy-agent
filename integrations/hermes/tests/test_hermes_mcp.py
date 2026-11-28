@@ -75,3 +75,14 @@ def test_failed_discard_allows_local_release_without_remote_retry():
     assert result == {'success': True, 'remote_termination': 'unconfirmed'}
     assert client.attempts == 1 and client.released and current.closed
     assert 'handle' not in host.sessions
+
+
+def test_tool_error_is_not_reported_as_success():
+    import poppy_hermes.mcp as module
+    host = module.MCPHost()
+    class Client:
+        async def call_tool(self, *args):
+            return {'isError': True, 'content': [{'type': 'text', 'text': 'not found'}]}
+    host.sessions['handle'] = (object(), Client())
+    result = host.call('call', session='handle', name='find', arguments={})
+    assert result['success'] is False and result['result']['isError'] is True
