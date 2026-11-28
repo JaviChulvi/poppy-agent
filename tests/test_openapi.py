@@ -200,3 +200,35 @@ def test_static_inspection_filters_before_cap(monkeypatch):
     exact = asyncio.run(ReadOnlyAPI.inspect(company, operation_id='item119'))
     assert not exact['truncated'] and [x['operation_id'] for x in exact['anonymous_operations']] == ['item119']
     assert not asyncio.run(ReadOnlyAPI.inspect(company, operation_id='missing'))['truncated']
+
+
+def test_protocol_managed_security_and_version_header(monkeypatch):
+    import poppy_agent.openapi as module
+    doc = example()
+    doc['security'] = [{'poppySession': []}, {'poppySession': [], 'bearer': []}]
+    doc['components'] = {
+        'securitySchemes': {'poppySession': {'type': 'apiKey', 'in': 'header', 'name': 'Poppy-Session'},
+                            'bearer': {'type': 'http', 'scheme': 'bearer'}},
+        'parameters': {'PoppyVersion': {'name': 'Poppy-Version', 'in': 'header', 'required': True,
+                                        'schema': {'type': 'string', 'pattern': r'^1\.[0-9]+$'}}}}
+    doc['paths']['/jobs/{id}']['get']['parameters'].insert(0, {'$ref': '#/components/parameters/PoppyVersion'})
+    company = SimpleNamespace(protocol_version='1.0', source_url='https://example.com/.well-known/poppy.json',
+                              document={'apis': [{'type': 'openapi', 'url': 'https://example.com/openapi.json'}]})
+    async def fetch(*args): return doc, None
+    monkeypatch.setattr(module, '_fetch', fetch)
+    api = ReadOnlyAPI(Session(), doc, 'https://example.com/openapi.json')
+    doc['components']['securitySchemes']['poppySession']['name'] = 'poppy-session'
+    assert [o['operation_id'] for o in api.operations()] == ['job']
+    assert api.account_operations() == []
+    inspected = asyncio.run(ReadOnlyAPI.inspect(company))['anonymous_operations'][0]
+    assert inspected['other_auth_options_present'] and [p['name'] for p in inspected['parameters']] == ['id', 'page']
+    assert asyncio.run(api.get('job', {'id': 'a'})) == ('https://example.com/jobs/a', {})
+    with pytest.raises(OpenAPIError):
+        asyncio.run(api.get('job', {'id': 'a', 'Poppy-Version': '2.0'}))
+    doc['components']['parameters']['PoppyVersion']['schema']['enum'] = ['2.0']
+    assert not api.operations()
+    with pytest.raises(OpenAPIError): asyncio.run(api.get('job', {'id': 'a'}))
+    doc['components']['parameters']['PoppyVersion']['schema']['enum'] = ['1.0']
+    doc['components']['securitySchemes']['poppySession']['name'] = 'Other'
+    assert not api.operations()
+    with pytest.raises(OpenAPIError): asyncio.run(api.get('job', {'id': 'a'}))
