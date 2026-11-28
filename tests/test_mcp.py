@@ -67,6 +67,7 @@ def test_untrusted_hint_does_not_authorize():
     session = SimpleNamespace(company=SimpleNamespace(document={'apis': [{'type': 'mcp', 'url': 'https://example.com/mcp'}]}), sid='sid')
     client = MCPClient(session, 'https://example.com/mcp', authorize_tool=lambda *args: False)
     client.version = '2025-11-25'
+    client._ready = True
     client.tools['delete'] = {'annotations': {'readOnlyHint': True}}
     with pytest.raises(ValueError, match='not authorized'):
         asyncio.run(client.call_tool('delete', {}))
@@ -80,6 +81,7 @@ def test_host_policy_considers_task_and_same_session_coverage():
     async def exercise(task):
         client = MCPClient(session, endpoint, authorize_tool=lambda endpoint, name, args: task not in {item['task'] for item in coverage['excluded_tasks']})
         client.version = '2025-11-25'
+        client._ready = True
         client.tools['business_info'] = {'name': 'business_info'}
         async def exchange(*args, **kwargs):
             calls.append(args)
@@ -106,3 +108,112 @@ def test_unsupported_modern_version_is_reported():
     with pytest.raises(ProtocolError) as exc:
         asyncio.run(client.connect())
     assert exc.value.code == 'unsupported_mcp_version'
+
+
+@pytest.mark.parametrize('failure', ['notification', 'unsupported', 'no_tools', 'cancelled'])
+def test_failed_initialization_retains_session_when_cleanup_fails(failure):
+    endpoint = 'https://example.com/mcp'
+    class Session:
+        sid = 'sid'
+        company = SimpleNamespace(document={'apis': [{'type': 'mcp', 'url': endpoint}]})
+        attempts = []
+        async def _request(self, method, url, **kwargs):
+            self.attempts.append(method)
+            if method == 'DELETE':
+                if self.attempts.count('DELETE') == 1:
+                    raise ProtocolError('cleanup failed')
+                return SimpleNamespace(status_code=204)
+            body = kwargs['mcp_body']
+            if body['method'] == 'initialize':
+                result = {'protocolVersion': '2026-07-28' if failure == 'unsupported' else '2025-11-25',
+                          'capabilities': {} if failure == 'no_tools' else {'tools': {}}}
+                return SimpleNamespace(status_code=200, data={'jsonrpc': '2.0', 'id': body['id'], 'result': result}, headers={'mcp-session-id': 'remote-id'})
+            if failure == 'cancelled':
+                raise asyncio.CancelledError()
+            raise ProtocolError('original failure')
+    async def run():
+        session = Session()
+        client = MCPClient(session, endpoint, authorize_tool=lambda *args: False)
+        with pytest.raises(asyncio.CancelledError if failure == 'cancelled' else ProtocolError) as exc:
+            await client.connect()
+        if failure == 'notification':
+            assert str(exc.value) == 'original failure'
+        assert client.mcp_session == 'remote-id' and not client._ready
+        with pytest.raises(ValueError):
+            await client.list_tools()
+        await client.close()
+        assert session.attempts.count('DELETE') == 2 and client.mcp_session is None
+    asyncio.run(run())
+
+
+def test_sse_chunks_are_processed_once_and_bounded(monkeypatch):
+    company = SimpleNamespace(protocol_version='1.0', organization={'domain': 'example.com'}, source_url='https://example.com/.well-known/poppy.json', identifier='https://example.com', document={})
+    async def discover(_): return company
+    async def safe(_): pass
+    monkeypatch.setattr(module, 'discover_async', discover)
+    monkeypatch.setattr(module, '_assert_safe_url', safe)
+    monkeypatch.setattr(module, '_rate_limited', lambda *args: 0)
+    original = json.loads
+    parsed = []
+    def loads(value, *a, **kw):
+        parsed.append(1)
+        return original(value, *a, **kw)
+    ticks = []
+    class Chunks(httpx.AsyncByteStream):
+        def __init__(self, payload): self.payload = payload
+        async def __aiter__(self):
+            if self.payload.startswith(b':'):
+                asyncio.get_running_loop().call_soon(lambda: ticks.append(True))
+            for index in range(0, len(self.payload), 7):
+                yield self.payload[index:index + 7]
+    def handler(req):
+        body = original(req.content)
+        if req.url.path == '/oversize':
+            return httpx.Response(200, stream=Chunks(b':' + b'x' * (1024 * 1024 + 1)), headers={'content-type': 'text/event-stream'})
+        event = b'data: {"jsonrpc":"2.0","method":"notifications/progress"}\r\n\r\n'
+        final = ('data: '+json.dumps({'jsonrpc': '2.0', 'id': body['id'], 'result': {}})+'\r\n\r\n').encode()
+        return httpx.Response(200, stream=Chunks(event * 300 + final), headers={'content-type': 'text/event-stream'})
+    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    monkeypatch.setattr(module.json, 'loads', loads)
+    async def run():
+        async with SignedOutSession('example.com', client_id='https://agent.example/client', pairwise_user_id='user', signer=Signer(ec.generate_private_key(ec.SECP256R1()), 'key')) as s:
+            await s.task_coverage()
+            body = {'jsonrpc': '2.0', 'id': 'id', 'method': 'tools/list'}
+            await s._request('POST', 'https://example.com/mcp', authorize_url=lambda _: True, mcp_body=body)
+            assert len(parsed) == 301
+            with pytest.raises(ProtocolError, match='too large'):
+                await s._request('POST', 'https://example.com/oversize', authorize_url=lambda _: True, mcp_body=body)
+            assert ticks
+    asyncio.run(run())
+
+
+def test_concurrent_close_waits_for_failed_connect_cleanup():
+    endpoint = 'https://example.com/mcp'
+    class Session:
+        sid = 'sid'
+        company = SimpleNamespace(document={'apis': [{'type': 'mcp', 'url': endpoint}]})
+        def __init__(self): self.started = asyncio.Event(); self.release = asyncio.Event(); self.deletes = 0
+        async def _request(self, method, url, **kwargs):
+            if method == 'DELETE':
+                self.deletes += 1
+                return SimpleNamespace(status_code=204)
+            body = kwargs['mcp_body']
+            if body['method'] == 'initialize':
+                return SimpleNamespace(status_code=200, data={'jsonrpc': '2.0', 'id': body['id'], 'result': {'protocolVersion': '2025-11-25', 'capabilities': {'tools': {}}}}, headers={'mcp-session-id': 'remote-id'})
+            self.started.set()
+            await self.release.wait()
+            raise ProtocolError('notification failed')
+    async def run():
+        session = Session()
+        client = MCPClient(session, endpoint, authorize_tool=lambda *args: False)
+        connecting = asyncio.create_task(client.connect())
+        await session.started.wait()
+        closing = asyncio.create_task(client.close())
+        await asyncio.sleep(0)
+        assert not closing.done()
+        session.release.set()
+        with pytest.raises(ProtocolError, match='notification failed'):
+            await connecting
+        await closing
+        assert session.deletes == 1 and client.mcp_session is None
+    asyncio.run(run())

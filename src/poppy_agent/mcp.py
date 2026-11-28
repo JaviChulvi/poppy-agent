@@ -18,6 +18,7 @@ class MCPClient:
         self.session, self.endpoint, self.authorize_tool = session, endpoint, authorize_tool
         self.sid = session.sid
         self.version = self.mcp_session = None
+        self._ready = False
         self.tools = {}
         self._lock = asyncio.Lock()
 
@@ -60,35 +61,46 @@ class MCPClient:
                 'protocolVersion': '2025-11-25', 'capabilities': {},
                 'clientInfo': {'name': 'poppy-agent', 'version': '0.1'}})
             version = result.get('protocolVersion')
-            if version not in ('2025-11-25', '2025-06-18'):
-                raise ProtocolError('Unsupported MCP version', code='unsupported_mcp_version')
-            if not isinstance(result.get('capabilities'), dict) or 'tools' not in result['capabilities']:
-                raise ProtocolError('MCP server does not advertise tools')
             session_id = headers.get('mcp-session-id')
-            if session_id is not None and (len(session_id) > 256 or not re.fullmatch(r'[\x21-\x7e]+', session_id)):
+            if session_id is not None and (not isinstance(session_id, str) or len(session_id) > 256 or not re.fullmatch(r'[\x21-\x7e]+', session_id)):
                 raise ProtocolError('Invalid MCP session ID')
-            self.version, self.mcp_session = version, session_id
+            self.version = version if version in ('2025-11-25', '2025-06-18') else '2025-11-25'
+            self.mcp_session = session_id
             try:
+                if version not in ('2025-11-25', '2025-06-18'):
+                    raise ProtocolError('Unsupported MCP version', code='unsupported_mcp_version')
+                if not isinstance(result.get('capabilities'), dict) or 'tools' not in result['capabilities']:
+                    raise ProtocolError('MCP server does not advertise tools')
                 await self._exchange('notifications/initialized', {}, notification=True)
             except BaseException:
-                self.version = self.mcp_session = None
+                try:
+                    await self._close_locked()
+                except BaseException:
+                    pass
                 raise
+            self._ready = True
             return {'protocol_version': version, 'server_info': result.get('serverInfo')}
+
+    async def _close_locked(self):
+        self._ready = False
+        if self.mcp_session and self.sid == self.session.sid:
+            headers = {'Mcp-Session-Id': self.mcp_session, 'MCP-Protocol-Version': self.version}
+            response = await self.session._request('DELETE', self.endpoint, authorize_url=lambda url: url == self.endpoint,
+                                                   mcp_headers=headers, mcp_cleanup=True)
+            if response.status_code not in (200, 204, 405):
+                raise ProtocolError('MCP session termination failed', status_code=response.status_code)
+        self.version = self.mcp_session = None
+        self.tools.clear()
 
     async def close(self):
         """Ask the server to terminate its MCP transport session, if it created one."""
         async with self._lock:
-            if self.mcp_session and self.sid == self.session.sid:
-                headers = {'Mcp-Session-Id': self.mcp_session, 'MCP-Protocol-Version': self.version}
-                await self.session._request('DELETE', self.endpoint, authorize_url=lambda url: url == self.endpoint,
-                                            mcp_headers=headers, mcp_cleanup=True)
-            self.version = self.mcp_session = None
-            self.tools.clear()
+            await self._close_locked()
 
     async def list_tools(self, *, cursor=None):
         """Return one bounded page; caller uses nextCursor to request another."""
         async with self._lock:
-            if not self.version:
+            if not self._ready:
                 raise ValueError('MCP client is not connected')
             if cursor is not None and (not isinstance(cursor, str) or len(cursor) > 1024):
                 raise ValueError('Invalid cursor')
@@ -110,7 +122,7 @@ class MCPClient:
     async def call_tool(self, name, arguments):
         """Call only a previously listed tool when the trusted host approves this call."""
         async with self._lock:
-            if not self.version or name not in self.tools or not isinstance(arguments, dict):
+            if not self._ready or name not in self.tools or not isinstance(arguments, dict):
                 raise ValueError('Listed MCP tool and object arguments required')
             if len(json.dumps(arguments, ensure_ascii=True)) > 32000:
                 raise ValueError('MCP arguments too large')

@@ -16,7 +16,7 @@ def test_host_exposes_coverage_and_requires_operator_binding(monkeypatch):
         async def __aexit__(self, *a): pass
         async def task_coverage(self): return {'excluded_tasks': [{'task': 'Close account'}]}
     class Client(ActualClient):
-        async def connect(self): self.version = '2025-11-25'
+        async def connect(self): self.version, self._ready = '2025-11-25', True
         async def list_tools(self, *, cursor=None):
             self.tools['business_info'] = {'name': 'business_info'}
             return {'tools': list(self.tools.values()), 'next_cursor': None}

@@ -114,15 +114,40 @@ class SignedOutSession:
                 if response.headers.get('content-encoding', 'identity').lower().strip() != 'identity':
                     raise ProtocolError('Compressed response is not supported', status_code=response.status_code)
                 content = bytearray()
-                is_sse = mcp_body is not None and response.headers.get('content-type', '').lower().split(';')[0].strip() == 'text/event-stream'
+                is_sse = (mcp_body is not None and response.status_code == 200 and
+                          response.headers.get('content-type', '').lower().split(';')[0].strip() == 'text/event-stream')
+                total = scan = last_yield = 0
+                event_data = []
+                lines_processed = 0
                 async for chunk in response.aiter_bytes():
-                    content.extend(chunk)
-                    if len(content) > 1024 * 1024:
+                    total += len(chunk)
+                    if total > 1024 * 1024:
                         raise ProtocolError('Response too large')
-                    if is_sse:
-                        raw = bytes(content).replace(b'\r\n', b'\n')
-                        for event in raw.split(b'\n\n')[:-1]:
-                            payload = b'\n'.join(line[5:].lstrip(b' ') for line in event.split(b'\n') if line.startswith(b'data:'))
+                    content.extend(chunk)
+                    if is_sse and total - last_yield >= 65536:
+                        last_yield = total
+                        await asyncio.sleep(0)
+                    if not is_sse:
+                        continue
+                    start = 0
+                    while True:
+                        end = content.find(b'\n', scan)
+                        if end < 0:
+                            scan = len(content)
+                            break
+                        line = bytes(content[start:end])
+                        if line.endswith(b'\r'):
+                            line = line[:-1]
+                        start = scan = end + 1
+                        lines_processed += 1
+                        if lines_processed % 256 == 0:
+                            await asyncio.sleep(0)
+                        if line.startswith(b'data:'):
+                            value = line[5:]
+                            event_data.append(value[1:] if value.startswith(b' ') else value)
+                        elif not line:
+                            payload = b'\n'.join(event_data)
+                            event_data.clear()
                             if not payload:
                                 continue
                             try:
@@ -131,6 +156,11 @@ class SignedOutSession:
                                 raise ProtocolError('Invalid MCP event') from exc
                             if isinstance(message, dict) and message.get('id') == mcp_body.get('id') and ('result' in message or 'error' in message):
                                 return SessionResponse(response.status_code, message, dict(response.headers))
+                    if start:
+                        del content[:start]
+                        scan -= start
+                if is_sse:
+                    raise ProtocolError('MCP stream ended without a response')
                 if 300 <= response.status_code < 400:
                     raise ProtocolError('Redirect refused', status_code=response.status_code)
                 if mcp_cleanup and response.status_code in (200, 204, 405):
