@@ -224,6 +224,28 @@ class Host:
                         action = "send"
                 if uncertain and action not in ("read", "handoff", "cancel_handoff", "discard"):
                     raise HandoffOutcomeUnknown(*uncertain)
+                if action == "continue_privately":
+                    if domain is not None or text is not None or retry:
+                        return {"success": False, "error": "invalid_input"}
+                    authorization = getattr(conversation, "pending_authorization", None)
+                    if (not isinstance(authorization, dict) or not authorization.get("scope") or authorization.get("unresolved")
+                            or getattr(conversation, "pending_authorization_anchor", None) != (conversation.conversation_id, conversation.cursor)):
+                        return {"success": False, "error": "no_delivered_authorization", "session": handle}
+                    from .continuation import save
+                    checkpoint = conversation.export_checkpoint()
+                    reference = save(conversation.domain, checkpoint, authorization)
+                    del self.sessions[session]
+                    try:
+                        await conversation.__aexit__(None, None, None)
+                    except Exception:
+                        pass
+                    return {"success": True, "reference": reference,
+                            "command": "poppy-hermes-auth continue-conversation " + conversation.domain + " --reference " + reference,
+                            "message": "The conversation is parked. The operator must review access in a private terminal; no account access has been granted."}
+                if action == "send" and getattr(conversation, "pending_authorization", None):
+                    if text == conversation.pending_authorization.get("task"):
+                        return {"success": False, "error": "message_already_accepted", "session": handle,
+                                "message": "The company accepted that message; do not resend it."}
                 if action == "discard":
                     del self.sessions[session]
                     await conversation.__aexit__(None, None, None)
@@ -301,6 +323,43 @@ class Host:
                 return {"success": False, "error": "response_too_large", "session": handle}
             conversation.output_pending = False
             conversation.needs_read = payload["needs_read"]
+            events = payload["reply"].get("events", [])
+            authorizations = [event for event in events if isinstance(event, dict) and event.get("type") == "authorization"]
+            if hasattr(conversation, "acknowledge_events") and hasattr(reply, "events"):
+                conversation.acknowledge_events()
+            if not authorizations and getattr(conversation, "pending_authorization", None):
+                anchor = getattr(conversation, "pending_authorization_anchor", None)
+                if (action in ("send", "retry_message") or anchor != (conversation.conversation_id, conversation.cursor) or events
+                        or payload["reply"].get("closed") is True):
+                    conversation.pending_authorization = None
+                    conversation.pending_authorization_anchor = None
+            if authorizations and payload["reply"].get("closed") is True:
+                conversation.pending_authorization = None
+                conversation.pending_authorization_anchor = None
+            elif authorizations:
+                conversation.pending_authorization_anchor = (conversation.conversation_id, conversation.cursor)
+                conversation.pending_authorization = {"unresolved": True, "task": getattr(conversation, "coverage_task", None)}
+                payload["message"] = "The company requested account access after accepting the message. Do not resend it. Multiple or invalid authorization needs could not be prepared for private continuation; tell the user this need remains unresolved."
+                event = authorizations[0] if len(authorizations) == 1 else None
+                scope = event.get("scope") if event else None
+                error = event.get("error") if event else None
+                event_id = event.get("id") if event else None
+                task = getattr(conversation, "coverage_task", None)
+                if (isinstance(scope, str) and 0 < len(scope) <= 512 and all(re.fullmatch(r'[\x21\x23-\x5b\x5d-\x7e]+', part) for part in scope.split(' '))
+                        and isinstance(error, str) and 0 < len(error) <= 128 and isinstance(event_id, str) and event_id
+                        and isinstance(task, str) and task):
+                    auth = conversation.company.document.get("auth", {})
+                    descriptions = auth.get("scopes", {}) if isinstance(auth, dict) else {}
+                    hints = auth.get("scope_hints", {}) if isinstance(auth, dict) else {}
+                    descriptions = descriptions if isinstance(descriptions, dict) else {}
+                    hints = hints if isinstance(hints, dict) else {}
+                    conversation.pending_authorization = {"scope": scope, "error": error, "event_id": event_id, "task": task,
+                        "scope_descriptions": {part: descriptions[part] for part in scope.split(' ') if isinstance(descriptions.get(part), str)},
+                        "scope_hints": {part: hints[part] for part in scope.split(' ') if isinstance(hints.get(part), dict)},
+                        "company_name": conversation.company.organization.get("name", conversation.domain)}
+                    payload["message"] = "The company requested account authorization after accepting the message. Do not resend it or poll while waiting for sign-in. Keep the conversation open and offer private continuation if the user wants it; the user can also decline and continue signed out."
+                    if error not in ("invalid_token", "insufficient_scope"):
+                        payload["message"] += " The company supplied an unrecognized authorization error; reauthorization for its listed scope is needed."
             return payload
         except UnsupportedConversation:
             return {"success": False, "error": "unsupported_conversation",
@@ -335,7 +394,10 @@ class Host:
                                                  conversation.uncertain_message_id if action == "retry_message" else None)
                 return payload
             code = exc.code if isinstance(exc.code, str) and re.fullmatch(r"[a-z0-9_]{1,64}", exc.code) else "protocol_error"
-            return {"success": False, "error": code, "message": "The protocol request failed.", "session": handle}
+            message = "The protocol request failed."
+            if code in ("invalid_token", "insufficient_scope"):
+                message = "The request was rejected for account authorization. Do not automatically resend the message; this is not a delivered authorization event."
+            return {"success": False, "error": code, "message": message, "session": handle}
         except Exception:
             if reply_received:
                 conversation.cursor = previous_cursor

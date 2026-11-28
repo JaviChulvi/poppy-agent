@@ -1903,3 +1903,269 @@ def test_prepare_skills_configured_unsupported_version_uses_session_discovery(mo
         assert seen == ['example.com'] and not host.sessions
     finally:
         host.loop.call_soon_threadsafe(host.loop.stop)
+
+
+def test_private_continuation_requires_delivered_event_and_parks_handle(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from cryptography.hazmat.primitives import serialization
+    import poppy_hermes.host as host_module
+    from poppy_hermes.continuation import claim
+    key = ec.generate_private_key(ec.SECP256R1())
+    key_path = tmp_path / 'key.pem'
+    key_path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    for name, value in {'POPPY_SINGLE_USER': '1', 'POPPY_CLIENT_ID': 'https://agent.example/client',
+                        'POPPY_KEY_PATH': str(key_path), 'POPPY_KEY_ID': 'key', 'POPPY_USER_ID': 'user',
+                        'POPPY_STATE_DIR': str(tmp_path / 'state')}.items():
+        monkeypatch.setenv(name, value)
+    class Page:
+        working = False
+        has_more = False
+        events = [{'id': 'ev1', 'type': 'authorization', 'scope': 'orders:read', 'error': 'insufficient_scope'}]
+        def model_dump(self, **kwargs): return {'events': self.events, 'working': False, 'has_more': False}
+    class Conversation:
+        def __init__(self, domain, **kwargs):
+            self.domain = domain
+            self.cursor = 'cur1'
+            self.conversation_id = 'cnv'
+            self.uncertain_message_id = self.uncertain_handoff = None
+            self.company = SimpleNamespace(organization={'name': 'Example'}, document={'auth': {'scopes': {'orders:read': 'Read orders'}}})
+            self.acked = False
+        async def __aenter__(self): return self
+        async def __aexit__(self, *_): self.closed = True
+        async def send(self, text, **kwargs): return Page()
+        def acknowledge_events(self): self.acked = True
+        def export_checkpoint(self):
+            assert self.acked
+            return {'conversation_id': 'private-cid', 'cursor': self.cursor}
+    monkeypatch.setattr(host_module, 'SignedOutConversation', Conversation)
+    host = host_module.Host()
+    try:
+        start = host.call('start', domain='example.com', text='Where is my order?')
+        assert start['success'] and 'do not resend' in start['message'].lower()
+        session = start['session']
+        assert host.call('send', session=session, text='Where is my order?')['error'] == 'message_already_accepted'
+        result = host.call('continue_privately', session=session)
+        assert result['success'] and result['command'] == f"poppy-hermes-auth continue-conversation example.com --reference {result['reference']}"
+        assert 'private-cid' not in json.dumps(result)
+        assert host.call('read', session=session)['error'] == 'unknown_session'
+        with claim('example.com', result['reference']) as item:
+            assert item.data['checkpoint']['conversation_id'] == 'private-cid'
+            assert item.data['authorization']['task'] == 'Where is my order?'
+            assert item.data['authorization']['scope_descriptions'] == {'orders:read': 'Read orders'}
+            item.update({**item.data, 'account_key': 'test-account'})
+        with claim('example.com', result['reference']) as item:
+            assert item.data['account_key'] == 'test-account'
+            item.consume()
+        with pytest.raises(ValueError):
+            with claim('example.com', result['reference']): pass
+    finally:
+        host.loop.call_soon_threadsafe(host.loop.stop)
+        host.thread.join()
+
+
+def test_receipts_bind_identity_expire_and_updates_survive_exception(monkeypatch, tmp_path):
+    import sqlite3
+    from poppy_hermes.continuation import save, claim
+    for name, value in {'POPPY_SINGLE_USER': '1', 'POPPY_CLIENT_ID': 'https://agent.example/client',
+                        'POPPY_USER_ID': 'one', 'POPPY_STATE_DIR': str(tmp_path / 'state')}.items():
+        monkeypatch.setenv(name, value)
+    ref = save('example.com', {'cursor': 'private'}, {'scope': 'orders:read'})
+    with pytest.raises(RuntimeError):
+        with claim('example.com', ref) as item:
+            item.update({**item.data, 'account_key': 'bound'})
+            raise RuntimeError('process interrupted')
+    with claim('example.com', ref) as item:
+        assert item.data['account_key'] == 'bound'
+    monkeypatch.setenv('POPPY_USER_ID', 'two')
+    with pytest.raises(ValueError):
+        with claim('example.com', ref): pass
+    monkeypatch.setenv('POPPY_USER_ID', 'one')
+    with sqlite3.connect(tmp_path / 'state' / 'continuations.sqlite3') as db:
+        db.execute('UPDATE receipts SET expires = 0')
+    with pytest.raises(ValueError):
+        with claim('example.com', ref): pass
+
+
+@pytest.mark.parametrize('error,working,has_more', [('new_error', True, True), ('insufficient_scope', False, False)])
+def test_private_handoff_unknown_error_and_incomplete_page(monkeypatch, tmp_path, error, working, has_more):
+    from types import SimpleNamespace
+    from cryptography.hazmat.primitives import serialization
+    import poppy_hermes.host as host_module
+    key = ec.generate_private_key(ec.SECP256R1())
+    key_path = tmp_path / 'key.pem'
+    key_path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    for name, value in {'POPPY_SINGLE_USER':'1', 'POPPY_CLIENT_ID':'https://agent.example/client',
+                        'POPPY_KEY_PATH':str(key_path), 'POPPY_KEY_ID':'key', 'POPPY_USER_ID':'user',
+                        'POPPY_STATE_DIR':str(tmp_path / 'state')}.items(): monkeypatch.setenv(name, value)
+    class Page:
+        events = [{'id':'event', 'type':'authorization', 'error':error, 'scope':'orders:read'}]
+        def __init__(self): self.working, self.has_more = working, has_more
+        def model_dump(self, **kwargs): return {'events':self.events, 'working':working, 'has_more':has_more}
+    class Conversation:
+        def __init__(self, domain, **kwargs):
+            self.domain, self.cursor = domain, 'cursor'
+            self.conversation_id = 'cnv'
+            self.uncertain_message_id = self.uncertain_handoff = None
+            self.company = SimpleNamespace(organization={'name':'Example'}, document={'auth':{}})
+        async def __aenter__(self): return self
+        async def __aexit__(self, *_): pass
+        async def send(self, text, **kwargs): return Page()
+        def acknowledge_events(self): self.acked = True
+        def export_checkpoint(self):
+            assert self.acked
+            return {'cursor':self.cursor}
+    monkeypatch.setattr(host_module, 'SignedOutConversation', Conversation)
+    host = host_module.Host()
+    try:
+        response = host.call('start', domain='example.com', text='Track order')
+        assert response['success'] and 'do not resend' in response['message'].lower()
+        if error == 'new_error': assert 'unrecognized' in response['message']
+        assert host.call('continue_privately', session=response['session'])['success']
+    finally:
+        host.loop.call_soon_threadsafe(host.loop.stop)
+        host.thread.join()
+
+
+def test_rejected_auth_challenge_never_creates_receipt_or_retries(monkeypatch, tmp_path):
+    from cryptography.hazmat.primitives import serialization
+    import poppy_hermes.host as host_module
+    from poppy_agent.conversation import ProtocolError
+    key = ec.generate_private_key(ec.SECP256R1())
+    key_path = tmp_path / 'key.pem'
+    key_path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    for name, value in {'POPPY_SINGLE_USER':'1', 'POPPY_CLIENT_ID':'https://agent.example/client',
+                        'POPPY_KEY_PATH':str(key_path), 'POPPY_KEY_ID':'key', 'POPPY_USER_ID':'user',
+                        'POPPY_STATE_DIR':str(tmp_path / 'state')}.items(): monkeypatch.setenv(name, value)
+    calls = []
+    class Conversation:
+        def __init__(self, domain, **kwargs): self.domain = domain
+        async def __aenter__(self): return self
+        async def __aexit__(self, *_): pass
+        async def send(self, text, **kwargs):
+            calls.append(text)
+            raise ProtocolError('Rejected', status_code=401, code='invalid_token')
+    monkeypatch.setattr(host_module, 'SignedOutConversation', Conversation)
+    host = host_module.Host()
+    try:
+        response = host.call('start', domain='example.com', text='Track order')
+        assert response['error'] == 'invalid_token' and 'not a delivered authorization event' in response['message']
+        assert host.call('continue_privately', session=response['session'])['error'] == 'no_delivered_authorization'
+        assert calls == ['Track order']
+    finally:
+        host.loop.call_soon_threadsafe(host.loop.stop)
+        host.thread.join()
+
+
+@pytest.mark.parametrize('advance,closed', [(True, False), (False, True)])
+def test_private_handoff_invalidated_after_conversation_progress(monkeypatch, tmp_path, advance, closed):
+    from types import SimpleNamespace
+    from cryptography.hazmat.primitives import serialization
+    import poppy_hermes.host as host_module
+    key = ec.generate_private_key(ec.SECP256R1())
+    path = tmp_path / 'key.pem'
+    path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    for name, value in {'POPPY_SINGLE_USER':'1', 'POPPY_CLIENT_ID':'https://agent.example/client',
+                        'POPPY_KEY_PATH':str(path), 'POPPY_KEY_ID':'key', 'POPPY_USER_ID':'user',
+                        'POPPY_STATE_DIR':str(tmp_path / 'state')}.items(): monkeypatch.setenv(name, value)
+    class Page:
+        working = has_more = False
+        def __init__(self, events, closed=False): self.events, self.closed = events, closed
+        def model_dump(self, **kwargs): return {'events':self.events, 'closed':self.closed}
+    class Conversation:
+        def __init__(self, domain, **kwargs):
+            self.domain, self.conversation_id, self.cursor = domain, 'cnv', 'cur1'
+            self.uncertain_message_id = self.uncertain_handoff = None
+            self.company = SimpleNamespace(organization={'name':'Example'}, document={'auth':{}})
+        async def __aenter__(self): return self
+        async def __aexit__(self, *_): pass
+        async def send(self, text, **kwargs):
+            return Page([{'id':'event','type':'authorization','error':'insufficient_scope','scope':'orders:read'}])
+        async def read_events(self, **kwargs):
+            if advance: self.cursor = 'cur2'
+            return Page([], closed)
+        def acknowledge_events(self): pass
+        def export_checkpoint(self): return {'cursor':self.cursor}
+    monkeypatch.setattr(host_module, 'SignedOutConversation', Conversation)
+    host = host_module.Host()
+    try:
+        start = host.call('start', domain='example.com', text='Track order')
+        assert host.call('read', session=start['session'])['success']
+        assert host.call('continue_privately', session=start['session'])['error'] == 'no_delivered_authorization'
+        assert not (tmp_path / 'state' / 'continuations.sqlite3').exists()
+    finally:
+        host.loop.call_soon_threadsafe(host.loop.stop)
+        host.thread.join()
+
+
+def test_rejected_followup_preserves_delivered_authorization(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from cryptography.hazmat.primitives import serialization
+    import poppy_hermes.host as host_module
+    from poppy_agent.conversation import ProtocolError
+    key = ec.generate_private_key(ec.SECP256R1())
+    path = tmp_path / 'key.pem'
+    path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    for name, value in {'POPPY_SINGLE_USER':'1', 'POPPY_CLIENT_ID':'https://agent.example/client',
+                        'POPPY_KEY_PATH':str(path), 'POPPY_KEY_ID':'key', 'POPPY_USER_ID':'user',
+                        'POPPY_STATE_DIR':str(tmp_path / 'state')}.items(): monkeypatch.setenv(name, value)
+    class Page:
+        events = [{'id':'event','type':'authorization','error':'insufficient_scope','scope':'orders:read'}]
+        working = has_more = False
+        def model_dump(self, **kwargs): return {'events':self.events}
+    class Conversation:
+        def __init__(self, domain, **kwargs):
+            self.domain, self.conversation_id, self.cursor = domain, 'cnv', 'cur1'
+            self.uncertain_message_id = self.uncertain_handoff = None
+            self.company = SimpleNamespace(organization={'name':'Example'}, document={'auth':{}})
+        async def __aenter__(self): return self
+        async def __aexit__(self, *_): pass
+        async def send(self, text, **kwargs):
+            if text == 'Other question': raise ProtocolError('rejected', code='invalid_token')
+            return Page()
+        def acknowledge_events(self): pass
+        def export_checkpoint(self): return {'cursor':self.cursor}
+    monkeypatch.setattr(host_module, 'SignedOutConversation', Conversation)
+    host = host_module.Host()
+    try:
+        start = host.call('start', domain='example.com', text='Track order')
+        assert host.call('send', session=start['session'], text='Other question')['error'] == 'invalid_token'
+        assert host.call('continue_privately', session=start['session'])['success']
+    finally:
+        host.loop.call_soon_threadsafe(host.loop.stop)
+        host.thread.join()
+
+
+def test_closed_page_authorization_cannot_create_continuation(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from cryptography.hazmat.primitives import serialization
+    import poppy_hermes.host as host_module
+    key = ec.generate_private_key(ec.SECP256R1())
+    path = tmp_path / 'key.pem'
+    path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    for name, value in {'POPPY_SINGLE_USER':'1', 'POPPY_CLIENT_ID':'https://agent.example/client',
+                        'POPPY_KEY_PATH':str(path), 'POPPY_KEY_ID':'key', 'POPPY_USER_ID':'user',
+                        'POPPY_STATE_DIR':str(tmp_path / 'state')}.items(): monkeypatch.setenv(name, value)
+    class Page:
+        working = has_more = False
+        events = [{'id':'event','type':'authorization','error':'insufficient_scope','scope':'orders:read'}]
+        def model_dump(self, **kwargs): return {'events':self.events, 'closed':True}
+    class Conversation:
+        def __init__(self, domain, **kwargs):
+            self.domain, self.conversation_id, self.cursor = domain, 'cnv', 'cur1'
+            self.uncertain_message_id = self.uncertain_handoff = None
+            self.company = SimpleNamespace(organization={'name':'Example'}, document={'auth':{}})
+        async def __aenter__(self): return self
+        async def __aexit__(self, *_): pass
+        async def send(self, text, **kwargs): return Page()
+        def acknowledge_events(self): pass
+        def export_checkpoint(self): pytest.fail('closed conversation must not export')
+    monkeypatch.setattr(host_module, 'SignedOutConversation', Conversation)
+    host = host_module.Host()
+    try:
+        result = host.call('start', domain='example.com', text='Track order')
+        assert result['success'] and result['reply']['closed'] is True
+        assert host.call('continue_privately', session=result['session'])['error'] == 'no_delivered_authorization'
+        assert not (tmp_path / 'state' / 'continuations.sqlite3').exists()
+    finally:
+        host.loop.call_soon_threadsafe(host.loop.stop)
+        host.thread.join()
