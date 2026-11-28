@@ -265,3 +265,55 @@ def test_version_rejection_rediscovers_but_same_wire_version_does_not_retry(page
     run(exercise())
     assert len(discoveries) == 2
     assert [r.url.path for r in calls] == ['/tasks', '/page']
+
+
+def test_renewed_exclusions_block_concurrent_page(page_setup, monkeypatch):
+    calls = []
+    def handle(req):
+        calls.append(req)
+        if req.url.path == '/tasks':
+            return httpx.Response(200, json={'excluded_tasks': [{'task': 'Anything'}]} if len(calls) > 1 else {})
+        return httpx.Response(400, json={'error': 'session_ended'})
+    monkeypatch.setattr(session_module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handle)))
+    async def exercise():
+        published, resume = asyncio.Event(), asyncio.Event()
+        original = SignedOutSession._task_coverage
+        async def pause(self, *, page_recovery=False):
+            result = await original(self, page_recovery=page_recovery)
+            if page_recovery:
+                published.set()
+                await resume.wait()
+            return result
+        monkeypatch.setattr(SignedOutSession, '_task_coverage', pause)
+        async with page_session() as s:
+            await s.task_coverage()
+            first = asyncio.create_task(s.read_page('https://example.com/page', authorize_page=lambda _: True))
+            await published.wait()
+            second = asyncio.create_task(s.read_page('https://example.com/other', authorize_page=lambda _: True))
+            await asyncio.sleep(0)
+            resume.set()
+            for task in (first, second):
+                with pytest.raises(ProtocolError) as exc:
+                    await task
+                assert exc.value.code == 'coverage_required'
+    run(exercise())
+    assert [r.url.path for r in calls] == ['/tasks', '/page', '/tasks']
+
+
+def test_renewal_coverage_rejection_does_not_rotate_again(page_setup, monkeypatch):
+    calls = []
+    def handle(req):
+        calls.append(req)
+        if len(calls) == 1:
+            return httpx.Response(200, json={})
+        return httpx.Response(400, json={'error': 'session_ended'})
+    monkeypatch.setattr(session_module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handle)))
+    async def exercise():
+        async with page_session() as s:
+            await s.task_coverage()
+            with pytest.raises(ProtocolError) as exc:
+                await s.read_page('https://example.com/page', authorize_page=lambda _: True)
+            assert exc.value.code == 'session_ended'
+            assert s.sid == claims(calls[-1])['sid'] != claims(calls[-2])['sid']
+    run(exercise())
+    assert [r.url.path for r in calls] == ['/tasks', '/page', '/tasks']

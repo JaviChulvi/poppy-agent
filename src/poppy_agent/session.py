@@ -298,10 +298,7 @@ class SignedOutSession:
                         await discover_async(self.domain)
                         raise
                     self.sid = expected_sid = secrets.token_urlsafe(24)
-                coverage = await self.task_coverage()
-                async with self._lock:
-                    if self.sid != expected_sid:
-                        raise ProtocolError('Session changed; check task coverage again', code='coverage_required') from exc
+                    coverage = await self._task_coverage(page_recovery=True)
                     if coverage and coverage.get('excluded_tasks'):
                         self._coverage_sid = None
                         hold = ProtocolError('Session changed; check task coverage again', code='coverage_required')
@@ -538,6 +535,9 @@ class SignedOutSession:
 
     async def task_coverage(self):
         """Fetch untrusted coverage for this session only; None means not advertised."""
+        return await self._task_coverage()
+
+    async def _task_coverage(self, *, page_recovery=False):
         self._skill_index = None
         self._feedback_coverage = None
         self._skill_generation += 1
@@ -552,7 +552,10 @@ class SignedOutSession:
         endpoint = tasks['endpoint']
         endpoint = str(httpx.URL(endpoint))
         try:
-            result = await self._request('GET', endpoint, authorize_url=lambda url: url == endpoint, coverage=True)
+            if page_recovery:
+                result = await self._request_locked('GET', endpoint, lambda url: url == endpoint, False)
+            else:
+                result = await self._request('GET', endpoint, authorize_url=lambda url: url == endpoint, coverage=True)
         except ProtocolError as exc:
             if exc.code != 'coverage_required':
                 raise
