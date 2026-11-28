@@ -103,6 +103,13 @@ class CloseOutcomeUnknown(Exception):
         self.request_id = request_id
 
 
+class HandoffOutcomeUnknown(Exception):
+    """A handoff request may have reached the company; retry the same action and ID."""
+    def __init__(self, action, request_id):
+        super().__init__("The handoff outcome is unknown; retry the same action and request_id")
+        self.action, self.request_id = action, request_id
+
+
 class ProtocolError(Exception):
     def __init__(self, message, *, status_code=None, code="protocol_error"):
         super().__init__(message)
@@ -120,7 +127,7 @@ class RetryLater(ProtocolError):
 class Response:
     def __init__(self, data):
         self._data = data
-        for key in ("conversation_id", "cursor", "events", "working", "has_more", "closed"):
+        for key in ("conversation_id", "cursor", "events", "working", "has_more", "closed", "handoff", "responder"):
             if key in data:
                 setattr(self, key, data[key])
 
@@ -137,6 +144,8 @@ class SignedOutConversation:
         self._lock = asyncio.Lock()
         self.conversation_id = self.cursor = self.uncertain_message_id = None
         self.uncertain_close_id = None
+        self.uncertain_handoff = None
+        self.uncertain_send_kind = None
         self._close_accepted = False
         self.uncertain_text = self.uncertain_cursor = self.uncertain_wait = None
         self._seen_events = set()
@@ -334,17 +343,40 @@ class SignedOutConversation:
         self._pending_events = None
 
     async def send(self, text, *, wait=10, message_id=None):
+        """Send agent-authored text."""
+        return await self._send(text, wait=wait, message_id=message_id, kind=("agent", None, None))
+
+    async def send_user(self, text, *, wait=10, message_id=None):
+        """Send the user's own unmodified words; callers must authenticate their source."""
+        return await self._send(text, wait=wait, message_id=message_id, kind=("human", None, None))
+
+    async def start_direct(self, parent_conversation_id, *, text=None, user_requested_event_id=None, wait=10, request_id=None):
+        """Start a linked conversation, using only the user's own text when provided."""
+        if not isinstance(parent_conversation_id, str) or not _ID.fullmatch(parent_conversation_id):
+            raise ValueError("Invalid parent conversation ID")
+        if user_requested_event_id is not None and (not isinstance(user_requested_event_id, str) or not _ID.fullmatch(user_requested_event_id)):
+            raise ValueError("Invalid user requested event ID")
+        if text is None and user_requested_event_id is None:
+            raise ValueError("An opening message or user requested event is required")
+        return await self._send(text, wait=wait, message_id=request_id,
+                                kind=("human", parent_conversation_id, user_requested_event_id))
+
+    async def _send(self, text, *, wait, message_id, kind):
         async with self._lock:
             if self.uncertain_close_id:
                 raise CloseOutcomeUnknown(self.uncertain_close_id)
+            if self.uncertain_handoff:
+                raise HandoffOutcomeUnknown(*self.uncertain_handoff)
             if self._close_accepted:
                 raise ValueError("Close was accepted; no further messages can be sent")
             self._commit_events()
             if not isinstance(wait, int) or isinstance(wait, bool) or not 0 <= wait <= 10:
                 raise ValueError("wait must be between 0 and 10 seconds")
-            if not isinstance(text, str) or not text:
+            if not (text is None and kind[1] and kind[2]) and (not isinstance(text, str) or not text):
                 raise ValueError("Message text is required")
-            if self.uncertain_message_id and (message_id != self.uncertain_message_id or text != self.uncertain_text or wait != self.uncertain_wait):
+            if kind[1] and self.conversation_id:
+                raise ValueError("Direct conversation must be started on a new instance")
+            if self.uncertain_message_id and (message_id != self.uncertain_message_id or text != self.uncertain_text or wait != self.uncertain_wait or kind != self.uncertain_send_kind):
                 raise OutcomeUnknown(self.uncertain_message_id)
             message_id = message_id or secrets.token_urlsafe(24)
             if not isinstance(message_id, str) or not _ID.fullmatch(message_id):
@@ -352,15 +384,22 @@ class SignedOutConversation:
             was_uncertain = bool(self.uncertain_message_id)
             request_cursor = self.uncertain_cursor if was_uncertain else self.cursor
             latest_cursor = self.cursor
-            message = {"author": {"type": "agent"}, "text": text}
-            if request_cursor:
-                message["as_of_cursor"] = request_cursor
+            body = {"id": message_id}
+            if text is not None:
+                message = {"author": {"type": kind[0]}, "text": text}
+                if request_cursor and kind[0] == "agent":
+                    message["as_of_cursor"] = request_cursor
+                body["message"] = message
+            if kind[1]:
+                body["parent_conversation_id"] = kind[1]
+                if kind[2]:
+                    body["user_requested_event_id"] = kind[2]
             params = {"wait": wait}
             if request_cursor:
                 params["cursor"] = request_cursor
             path = "/" + self.conversation_id + "/messages" if self.conversation_id else ""
             try:
-                response = await self._request("POST", path, params=params, body={"id": message_id, "message": message})
+                response = await self._request("POST", path, params=params, body=body)
             except BaseException as exc:
                 if isinstance(exc, RetryLater):
                     raise
@@ -368,15 +407,53 @@ class SignedOutConversation:
                     raise
                 self.uncertain_message_id, self.uncertain_text = message_id, text
                 self.uncertain_cursor, self.uncertain_wait = request_cursor, wait
+                self.uncertain_send_kind = kind
                 if isinstance(exc, asyncio.CancelledError):
                     raise
                 raise OutcomeUnknown(message_id) from exc
             self.uncertain_message_id = self.uncertain_text = self.uncertain_cursor = self.uncertain_wait = None
+            self.uncertain_send_kind = None
             self.conversation_id = response.conversation_id
             if not was_uncertain or latest_cursor == request_cursor:
                 self.cursor = getattr(response, "cursor", None) or self.cursor
             if self._pending_events is not None:
                 self._pending_events = (self.cursor, self._pending_events[1])
+            return response
+
+    async def request_handoff(self, *, request_id=None):
+        """Ask the company for a person; acceptance is not confirmation they joined."""
+        return await self._handoff("request", request_id)
+
+    async def cancel_handoff(self, *, request_id=None):
+        """Ask to withdraw a handoff; read state to learn whether it took effect."""
+        return await self._handoff("cancel", request_id)
+
+    async def _handoff(self, action, request_id):
+        async with self._lock:
+            if self.conversation_id is None:
+                raise ValueError("Start the conversation before requesting a handoff")
+            if self.uncertain_close_id:
+                raise CloseOutcomeUnknown(self.uncertain_close_id)
+            if self._close_accepted:
+                raise ValueError("Close was accepted; no further requests can be sent")
+            if self.uncertain_message_id:
+                raise OutcomeUnknown(self.uncertain_message_id)
+            if self.uncertain_handoff and (action, request_id) != self.uncertain_handoff:
+                raise HandoffOutcomeUnknown(*self.uncertain_handoff)
+            request_id = request_id or secrets.token_urlsafe(24)
+            if not isinstance(request_id, str) or not _ID.fullmatch(request_id):
+                raise ValueError("Invalid request ID")
+            path = "/" + self.conversation_id + "/handoff" + ("/cancel" if action == "cancel" else "")
+            try:
+                response = await self._request("POST", path, params={}, body={"id": request_id})
+            except BaseException as exc:
+                if isinstance(exc, RetryLater) or (isinstance(exc, ProtocolError) and (exc.status_code, exc.code) in _POST_REJECTIONS):
+                    raise
+                self.uncertain_handoff = (action, request_id)
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                raise HandoffOutcomeUnknown(action, request_id) from exc
+            self.uncertain_handoff = None
             return response
 
     async def close(self, *, request_id=None):
@@ -386,6 +463,8 @@ class SignedOutConversation:
                 raise ValueError("Start the conversation before closing it")
             if self.uncertain_message_id:
                 raise OutcomeUnknown(self.uncertain_message_id)
+            if self.uncertain_handoff:
+                raise HandoffOutcomeUnknown(*self.uncertain_handoff)
             if self.uncertain_close_id and request_id != self.uncertain_close_id:
                 raise CloseOutcomeUnknown(self.uncertain_close_id)
             request_id = request_id or secrets.token_urlsafe(24)

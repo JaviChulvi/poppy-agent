@@ -852,3 +852,78 @@ def test_version_recovery_retry_unknown_preserves_message_id(monkeypatch):
             assert conversation.uncertain_message_id == 'fixed'
     asyncio.run(exercise())
     assert len(requests) == 2 and requests[0] == requests[1]
+
+
+def test_handoff_unknown_requires_identical_retry_and_reads_state(monkeypatch):
+    from poppy_agent.conversation import HandoffOutcomeUnknown
+    calls = []
+    async def handler(request):
+        calls.append((request.url.path, request.content))
+        if len(calls) == 1:
+            return httpx.Response(201, json=_page(cursor='evt_1'))
+        if len(calls) == 2:
+            raise httpx.ReadTimeout('lost', request=request)
+        if request.method == 'GET':
+            return httpx.Response(200, json=dict(_page(cursor='evt_2'), handoff='pending', responder='human'))
+        return httpx.Response(202, json={'conversation_id': 'cnv'})
+    _install_company(monkeypatch, handler)
+    async def exercise():
+        async with _conversation(ec.generate_private_key(ec.SECP256R1())) as c:
+            await c.send('start', wait=0)
+            with pytest.raises(HandoffOutcomeUnknown):
+                await c.request_handoff(request_id='h1')
+            with pytest.raises(HandoffOutcomeUnknown):
+                await c.cancel_handoff(request_id='h1')
+            with pytest.raises(HandoffOutcomeUnknown):
+                await c.send('next')
+            page = await c.read_events(wait=0)
+            assert page.handoff == 'pending' and page.responder == 'human'
+            await c.request_handoff(request_id='h1')
+            await c.cancel_handoff(request_id='h2')
+    asyncio.run(exercise())
+    assert calls[1] == calls[3]
+    assert calls[4][0] == '/conversations/cnv/handoff/cancel'
+    assert json.loads(calls[4][1]) == {'id': 'h2'}
+
+
+@pytest.mark.parametrize('opening', ['text', 'event'])
+def test_direct_conversation_and_user_authorship(monkeypatch, opening):
+    calls = []
+    async def handler(request):
+        calls.append(json.loads(request.content))
+        return httpx.Response(201 if len(calls) == 1 else 202, json=_page('direct', 'evt_1'))
+    _install_company(monkeypatch, handler)
+    async def exercise():
+        async with _conversation(ec.generate_private_key(ec.SECP256R1())) as c:
+            await c.start_direct('parent', text='Exact user words' if opening == 'text' else None,
+                                 user_requested_event_id='evt_request' if opening == 'event' else None, wait=0, request_id='start')
+            await c.send_user('Unchanged reply', wait=0, message_id='follow')
+    asyncio.run(exercise())
+    assert calls[0]['parent_conversation_id'] == 'parent'
+    if opening == 'event':
+        assert calls[0]['user_requested_event_id'] == 'evt_request' and 'message' not in calls[0]
+    else:
+        assert calls[0]['message'] == {'author': {'type': 'human'}, 'text': 'Exact user words'}
+    assert calls[1]['message'] == {'author': {'type': 'human'}, 'text': 'Unchanged reply'}
+
+
+def test_direct_start_unknown_retries_only_identical_user_request(monkeypatch):
+    from poppy_agent.conversation import OutcomeUnknown
+    requests = []
+    async def handler(request):
+        requests.append(request.content)
+        if len(requests) == 1:
+            raise httpx.ReadTimeout('lost', request=request)
+        return httpx.Response(201, json=_page('direct'))
+    _install_company(monkeypatch, handler)
+    async def exercise():
+        async with _conversation(ec.generate_private_key(ec.SECP256R1())) as c:
+            with pytest.raises(OutcomeUnknown):
+                await c.start_direct('parent', user_requested_event_id='evt', request_id='start', wait=0)
+            with pytest.raises(OutcomeUnknown):
+                await c.start_direct('other', user_requested_event_id='evt', request_id='start', wait=0)
+            with pytest.raises(OutcomeUnknown):
+                await c.send('not the same', message_id='start', wait=0)
+            await c.start_direct('parent', user_requested_event_id='evt', request_id='start', wait=0)
+    asyncio.run(exercise())
+    assert requests[0] == requests[1]
