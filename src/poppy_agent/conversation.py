@@ -48,6 +48,10 @@ def _jwt(header, claims, key):
     return data.decode() + "." + _b64(signature)
 
 
+class UnsupportedConversation(ValueError):
+    """The company does not advertise a supported signed-out conversation."""
+
+
 class Signer:
     """Create short-lived per-user delegated Session signatures from an identity key."""
     def __init__(self, key, key_id):
@@ -169,7 +173,7 @@ class SignedOutConversation:
             await _authorize_url(company.source_url, self.authorize_destination)
         protocol = next((p for p in document.get("agent", {}).get("protocols", []) if p.get("type") == "poppy"), None)
         if not protocol or protocol.get("access") == "signed_in":
-            raise ValueError("Company does not advertise a signed-out Poppy conversation")
+            raise UnsupportedConversation("Company does not advertise a signed-out Poppy conversation")
         endpoint = protocol["endpoint"]
         target = urlsplit(endpoint)
         if target.scheme != "https" or not target.hostname or target.port not in (None, 443) or target.username or target.password or target.query or target.fragment:
@@ -179,7 +183,7 @@ class SignedOutConversation:
                 raise ValueError("Conversation endpoint is not on the company domain")
             await _authorize_url(endpoint, self.authorize_destination)
         if not company.protocol_version.startswith("1."):
-            raise ValueError("Signed-out conversations require Poppy 1.x")
+            raise UnsupportedConversation("Signed-out conversations require Poppy 1.x")
         self.endpoint = endpoint
 
     async def __aexit__(self, *_):

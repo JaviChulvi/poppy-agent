@@ -1,6 +1,7 @@
 import asyncio
 import json
 
+import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
 from poppy_agent import DiscoveryError
 
@@ -25,7 +26,7 @@ def test_installed_hermes_requires_sdk_with_search_filter():
 
     dependency = next(Requirement(item) for item in requires("poppy-hermes")
                       if Requirement(item).name == "poppy-agent")
-    assert "0.1.3" not in dependency.specifier
+    assert "0.1.4" not in dependency.specifier
     assert version("poppy-agent") in dependency.specifier
 
 
@@ -394,9 +395,14 @@ def test_hermes_discovery_reports_protocol_and_api_types(monkeypatch):
     module.register(ctx)
     monkeypatch.setattr(module, "discover", lambda domain: SimpleNamespace(
         organization={"name": "Example", "domain": "example.com"}, source_url="https://example.com/.well-known/poppy.json", protocol_version="0.4",
-        interfaces={"agent": {"protocols": [{"type": "ucp"}]}, "apis": [{"type": "mcp"}], "web": {"disabled": True}}))
+        interfaces={"agent": {"protocols": [{"type": "ucp", "description": "Product questions"}]}, "apis": [{"type": "mcp", "description": "Catalog"}], "web": {"disabled": True}},
+        document={"extensions": {"ucp": [{"version": "1"}]}}))
     data = json.loads(ctx.tools["poppy_discover"]["handler"]({"domain": "example.com"}))
     assert data["interfaces"] == {"conversation_protocols": ["ucp"], "api_types": ["mcp"], "openapi": [], "web_advertised": True, "web_disabled": True}
+    assert data["agent_protocols"][0]["description"] == "Product questions"
+    assert data["apis"][0]["description"] == "Catalog"
+    assert data["extensions"] == [{"name": "ucp", "versions": ["1"]}]
+    assert data["poppy_conversation_supported"] is False
 
 
 def test_hermes_discovery_redacts_untrusted_error(monkeypatch):
@@ -617,3 +623,119 @@ def test_api_host_explicitly_proceeds_after_unavailable_coverage(monkeypatch):
     assert host.call('get', session=handle, operation_id='browse')['error'] == 'coverage_required'
     assert host.call('proceed_without_coverage', session=handle)['coverage_state'] == 'unavailable'
     assert host.call('get', session=handle, operation_id='browse')['success']
+
+
+@pytest.mark.parametrize("version,protocols,supported", [
+    ("1.0", [{"type": "ucp"}], False),
+    ("1.0", [], False),
+    ("1.0", [{"type": "poppy", "access": "signed_in"}], False),
+    ("0.4", [{"type": "poppy"}], False),
+    ("1.0", [{"type": "poppy", "access": "signed_out"}], True),
+])
+def test_conversation_start_routes_only_supported_protocol(monkeypatch, version, protocols, supported):
+    from types import SimpleNamespace
+    import poppy_hermes as module
+    class Context:
+        tools = {}
+        def register_tool(self, **kwargs):
+            self.tools[kwargs["name"]] = kwargs
+    ctx = Context()
+    module.register(ctx)
+    company = SimpleNamespace(protocol_version=version, interfaces={"agent": {"protocols": protocols}})
+    monkeypatch.setattr(module, "discover", lambda domain: company)
+    calls = []
+    monkeypatch.setattr(module, "converse", lambda *args, **kwargs: calls.append((args, kwargs)) or {"success": True})
+    result = json.loads(ctx.tools["poppy_conversation"]["handler"]({"action": "start", "domain": "example.com", "text": "hello"}))
+    assert bool(calls) is supported
+    assert result["success"] is supported
+    if not supported:
+        assert result["error"] == "unsupported_conversation"
+
+
+def test_discovery_limits_untrusted_descriptions(monkeypatch):
+    from types import SimpleNamespace
+    import poppy_hermes as module
+    class Context:
+        tools = {}
+        def register_tool(self, **kwargs):
+            self.tools[kwargs["name"]] = kwargs
+    ctx = Context()
+    module.register(ctx)
+    protocols = [{"type": "ucp", "description": "x" * 5000}] * 100
+    monkeypatch.setattr(module, "discover", lambda domain: SimpleNamespace(
+        organization={"name": "Example", "domain": "example.com"}, source_url="https://example.com/.well-known/poppy.json",
+        protocol_version="1.0", interfaces={"agent": {"protocols": protocols}}, document={"extensions": {}}))
+    data = json.loads(ctx.tools["poppy_discover"]["handler"]({"domain": "example.com"}))
+    assert len(data["agent_protocols"]) == 20
+    assert len(data["agent_protocols"][0]["description"]) == 500
+
+
+def test_tool_routing_hides_unconfigured_directory(monkeypatch):
+    import poppy_hermes as module
+    class Context:
+        tools = {}
+        def register_tool(self, **kwargs):
+            self.tools[kwargs["name"]] = kwargs
+    ctx = Context()
+    module.register(ctx)
+    search_tool = ctx.tools["poppy_search"]
+    monkeypatch.delenv("POPPY_SEARCH_URL", raising=False)
+    assert search_tool["check_fn"]() is False
+    monkeypatch.setenv("POPPY_SEARCH_URL", "https://index.example")
+    assert search_tool["check_fn"]() is True
+    assert "not a company's products or services" in search_tool["schema"]["description"]
+    assert "UCP Ask and MCP are not supported" in ctx.tools["poppy_conversation"]["schema"]["description"]
+
+
+@pytest.mark.parametrize('kind,expected,calls', [('supported', None, 1), ('ucp', 'unsupported_conversation', 1), ('limit', 'session_limit', 0)])
+def test_configured_start_discovers_once_through_sdk(monkeypatch, tmp_path, kind, expected, calls):
+    from types import SimpleNamespace
+    import httpx
+    import poppy_agent
+    import poppy_hermes as module
+    import poppy_hermes.host as hermes
+    from cryptography.hazmat.primitives import serialization
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    key_path = tmp_path / 'key.pem'
+    key_path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    for name, value in {'POPPY_SINGLE_USER': '1', 'POPPY_CLIENT_ID': 'https://agent.example/agent.json',
+                        'POPPY_KEY_PATH': str(key_path), 'POPPY_KEY_ID': 'key', 'POPPY_USER_ID': 'local',
+                        'POPPY_STATE_DIR': str(tmp_path / 'state')}.items():
+        monkeypatch.setenv(name, value)
+    discoveries = []
+    async def discover(domain):
+        discoveries.append(domain)
+        protocol = 'ucp' if kind == 'ucp' else 'poppy'
+        return SimpleNamespace(identifier='https://example.com', protocol_version='1.0', document={
+            'organization': {'domain': 'example.com'},
+            'agent': {'protocols': [{'type': protocol, 'endpoint': 'https://example.com/conversations'}]}})
+    async def safe_url(url):
+        pass
+    def handler(request):
+        return httpx.Response(201, json={'conversation_id': 'cnv', 'cursor': None, 'events': [], 'has_more': False,
+                                         'working': False, 'closed': False, 'handoff': 'none', 'responder': 'agent'})
+    monkeypatch.setattr(poppy_agent, 'discover_async', discover)
+    monkeypatch.setattr(poppy_agent, '_assert_safe_url', safe_url)
+    monkeypatch.setattr(poppy_agent, '_safe_client', lambda **kwargs: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    monkeypatch.setattr(module, 'discover', lambda domain: pytest.fail('unexpected adapter discovery'))
+    host = hermes.Host()
+    monkeypatch.setattr(hermes, '_host', host)
+    if kind == 'limit':
+        host.sessions.update({str(i): object() for i in range(32)})
+    class Context:
+        tools = {}
+        def register_tool(self, **kwargs):
+            self.tools[kwargs['name']] = kwargs
+    ctx = Context()
+    module.register(ctx)
+    try:
+        result = json.loads(ctx.tools['poppy_conversation']['handler']({'action': 'start', 'domain': 'example.com', 'text': 'hello'}))
+        assert result.get('error') == expected
+        assert len(discoveries) == calls
+        if kind == 'supported':
+            assert result['success']
+            assert host.call('discard', session=result['session'])['success']
+    finally:
+        host.loop.call_soon_threadsafe(host.loop.stop)
+        host.thread.join()
