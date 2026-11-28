@@ -1,0 +1,149 @@
+"""Operator-only device authorization; never registered as an agent tool."""
+import argparse
+import asyncio
+import fcntl
+import hashlib
+import json
+import os
+import stat
+import tempfile
+from pathlib import Path
+
+from cryptography.hazmat.primitives import serialization
+from poppy_agent import discover_async
+from poppy_agent.oauth import DeviceSignIn, OAuthError, Tokens
+from .host import _identity
+
+
+def _state(domain):
+    root = Path(os.environ.get('POPPY_STATE_DIR', str(Path.home() / '.local/state/poppy-agent')))
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = root.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError('State directory is not private')
+    user = os.environ['POPPY_USER_ID']
+    client = os.environ['POPPY_CLIENT_ID']
+    key = hashlib.sha256(json.dumps([domain.lower().rstrip('.'), user, client]).encode()).hexdigest()
+    return root, root / ('oauth-' + key + '.json')
+
+
+def _read(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd) as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise ValueError('Credential file is not private')
+        return json.load(source)
+
+
+def _write(root, path, data):
+    fd, temporary = tempfile.mkstemp(prefix='.oauth-', dir=root)
+    try:
+        with os.fdopen(fd, 'w') as out:
+            json.dump(data, out)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(temporary, path)
+        directory = os.open(root, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def _pack(tokens, domain):
+    key = tokens.dpop_key
+    return {'domain': domain, 'issuer': tokens.issuer, 'client_id': tokens.client_id,
+            'access_token': tokens.access_token, 'token_type': tokens.token_type,
+            'refresh_token': tokens.refresh_token, 'scopes': sorted(tokens.scopes),
+            'grant_scopes': sorted(tokens.grant_scopes), 'expires_in': tokens.expires_in,
+            'refresh_status': tokens.refresh_status,
+            'dpop_key': key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                         serialization.NoEncryption()).decode() if key else None}
+
+
+def _unpack(data):
+    key = serialization.load_pem_private_key(data['dpop_key'].encode(), password=None) if data['dpop_key'] else None
+    return Tokens(data['access_token'], data['token_type'], data['refresh_token'],
+                  frozenset(data['scopes']), key, data['expires_in'], frozenset(data['grant_scopes']),
+                  data['issuer'], data['client_id'], data['refresh_status'])
+
+
+async def run(action, domain, scopes):
+    client_id, signer, _, authorize = _identity(domain, destinations_env='POPPY_AUTH_DESTINATIONS')
+    root, path = _state(domain)
+    lock_fd = os.open(root / '.oauth.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        info = os.fstat(lock_fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise ValueError('Credential lock is not private')
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        stored = _read(path)
+        if action == 'status':
+            print('Not connected' if stored is None else 'Credential status: ' + stored['refresh_status'])
+            return
+        if action == 'sign-in' and stored is not None and stored['refresh_status'] != 'revoked':
+            raise ValueError('A credential already exists; disconnect it first')
+        if action != 'sign-in' and (stored is None or stored['refresh_status'] == 'revoked'):
+            raise ValueError('No credential for this user and company')
+        company = await discover_async(domain)
+        if stored is not None and stored['refresh_status'] != 'revoked' and stored['issuer'] != company.identifier:
+            raise ValueError('Company issuer changed; existing credential retained')
+        flow = DeviceSignIn(company, client_id, signer, authorize_destination=authorize)
+        try:
+            if action == 'sign-in':
+                details = await flow.start(scopes)
+                print('Company:', details['organization'], '(' + details['domain'] + ')')
+                print('Open:', details['verification_uri'])
+                print('Code:', details['user_code'], flush=True)
+                while True:
+                    await asyncio.sleep(flow.poll_after)
+                    try:
+                        tokens = await flow.poll()
+                        break
+                    except OAuthError as exc:
+                        if exc.code not in ('authorization_pending', 'slow_down', 'poll_too_early', 'retry_later'):
+                            raise
+                        if exc.retry_after:
+                            await asyncio.sleep(exc.retry_after)
+                _write(root, path, _pack(tokens, domain))
+                print('Connected')
+            else:
+                tokens = _unpack(stored)
+                stored['refresh_status'] = 'unknown'
+                _write(root, path, stored)
+                try:
+                    if action == 'refresh':
+                        tokens = await flow.refresh(tokens)
+                    else:
+                        await flow.revoke(tokens)
+                finally:
+                    stored = ({'refresh_status': 'revoked'} if tokens.refresh_status == 'revoked'
+                              else _pack(tokens, domain))
+                    _write(root, path, stored)
+                print('Refreshed' if action == 'refresh' else 'Disconnected')
+        finally:
+            await flow.aclose()
+    finally:
+        os.close(lock_fd)
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Manage Poppy sign-in from a private operator terminal')
+    parser.add_argument('action', choices=('sign-in', 'status', 'refresh', 'disconnect'))
+    parser.add_argument('domain')
+    parser.add_argument('--scope', action='append', default=[])
+    args = parser.parse_args()
+    if not os.isatty(0) or not os.isatty(1):
+        parser.error('Use a private interactive terminal')
+    try:
+        asyncio.run(run(args.action, args.domain, args.scope))
+    except (OAuthError, ValueError, OSError, KeyError) as exc:
+        print('Sign-in operation failed:', exc.code if isinstance(exc, OAuthError) else 'configuration or state error')
+        raise SystemExit(1)
