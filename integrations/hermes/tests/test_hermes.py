@@ -1098,6 +1098,8 @@ def test_api_inspection_tool_returns_published_scopes_without_identity(monkeypat
                                                   'operation_id': 'getSitesByIdOrSlugActivity'})
     result = json.loads(raw)
     assert result['success'] and result['sign_in']['account_authorization'] == 'not_checked'
+    assert result['lookup_status'] == 'matched'
+    assert 'missing operation is inconclusive' in context.tools['poppy_api']['schema']['description']
     assert result['inspection']['account_operations'][0]['scope_options'] == [['sites:read']]
     assert result['inspection']['account_operations'][0]['other_auth_options_present']
     assert not result['inspection']['truncated'] and not host.sessions
@@ -1120,6 +1122,7 @@ def test_api_inspection_preserves_truncation_and_invalid_input(monkeypatch):
     async def run():
         result = await host._call('inspect', domain='example.com', operation_id='unknown')
         assert result['success'] and result['inspection']['truncated'] is True
+        assert result['lookup_status'] == 'inconclusive' and 'unsupported or omitted' in result['message']
         for args in ({'domain': ''}, {'domain': 'example.com', 'api_index': True},
                      {'domain': 'example.com', 'operation_id': ''}):
             assert (await host._call('inspect', **args))['error'] == 'invalid_input'
@@ -1144,4 +1147,32 @@ def test_api_inspection_accepts_verified_discovery_redirect_without_operator_pol
     async def run():
         result = await host._call('inspect', domain='old.example')
         assert result['success'] and result['domain'] == 'new.example'
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('method,security', [
+    ('post', None),
+    ('get', [{'apiKey': []}]),
+])
+def test_exact_inspection_missing_supported_operation_is_inconclusive(monkeypatch, method, security):
+    from types import SimpleNamespace
+    import poppy_agent
+    import poppy_agent.openapi as sdk
+    import poppy_hermes.api as module
+    company = SimpleNamespace(organization={'domain': 'example.com'}, source_url='https://example.com/.well-known/poppy.json',
+                              identifier='https://example.com', protocol_version='1.0', issuer_metadata=None,
+                              document={'apis': [{'type': 'openapi', 'url': 'https://example.com/schema'}]})
+    descriptor = {'openapi': '3.1.0', 'paths': {'/action': {method: {'operationId': 'doAction', 'security': security}}}}
+    async def discover(_): return company
+    async def fetch(*args, **kwargs): return descriptor, 'https://example.com/schema'
+    monkeypatch.setattr(poppy_agent, 'discover_async', discover)
+    monkeypatch.setattr(sdk, '_fetch', fetch)
+    host = object.__new__(module.APIHost)
+    host.lock, host.sessions = asyncio.Lock(), {}
+    async def run():
+        result = await host._call('inspect', domain='example.com', operation_id='doAction')
+        assert result['success'] and result['lookup_status'] == 'inconclusive'
+        assert result['inspection']['anonymous_operations'] == []
+        assert result['inspection']['account_operations'] == []
+        assert 'unsupported or omitted' in result['message']
     asyncio.run(run())
