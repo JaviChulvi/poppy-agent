@@ -20,7 +20,7 @@ def test_installed_entry_point_registers_all_tools():
     entry.load()(Context())
     assert set(tools) == {"poppy_discover", "poppy_search", "poppy_conversation", "poppy_catalog", "poppy_api", "poppy_mcp"}
     for name, prefix in {
-        'poppy_discover': "Find a company's Poppy channels and whether it offers task or skill guides.",
+        'poppy_discover': "Find a company's Poppy channels and where to check for published task guides.",
         'poppy_api': "Read a company's published guides or inspect and use its read-only APIs.",
     }.items():
         description = tools[name]['schema']['description']
