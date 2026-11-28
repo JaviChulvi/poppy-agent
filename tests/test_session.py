@@ -192,3 +192,48 @@ async def test_version_recovery_rediscovery_and_new_task_endpoint(setup, monkeyp
         assert s.sid != old_sid and result['excluded_tasks'][0]['task'] == 'New restriction'
         assert calls == ['https://example.com/tasks', 'https://example.com/new-tasks']
         assert s.selected_version == '1.1'
+
+
+@run_async
+async def test_explicit_continue_after_no_response_only_for_current_session(setup, monkeypatch):
+    calls = []
+    def handler(req):
+        calls.append(req)
+        if req.url.path == '/tasks':
+            raise httpx.ConnectError('offline', request=req)
+        if req.url.path == '/ended':
+            return httpx.Response(400, json={'error': 'session_ended'})
+        return httpx.Response(200, json={})
+    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    async with session() as s:
+        with pytest.raises(ValueError):
+            s.continue_without_task_coverage()
+        with pytest.raises(ProtocolError) as exc:
+            await s.task_coverage()
+        assert exc.value.code == 'coverage_unavailable'
+        with pytest.raises(ProtocolError):
+            await s.request('GET', 'https://example.com/read', authorize_url=lambda _: True)
+        s.continue_without_task_coverage()
+        await s.request('GET', 'https://example.com/read', authorize_url=lambda _: True)
+        with pytest.raises(ValueError):
+            s.continue_without_task_coverage()
+        with pytest.raises(ProtocolError):
+            await s.request('GET', 'https://example.com/ended', authorize_url=lambda _: True)
+        with pytest.raises(ValueError):
+            s.continue_without_task_coverage()
+
+
+@run_async
+async def test_cannot_bypass_malformed_rate_limited_or_fetched_coverage(setup, monkeypatch):
+    cases = [httpx.Response(200, content=b'bad json'), httpx.Response(429),
+             httpx.Response(200, json={'excluded_tasks': [{'task': 'Do not do this'}]})]
+    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(lambda _: cases.pop(0))))
+    async with session() as s:
+        for _ in range(2):
+            with pytest.raises(ProtocolError):
+                await s.task_coverage()
+            with pytest.raises(ValueError):
+                s.continue_without_task_coverage()
+        assert (await s.task_coverage())['excluded_tasks'][0]['task'] == 'Do not do this'
+        with pytest.raises(ValueError):
+            s.continue_without_task_coverage()
