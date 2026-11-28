@@ -127,7 +127,7 @@ class SignedOutSession:
                     raise ProtocolError('Task coverage unavailable', code='coverage_unavailable') from exc
                 raise
 
-    async def _request_locked(self, method, url, authorize_url, recover, mcp_body, mcp_headers, mcp_cleanup, mcp_on_headers):
+    async def _request_locked(self, method, url, authorize_url, recover, mcp_body=None, mcp_headers=None, mcp_cleanup=False, mcp_on_headers=None):
         await _assert_safe_url(url)
         await _authorize_url(url, authorize_url)
         host = urlsplit(url).hostname.lower().rstrip('.')

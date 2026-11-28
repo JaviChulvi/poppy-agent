@@ -767,12 +767,18 @@ def test_conversation_coverage_requires_review_before_execute(monkeypatch):
                 def model_dump(self, **kwargs): return {}
             return Reply()
     monkeypatch.setattr(hermes, 'SignedOutConversation', Conversation)
+    decision = [False]
     host = hermes.Host()
     try:
         pending = host.call('start', domain='example.com', text='Find opening hours')
         assert pending['error'] == 'coverage_review_required'
         assert pending['task_coverage']['excluded_tasks'][0]['task'] == 'Close account'
         assert calls == []
+        assert host.call('execute', session=pending['session'])['error'] == 'coverage_authorization_unavailable'
+        host.authorize_coverage = lambda task, coverage: decision[0] and task == 'Find opening hours'
+        assert host.call('execute', session=pending['session'])['error'] == 'coverage_not_authorized'
+        assert calls == []
+        decision[0] = True
         result = host.call('execute', session=pending['session'])
         assert result['success'] and calls == ['Find opening hours']
         assert host.call('execute', session=pending['session'])['error'] == 'no_pending_coverage'

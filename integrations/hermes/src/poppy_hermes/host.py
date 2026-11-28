@@ -1,5 +1,6 @@
 """Single-user Hermes host for signed-out Poppy conversations."""
 import asyncio
+import copy
 import json
 import os
 import re
@@ -64,7 +65,8 @@ def _identity(domain, *, destinations_env="POPPY_CONVERSATION_DESTINATIONS"):
 
 class Host:
     """Own live sessions on one loop; opaque handles expire when Hermes restarts."""
-    def __init__(self):
+    def __init__(self, *, authorize_coverage=None):
+        self.authorize_coverage = authorize_coverage
         self.loop = asyncio.new_event_loop()
         self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
         self.thread.start()
@@ -127,7 +129,16 @@ class Host:
                     if pending is None:
                         return {"success": False, "error": "no_pending_coverage"}
                     action, text = pending
-                    conversation.approve_task_coverage(lambda _: True, task=text if text is not None else getattr(conversation, "coverage_task", None))
+                    task = text if text is not None else getattr(conversation, "coverage_task", None)
+                    if not callable(self.authorize_coverage):
+                        return {"success": False, "error": "coverage_authorization_unavailable", "session": handle}
+                    try:
+                        approved = await asyncio.to_thread(self.authorize_coverage, task, copy.deepcopy(conversation.coverage))
+                    except Exception:
+                        approved = False
+                    if approved is not True:
+                        return {"success": False, "error": "coverage_not_authorized", "session": handle}
+                    conversation.approve_task_coverage(lambda _: approved, task=task)
                     conversation.pending_coverage = None
                     if action == "start":
                         action = "send"
@@ -188,7 +199,7 @@ class Host:
                 conversation.pending_coverage = (action, text)
                 payload = {"success": False, "error": "coverage_review_required", "session": handle,
                            "task_coverage": conversation.coverage, "task": text if text is not None else getattr(conversation, "coverage_task", None),
-                           "message": "Review the exclusions and conditions for the user's task. Call execute only if the task is not excluded; otherwise report the exclusion and alternative."}
+                           "message": "Review the exclusions and conditions for the user's task. Execution additionally requires authorization by the host; report any applicable exclusion and alternative."}
                 if len(json.dumps(payload, ensure_ascii=True)) > 16000:
                     return {"success": False, "error": "coverage_too_large", "session": handle}
                 return payload
