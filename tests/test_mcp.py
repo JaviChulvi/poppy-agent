@@ -93,3 +93,16 @@ def test_host_policy_considers_task_and_same_session_coverage():
     asyncio.run(exercise('Find business details'))
     asyncio.run(exercise('Close account'))
     assert len(calls) == 1
+
+
+def test_unsupported_modern_version_is_reported():
+    endpoint = 'https://example.com/mcp'
+    class Session:
+        sid = 'sid'
+        company = SimpleNamespace(document={'apis': [{'type': 'mcp', 'url': endpoint}]})
+        async def _request(self, *args, **kwargs):
+            return SimpleNamespace(status_code=400, data={'jsonrpc': '2.0', 'error': {'code': -32022, 'data': {'supported': ['2026-07-28']}}})
+    client = MCPClient(Session(), endpoint, authorize_tool=lambda *args: False)
+    with pytest.raises(ProtocolError) as exc:
+        asyncio.run(client.connect())
+    assert exc.value.code == 'unsupported_mcp_version'

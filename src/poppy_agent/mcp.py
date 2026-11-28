@@ -39,7 +39,9 @@ class MCPClient:
                 raise ProtocolError('MCP notification failed', status_code=result.status_code)
             return None
         if result.status_code != 200:
-            raise ProtocolError('MCP request failed', status_code=result.status_code)
+            error = result.data.get('error') if isinstance(result.data, dict) else None
+            code = 'unsupported_mcp_version' if isinstance(error, dict) and error.get('code') == -32022 else 'mcp_http_error'
+            raise ProtocolError('MCP request failed', status_code=result.status_code, code=code)
         data = result.data
         if not isinstance(data, dict) or data.get('jsonrpc') != '2.0' or data.get('id') != body['id']:
             raise ProtocolError('Invalid MCP response')
