@@ -1,6 +1,7 @@
 """Private, account-bound direct conversation operations."""
 import copy
 import fcntl
+import hashlib
 import json
 import os
 import secrets
@@ -27,19 +28,20 @@ async def run_account_direct(domain, operation, receipt, root, path, lock_fd):
     if not grant:
         raise DirectConsoleError('A previously bound account conversation is required.')
     state = copy.deepcopy(data.get('direct'))
-    if data.get('closed_observed'):
-        raise DirectConsoleError('The parent conversation is closed.')
+    if data.get('closed_observed') and operation in ('open', 'send'):
+        raise DirectConsoleError('The parent conversation is closed; only child read or close is available.')
+    retry_open = operation == 'open' and state and state.get('status') == 'opening'
     if operation == 'open':
-        if receipt.expired:
+        if receipt.expired and not retry_open:
             raise DirectConsoleError('The parent continuation has expired.')
-        if state and not (state.get('status') == 'closed_confirmed' and state.get('parent_settled')):
+        if state and not retry_open and not (state.get('status') == 'closed_confirmed' and state.get('parent_settled')):
             raise DirectConsoleError('A direct conversation already exists or its opening is unresolved.')
     elif not state or state.get('status') == 'closed_confirmed':
         raise DirectConsoleError('There is no active direct conversation.')
     elif state.get('status') == 'opening':
         raise DirectConsoleError('The opening outcome is unknown; do not open another conversation.')
-    elif state.get('authorization_pending'):
-        raise DirectConsoleError('The child requested account authorization; further operations require a new authorization review.')
+    elif state.get('authorization_pending') and operation == 'send':
+        raise DirectConsoleError('The child requested authorization; new scope consent is not supported. Read or close using the bound grant.')
     elif operation != 'read' and (state.get('status') != 'open' or state.get('intent') or not state.get('ready')):
         raise DirectConsoleError('A strict read is required before another direct operation.')
     required = _scopes(data['authorization']['scope'].split())
@@ -85,18 +87,29 @@ async def run_account_direct(domain, operation, receipt, root, path, lock_fd):
         coverage = await child.task_coverage()
         resource = await child.account_resource()
         text = None
+        if retry_open:
+            print('The prior opening outcome is unknown. Re-enter the original exact text to review a retry with the same request ID.')
         if operation in ('open', 'send'):
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
             try:
                 text = _words()
             finally:
                 receipt = recheck()
-        request_id = secrets.token_urlsafe(24) if operation != 'read' else None
+        if retry_open:
+            intent = state.get('intent') or {}
+            if intent.get('operation') != 'open' or not isinstance(intent.get('id'), str) or not isinstance(intent.get('body_hash'), str):
+                raise DirectConsoleError('The original opening cannot be reconstructed for a safe retry.')
+            request_id = intent['id']
+        else:
+            request_id = secrets.token_urlsafe(24) if operation != 'read' else None
         endpoint = child.endpoint.rstrip('/')
         cursor = child.cursor
         if operation == 'open':
             target = child.endpoint + '?' + urlencode({'wait': 10})
             payload = {'id': request_id, 'message': {'author': {'type': 'human'}, 'text': text}, 'parent_conversation_id': parent_id}
+            body_hash = hashlib.sha256(json.dumps([target, payload, {k: parent[k] for k in ('domain', 'client_id', 'issuer', 'user_id', 'account_key')}], sort_keys=True, ensure_ascii=True, separators=(',', ':')).encode()).hexdigest()
+            if retry_open and body_hash != intent['body_hash']:
+                raise DirectConsoleError('The text does not match the original opening; no request was sent.')
             method = 'POST'
         elif operation == 'send':
             query = {'wait': 10}
@@ -152,7 +165,7 @@ async def run_account_direct(domain, operation, receipt, root, path, lock_fd):
             await child.attach_account(token, account_key=grant, required_scopes=required, authorize_account=approve)
             data = copy.deepcopy(receipt.data)
             if operation == 'open':
-                state = {'status': 'opening', 'intent': {'operation': 'open', 'id': request_id}, 'ready': False}
+                state = {'status': 'opening', 'intent': {'operation': 'open', 'id': request_id, 'body_hash': body_hash}, 'ready': False}
             elif operation in ('send', 'close'):
                 state['intent'] = {'operation': operation, 'id': request_id}
                 state['ready'] = False
@@ -177,18 +190,24 @@ async def run_account_direct(domain, operation, receipt, root, path, lock_fd):
                 state['authorization_pending'] = True
             closed = getattr(page, 'closed', False)
             more = getattr(page, 'has_more', False) or getattr(page, 'working', False)
+            if operation == 'send':
+                state['intent'] = None
+            pending = state.get('intent') or {}
+            if pending.get('operation') == 'send':
+                if any(e.get('type') == 'message' and isinstance(e.get('message'), dict)
+                       and e['message'].get('id') == pending['id'] and e['message'].get('role') == 'user'
+                       and e['message'].get('author', {}).get('type') == 'human' for e in page.events):
+                    state['intent'] = None
             if closed and not more:
-                state.update(status='closed_confirmed', intent=None, ready=False)
+                # Closure alone does not prove whether an earlier send was delivered.
+                pending = state.get('intent')
+                if (pending or {}).get('operation') != 'send':
+                    pending = None
+                state.update(status='closed_confirmed', intent=pending, ready=False)
             else:
                 state['status'] = 'draining' if closed or state.get('status') in ('closing', 'draining') else 'open'
                 state['ready'] = not (closed or more or state['status'] != 'open')
                 if operation in ('open', 'send'): state['intent'] = None
-                elif (state.get('intent') or {}).get('operation') == 'send':
-                    pending = state['intent']['id']
-                    if any(e.get('type') == 'message' and isinstance(e.get('message'), dict)
-                           and e['message'].get('id') == pending and e['message'].get('role') == 'user'
-                           and e['message'].get('author', {}).get('type') == 'human' for e in page.events):
-                        state['intent'] = None
                 if state.get('intent'): state['ready'] = False
                 state['child_id'] = child.conversation_id
                 try:
