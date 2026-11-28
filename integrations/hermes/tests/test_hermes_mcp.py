@@ -144,3 +144,63 @@ def test_unrelated_value_error_is_not_reported_as_local_denial():
             raise ValueError('MCP tool call was not authorized')
     host.sessions['handle'] = (object(), Client())
     assert host.call('call', session='handle', name='find', arguments={})['error'] == 'mcp_request_failed'
+
+
+def test_private_account_mcp_requires_binding_and_separate_approvals(monkeypatch, tmp_path, capsys):
+    import asyncio
+    from types import SimpleNamespace
+    from poppy_agent.oauth import Tokens
+    from poppy_hermes import auth
+    import poppy_agent.mcp
+
+    endpoint = 'https://example.com/mcp'
+    for key, value in {'POPPY_STATE_DIR': str(tmp_path), 'POPPY_USER_ID': 'user', 'POPPY_CLIENT_ID': 'client',
+                       'POPPY_MCP_READ_ONLY': json.dumps({'example.com': {endpoint: ['read']}})}.items():
+        monkeypatch.setenv(key, value)
+    async def pairwise(_): return 'pairwise'
+    monkeypatch.setattr(auth, '_identity', lambda *a, **kw: ('client', None, pairwise, None))
+    async def discover(_): return SimpleNamespace(identifier='issuer', organization={'name': 'Example'})
+    monkeypatch.setattr(auth, 'discover_async', discover)
+    events = []
+    class Flow:
+        def __init__(self, *a, **kw): pass
+        async def refresh(self, token, *, scopes, resource):
+            events.append('refresh')
+            return Tokens('new', 'Bearer', 'rotated', frozenset(scopes), None, grant_scopes=token.grant_scopes,
+                          issuer='issuer', client_id='client', resource=resource, user_id='pairwise')
+        async def aclose(self): pass
+    class Session:
+        def __init__(self, *a, **kw):
+            self.company = SimpleNamespace(identifier='issuer', document={'apis': [{'type': 'mcp', 'url': endpoint}]})
+            self.user_id, self.domain = 'pairwise', 'example.com'
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): pass
+        async def task_coverage(self): return {}
+    class Client:
+        def __init__(self, session, url, *, authorize_tool): self.authorize_tool = authorize_tool
+        async def account_resource(self): return endpoint
+        async def attach_account(self, token, *, required_scopes, authorize_account): self.approve = authorize_account
+        async def connect(self): assert self.approve('POST', endpoint, {'scope'}); events.append('connect')
+        async def list_tools(self, *, cursor):
+            assert self.approve('POST', endpoint, {'scope'})
+            return {'tools': [{'name': 'read'}], 'next_cursor': None}
+        async def call_tool(self, name, arguments):
+            if not self.authorize_tool(endpoint, name, arguments): raise ValueError('denied')
+            assert self.approve('POST', endpoint, {'scope'})
+            events.append(('call', name, arguments))
+            return {'ok': True}
+        async def close(self): assert self.approve('DELETE', endpoint, {'scope'}); events.append('close')
+        async def release_local(self): pass
+        async def detach_account(self): pass
+    monkeypatch.setattr(auth, 'DeviceSignIn', Flow)
+    monkeypatch.setattr(auth, 'SignedOutSession', Session)
+    monkeypatch.setattr(poppy_agent.mcp, 'MCPClient', Client)
+    root, path = auth._state('example.com')
+    token = Tokens('old', 'Bearer', 'refresh', frozenset({'scope'}), None, issuer='issuer', client_id='client', user_id='pairwise')
+    auth._write(root, path, auth._pack(token, 'example.com'))
+    answers = iter(['READ', 'SEND', 'SEND', 'read', '{"id": 3}', 'SEND', 'SEND', 'SEND'])
+    monkeypatch.setattr('builtins.input', lambda _: next(answers))
+    asyncio.run(auth.run('mcp-read', 'example.com', ['scope']))
+    assert events == ['refresh', 'connect', ('call', 'read', {'id': 3}), 'close']
+    assert auth._read(path)['refresh_token'] == 'rotated'
+    assert 'Exact tool call:' in capsys.readouterr().out
