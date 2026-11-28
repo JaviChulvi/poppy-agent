@@ -107,9 +107,17 @@ async def search_catalog(domain, query, *, platform_profile_url, client_id, pair
     """
     if not isinstance(query, str) or not query.strip() or len(query) > 200:
         raise ValueError("A nonempty query of at most 200 characters is required")
-    platform_url = urlsplit(platform_profile_url)
-    if platform_url.scheme != "https" or not platform_url.hostname or platform_url.username or platform_url.password or platform_url.port not in (None, 443) or platform_url.path != "/.well-known/ucp" or platform_url.query or platform_url.fragment or any(c in platform_profile_url for c in '"\\\r\n'):
-        raise ValueError("Platform profile must be a public HTTPS /.well-known/ucp URL")
+    try:
+        platform_url = urlsplit(platform_profile_url)
+        if (not isinstance(platform_profile_url, str)
+                or not re.fullmatch(r"[A-Za-z0-9:/?@!$&'()*+,;=._~%\[\]\-]+", platform_profile_url)
+                or re.search(r"%(?![0-9A-Fa-f]{2})", platform_profile_url)
+                or platform_url.scheme != "https" or not platform_url.hostname
+                or platform_url.username is not None or platform_url.password is not None
+                or platform_url.port not in (None, 443) or platform_url.fragment):
+            raise ValueError
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Platform profile must be a public HTTPS URL") from exc
     company = await discover_async(domain)
     if not (company.protocol_version == "0.4" or company.protocol_version.startswith("1.")):
         raise ProtocolError("Unsupported Poppy version")

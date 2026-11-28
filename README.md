@@ -80,7 +80,7 @@ This is an independent community project, not an official Poppy implementation. 
 
 ### Signed-out UCP catalog search
 
-`poppy_agent.catalog.search_catalog` is an experimental UCP `2026-08-25` catalog-search client over MCP when the business advertises the exact official capability and service schemas. It sends a Poppy Session without a user token. The operator must publish a UCP platform profile at `/.well-known/ucp`, advertise only catalog search and the matching Shopify catalog extension and supply its Poppy client ID, signer and pairwise user ID. The profile must remain publicly available to businesses.
+`poppy_agent.catalog.search_catalog` is an experimental UCP `2026-08-25` catalog-search client over MCP when the business advertises the exact official capability and service schemas. It sends a Poppy Session without a user token. The operator must publish a UCP platform profile at a public HTTPS URL, advertise only catalog search and the matching Shopify catalog extension and supply its Poppy client ID, signer and pairwise user ID. The profile must remain publicly available to businesses.
 
 ```python
 from poppy_agent.catalog import search_catalog

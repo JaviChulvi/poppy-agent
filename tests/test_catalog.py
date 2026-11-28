@@ -92,7 +92,7 @@ def test_sdk_discovery_authorization_and_mcp_stream(mode, version, monkeypatch):
     monkeypatch.setattr(catalog, '_safe_client', client)
     monkeypatch.setattr(poppy_agent, '_resolve_addresses', resolve)
     monkeypatch.setattr(catalog, '_schemas', schemas)
-    kwargs = dict(platform_profile_url='https://agent.example/.well-known/ucp', client_id='https://agent.example',
+    kwargs = dict(platform_profile_url='https://agent.example:443/profiles/agent%20one.json?version=1&mode=public', client_id='https://agent.example',
                   pairwise_user_id='pairwise', signer=Signer(key, 'key-1'))
     async def run():
         with pytest.raises(ProtocolError, match='not on the company domain'):
@@ -114,6 +114,7 @@ def test_sdk_discovery_authorization_and_mcp_stream(mode, version, monkeypatch):
                 await catalog.search_catalog('example.com', 'shoes', **kwargs)
         assert allowed == ['https://partner.example/mcp'] * (2 if mode.startswith('rate_limit') else 1)
     asyncio.run(run())
+    assert any(str(r.url) == 'https://agent.example/profiles/agent%20one.json?version=1&mode=public' for r in seen)
     requests = [r for r in seen if r.url.host == 'partner.example']
     if mode.startswith('rate_limit'):
         assert len(requests) == 1
@@ -128,7 +129,8 @@ def test_sdk_discovery_authorization_and_mcp_stream(mode, version, monkeypatch):
     assert json.loads(requests[-1].content)['params']['arguments']['catalog'] == {'query': 'shoes'}
     digest = base64.b64encode(hashlib.sha256(requests[-1].content).digest()).decode()
     assert requests[-1].headers['content-digest'] == f'sha-256=:{digest}:'
-    assert requests[-1].headers['ucp-agent'] == 'profile="https://agent.example/.well-known/ucp"'
+    assert requests[-1].headers['ucp-agent'] == 'profile="https://agent.example:443/profiles/agent%20one.json?version=1&mode=public"'
+    assert json.loads(requests[-1].content)['params']['arguments']['meta']['ucp-agent']['profile'] == kwargs['platform_profile_url']
     assert all(r.headers['poppy-version'] == version and r.headers['poppy-extensions'] == '"ucp";v="1"' for r in requests)
     claims = json.loads(base64.urlsafe_b64decode(requests[-1].headers['poppy-session'].split('.')[1] + '=='))
     assert claims['aud'] == 'https://example.com' and claims['htu'] == 'https://partner.example/mcp'
@@ -249,3 +251,16 @@ def test_catalog_discovery_respects_metadata_retry_after(monkeypatch):
             assert error.value.retry_after > 0
     asyncio.run(run())
     assert seen == ['https://example.com/.well-known/poppy.json']
+
+
+@pytest.mark.parametrize('url', [
+    'http://agent.example/profile', 'https://user@agent.example/profile',
+    'https://agent.example:444/profile', 'https://agent.example/profile#fragment',
+    'https://agent.example/profile\nInjected: x', 'https://agent.example/a"b',
+    'https://agent.example/a\\b', 'https://agent.example/bad%escape',
+    'https://agent.example/a b', 'https://agent.example/é',
+])
+def test_catalog_rejects_unsafe_platform_profile_url(url):
+    with pytest.raises(ValueError, match='Platform profile'):
+        asyncio.run(catalog.search_catalog('example.com', 'shoes', platform_profile_url=url,
+            client_id='https://agent.example', pairwise_user_id='user', signer=None))
