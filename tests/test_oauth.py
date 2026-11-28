@@ -236,7 +236,7 @@ def direct_setup(monkeypatch, handler, *, par=False, redirect_uri='https://agent
         base.metadata['pushed_authorization_request_endpoint'] = 'https://auth.example/par'
         base.metadata['require_pushed_authorization_requests'] = True
     return DirectSignIn(base.company, base.client_id, base.signer, redirect_uri=redirect_uri,
-                        registered_redirect_uris=registered if registered is not None else [redirect_uri], http=base.http)
+                        registered_redirect_uris=registered if registered is not None else [redirect_uri], authorize_callback=lambda proof: proof == 'trusted', http=base.http)
 
 
 @pytest.mark.parametrize('par', [False, True])
@@ -276,10 +276,10 @@ def test_direct_sign_in_pkce_and_dpop_binding(monkeypatch, par):
             assert authorize['prompt'] == ['consent'] and authorize['code_challenge_method'] == ['S256']
             state = authorize['state'][0]
         callback = 'https://agent.example/callback?' + urlencode({'state': state, 'iss': 'https://auth.example', 'code': 'code-secret'})
-        token = await flow.finish(callback)
+        token = await flow.finish(callback, provenance='trusted')
         assert token.scopes == {'read'} and token.dpop_key is flow.dpop_key
         with pytest.raises(OAuthError, match='authorization_not_pending'):
-            await flow.finish(callback)
+            await flow.finish(callback, provenance='trusted')
         await flow.http.aclose()
     authorize = {}
     asyncio.run(run())
@@ -306,7 +306,7 @@ def test_direct_rejects_untrusted_callback(monkeypatch, alteration):
             path = 'https://other.example/callback'
         callback = path + '?' + urlencode(params) + ('&state=other' if alteration == 'duplicate' else '')
         with pytest.raises(OAuthError, match='invalid_authorization_response'):
-            await flow.finish(callback)
+            await flow.finish(callback, provenance='trusted')
         await flow.http.aclose()
     asyncio.run(run())
 
@@ -315,7 +315,7 @@ def test_direct_registered_redirect_par_required_and_decline(monkeypatch):
     from urllib.parse import urlencode, urlsplit
     async def handler(request):
         pytest.fail('No network request expected')
-    with pytest.raises(ValueError, match='exactly match'):
+    with pytest.raises(ValueError, match='Invalid redirect URI'):
         direct_setup(monkeypatch, handler, registered=['https://agent.example/other'])
     flow = direct_setup(monkeypatch, handler, redirect_uri='http://127.0.0.1:9000/callback')
     async def run():
@@ -327,9 +327,9 @@ def test_direct_registered_redirect_par_required_and_decline(monkeypatch):
         state = parse_qs(urlsplit(result['authorization_url']).query)['state'][0]
         query = urlencode({'state': state, 'iss': 'https://auth.example', 'error': 'access_denied'})
         with pytest.raises(OAuthError, match='access_denied'):
-            await flow.finish('http://127.0.0.1:9000/callback?' + query)
+            await flow.finish('http://127.0.0.1:9000/callback?' + query, provenance='trusted')
         with pytest.raises(OAuthError, match='authorization_not_pending'):
-            await flow.finish('http://127.0.0.1:9000/callback?' + query)
+            await flow.finish('http://127.0.0.1:9000/callback?' + query, provenance='trusted')
         await flow.http.aclose()
     asyncio.run(run())
 
@@ -345,7 +345,7 @@ def test_direct_rejects_invalid_par_response(monkeypatch, response):
         with pytest.raises(OAuthError, match='invalid_response'):
             await flow.start(['read'])
         with pytest.raises(OAuthError, match='authorization_not_pending'):
-            await flow.finish('https://agent.example/callback')
+            await flow.finish('https://agent.example/callback', provenance='trusted')
         await flow.http.aclose()
     asyncio.run(run())
 
@@ -355,3 +355,65 @@ def test_direct_rejects_redirect_on_other_https_host(monkeypatch):
         pytest.fail('No request expected')
     with pytest.raises(ValueError, match='Invalid redirect URI'):
         direct_setup(monkeypatch, handler, redirect_uri='https://other.example/callback')
+
+
+@pytest.mark.parametrize('redirect,registered', [
+    ('http://127.0.0.1:43123/callback', 'http://127.0.0.1/callback'),
+    ('http://[::1]:43123/callback?mode=local', 'http://[::1]:9/callback?mode=local'),
+])
+def test_direct_accepts_registered_loopback_different_port(monkeypatch, redirect, registered):
+    async def handler(request):
+        pytest.fail('No network request expected')
+    flow = direct_setup(monkeypatch, handler, redirect_uri=redirect, registered=[registered])
+    asyncio.run(flow.http.aclose())
+
+
+@pytest.mark.parametrize('redirect,registered', [
+    ('http://127.0.0.1:1234/other', 'http://127.0.0.1/callback'),
+    ('http://127.0.0.1:1234/callback?x=2', 'http://127.0.0.1/callback?x=1'),
+    ('http://127.0.0.2:1234/callback', 'http://127.0.0.1/callback'),
+    ('http://127.0.0.1:1234/callback', 'https://127.0.0.1/callback'),
+    ('https://agent.example:444/callback', 'https://agent.example:443/callback'),
+    ('http://localhost:1234/callback', 'http://localhost/callback'),
+])
+def test_direct_rejects_non_port_redirect_changes(monkeypatch, redirect, registered):
+    async def handler(request):
+        pytest.fail('No network request expected')
+    with pytest.raises(ValueError):
+        direct_setup(monkeypatch, handler, redirect_uri=redirect, registered=[registered])
+
+
+def test_direct_valid_callback_requires_initiating_user_provenance(monkeypatch):
+    from urllib.parse import urlencode, urlsplit
+    requests = []
+    async def handler(request):
+        requests.append(request)
+        pytest.fail('Wrong-user callback must never exchange the code')
+    flow = direct_setup(monkeypatch, handler)
+    async def run():
+        result = await flow.start(['read'])
+        state = parse_qs(urlsplit(result['authorization_url']).query)['state'][0]
+        url = 'https://agent.example/callback?' + urlencode({'state': state, 'iss': 'https://auth.example', 'code': 'secret'})
+        with pytest.raises(OAuthError, match='callback_not_authorized'):
+            await flow.finish(url, provenance='wrong-user')
+        with pytest.raises(OAuthError, match='authorization_not_pending'):
+            await flow.finish(url, provenance='trusted')
+        assert not requests
+        await flow.http.aclose()
+    asyncio.run(run())
+
+
+def test_direct_rejects_missing_provenance_even_if_callback_accepts(monkeypatch):
+    from urllib.parse import urlencode, urlsplit
+    async def handler(request):
+        pytest.fail('Missing evidence must not reach token endpoint')
+    flow = direct_setup(monkeypatch, handler)
+    flow.authorize_callback = lambda evidence: True
+    async def run():
+        result = await flow.start(['read'])
+        state = parse_qs(urlsplit(result['authorization_url']).query)['state'][0]
+        url = 'https://agent.example/callback?' + urlencode({'state': state, 'iss': 'https://auth.example', 'code': 'secret'})
+        with pytest.raises(OAuthError, match='callback_not_authorized'):
+            await flow.finish(url, provenance=None)
+        await flow.http.aclose()
+    asyncio.run(run())

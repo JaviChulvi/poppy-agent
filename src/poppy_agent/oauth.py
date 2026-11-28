@@ -274,9 +274,11 @@ class DeviceSignIn(_OAuthClient):
 class DirectSignIn(_OAuthClient):
     """One pending authorization request, held by the host for one user."""
     def __init__(self, company, client_id, signer, *, redirect_uri, registered_redirect_uris,
-                 authorize_destination=None, http=None):
-        if not isinstance(registered_redirect_uris, (list, tuple, set, frozenset)) or redirect_uri not in registered_redirect_uris:
-            raise ValueError('Redirect URI must exactly match a registered URI')
+                 authorize_callback, authorize_destination=None, http=None):
+        if not callable(authorize_callback):
+            raise ValueError('Trusted callback authorization is required')
+        if not isinstance(registered_redirect_uris, (list, tuple, set, frozenset)):
+            raise ValueError('Redirect URI must match a registered URI')
         try:
             parts = urlsplit(redirect_uri)
             loopback = False
@@ -292,12 +294,28 @@ class DirectSignIn(_OAuthClient):
             client_host = _url(client_id).hostname
             if parts.scheme == 'https' and parts.hostname.lower() != client_host.lower():
                 raise ValueError
+            registered = redirect_uri in registered_redirect_uris
+            if not registered and parts.scheme == 'http' and loopback:
+                for candidate in registered_redirect_uris:
+                    try:
+                        original = urlsplit(candidate)
+                        original.port
+                        if (original.scheme == 'http' and original.hostname == parts.hostname
+                                and original.username is None and original.password is None and not original.fragment
+                                and original.path == parts.path and original.query == parts.query):
+                            registered = True
+                            break
+                    except (TypeError, ValueError):
+                        continue
+            if not registered:
+                raise ValueError('Redirect URI must match a registered URI')
             static = parse_qsl(parts.query, keep_blank_values=True, max_num_fields=100)
             if any(k in {'state', 'iss', 'code', 'error'} for k, _ in static):
                 raise ValueError
         except (ValueError, TypeError):
             raise ValueError('Invalid redirect URI') from None
         super().__init__(company, client_id, signer, authorize_destination=authorize_destination, http=http)
+        self.authorize_callback = authorize_callback
         self.redirect_uri = redirect_uri
         self._redirect_parts = parts
         self._redirect_query = static
@@ -347,7 +365,7 @@ class DirectSignIn(_OAuthClient):
             url = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(existing + list(params.items())), ''))
             return {'authorization_url': url, 'expires_in': expires}
 
-    async def finish(self, callback_url):
+    async def finish(self, callback_url, *, provenance):
         async with self._lock:
             if self._state is None:
                 raise OAuthError('authorization_not_pending')
@@ -373,6 +391,12 @@ class DirectSignIn(_OAuthClient):
                 raise OAuthError('invalid_authorization_response') from None
             verifier, requested = self._verifier, self._requested_scopes
             self._state = self._verifier = None
+            try:
+                approved = provenance is not None and await asyncio.to_thread(self.authorize_callback, provenance)
+            except Exception:
+                raise OAuthError('callback_not_authorized') from None
+            if approved is not True:
+                raise OAuthError('callback_not_authorized')
             if 'error' in values:
                 raise OAuthError('access_denied' if values['error'] == 'access_denied' else 'authorization_failed')
             data = await self._post(self.metadata['token_endpoint'], {'grant_type': 'authorization_code', 'code': values['code'],
