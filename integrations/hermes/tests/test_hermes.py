@@ -26,16 +26,15 @@ def test_installed_entry_point_registers_all_tools():
         description = tools[name]['schema']['description']
         assert len(prefix) <= 80 and description.startswith(prefix + ' ')
 
-    guidance = tools["poppy_discover"]["schema"]["description"][:500]
-    for text in ("For disconnect or forget help, never call tools or look up companies",
-                 "private terminal with the original identity", "DOMAIN is the supplied hostname",
-                 "poppy-hermes-auth disconnect DOMAIN", "poppy-hermes-auth status DOMAIN",
+    description = tools["poppy_discover"]["schema"]["description"]
+    guidance = description[:500]
+    for text in ("For disconnect or forget instructions, do not call tools or look up companies",
+                 "private terminal with the original identity", "DOMAIN is the user-supplied hostname",
+                 "To revoke this credential, run `poppy-hermes-auth disconnect DOMAIN` then `poppy-hermes-auth status DOMAIN`",
                  "Issuer acceptance covers only that credential; other grants may remain",
                  "revoked with pending cleanup; if pending, retry disconnect"):
         assert text in guidance
-    description = tools["poppy_discover"]["schema"]["description"]
-    assert "Forget deletes local credentials and pending cleanup; no revocation" in description
-    assert "If asked to forget locally, use `poppy-hermes-auth forget DOMAIN`" in description
+    assert "To erase only local state, run `poppy-hermes-auth forget DOMAIN`; this also deletes pending cleanup and never revokes at the company" in description
 
 
 
