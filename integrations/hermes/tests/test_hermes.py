@@ -27,7 +27,7 @@ def test_installed_hermes_requires_sdk_with_catalog():
 
     dependency = next(Requirement(item) for item in requires("poppy-hermes")
                       if Requirement(item).name == "poppy-agent")
-    assert "0.1.5" not in dependency.specifier
+    assert "0.1.6" not in dependency.specifier
     assert version("poppy-agent") in dependency.specifier
 
 
@@ -38,7 +38,7 @@ def test_installed_hermes_requires_sdk_with_search_filter():
 
     dependency = next(Requirement(item) for item in requires("poppy-hermes")
                       if Requirement(item).name == "poppy-agent")
-    assert "0.1.5" not in dependency.specifier
+    assert "0.1.6" not in dependency.specifier
     assert version("poppy-agent") in dependency.specifier
 
 
