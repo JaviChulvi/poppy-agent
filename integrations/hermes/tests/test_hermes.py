@@ -2133,3 +2133,39 @@ def test_rejected_followup_preserves_delivered_authorization(monkeypatch, tmp_pa
     finally:
         host.loop.call_soon_threadsafe(host.loop.stop)
         host.thread.join()
+
+
+def test_closed_page_authorization_cannot_create_continuation(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from cryptography.hazmat.primitives import serialization
+    import poppy_hermes.host as host_module
+    key = ec.generate_private_key(ec.SECP256R1())
+    path = tmp_path / 'key.pem'
+    path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    for name, value in {'POPPY_SINGLE_USER':'1', 'POPPY_CLIENT_ID':'https://agent.example/client',
+                        'POPPY_KEY_PATH':str(path), 'POPPY_KEY_ID':'key', 'POPPY_USER_ID':'user',
+                        'POPPY_STATE_DIR':str(tmp_path / 'state')}.items(): monkeypatch.setenv(name, value)
+    class Page:
+        working = has_more = False
+        events = [{'id':'event','type':'authorization','error':'insufficient_scope','scope':'orders:read'}]
+        def model_dump(self, **kwargs): return {'events':self.events, 'closed':True}
+    class Conversation:
+        def __init__(self, domain, **kwargs):
+            self.domain, self.conversation_id, self.cursor = domain, 'cnv', 'cur1'
+            self.uncertain_message_id = self.uncertain_handoff = None
+            self.company = SimpleNamespace(organization={'name':'Example'}, document={'auth':{}})
+        async def __aenter__(self): return self
+        async def __aexit__(self, *_): pass
+        async def send(self, text, **kwargs): return Page()
+        def acknowledge_events(self): pass
+        def export_checkpoint(self): pytest.fail('closed conversation must not export')
+    monkeypatch.setattr(host_module, 'SignedOutConversation', Conversation)
+    host = host_module.Host()
+    try:
+        result = host.call('start', domain='example.com', text='Track order')
+        assert result['success'] and result['reply']['closed'] is True
+        assert host.call('continue_privately', session=result['session'])['error'] == 'no_delivered_authorization'
+        assert not (tmp_path / 'state' / 'continuations.sqlite3').exists()
+    finally:
+        host.loop.call_soon_threadsafe(host.loop.stop)
+        host.thread.join()

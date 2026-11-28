@@ -333,7 +333,10 @@ class Host:
                         or payload["reply"].get("closed") is True):
                     conversation.pending_authorization = None
                     conversation.pending_authorization_anchor = None
-            if authorizations:
+            if authorizations and payload["reply"].get("closed") is True:
+                conversation.pending_authorization = None
+                conversation.pending_authorization_anchor = None
+            elif authorizations:
                 conversation.pending_authorization_anchor = (conversation.conversation_id, conversation.cursor)
                 conversation.pending_authorization = {"unresolved": True, "task": getattr(conversation, "coverage_task", None)}
                 payload["message"] = "The company requested account access after accepting the message. Do not resend it. Multiple or invalid authorization needs could not be prepared for private continuation; tell the user this need remains unresolved."
