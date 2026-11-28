@@ -2478,3 +2478,272 @@ def test_local_review_consumed_does_not_block_no_exclusion_handoff(local_coverag
     monkeypatch.setenv('POPPY_HANDOFF_DOMAINS', 'example.com')
     assert host.call('handoff', session=handle, origin=origin)['success']
     assert calls == [None]
+
+
+@pytest.mark.parametrize('invited', [False, True])
+def test_direct_receipt_protects_parent_until_terminal_and_refresh(monkeypatch, invited):
+    import poppy_hermes.host as hermes
+    import poppy_hermes.continuation as store
+    monkeypatch.setenv('POPPY_TRUSTED_OPERATOR_TERMINAL', '1')
+    monkeypatch.setattr(hermes, 'identity_configured', lambda: True)
+    checkpoint = {'account_key': None, 'conversation_id': 'parent', 'client_id': 'client'}
+    calls = []
+    data = {'kind': 'direct', 'status': 'pending', 'parent_checkpoint': checkpoint, 'child_id': None}
+    def save(domain, parent, invitation):
+        calls.append((domain, parent, invitation))
+        return 'reference'
+    monkeypatch.setattr(store, 'save_direct', save)
+    monkeypatch.setattr(store, 'get_direct', lambda *args: data)
+    class Parent:
+        domain = 'example.com'
+        conversation_id = 'parent'
+        cursor = 'cursor'
+        parent_closed = False
+        parent_has_more = False
+        parent_working = False
+        pending_coverage = None
+        uncertain_message_id = None
+        uncertain_handoff = None
+        uncertain_close_id = None
+        output_pending = False
+        direct_invitation = {'id': 'event', 'reason': 'Please join'} if invited else None
+        def export_checkpoint(self): return dict(checkpoint)
+        async def read_events(self, **kwargs):
+            return SimpleNamespace(events=[], working=False, has_more=False, closed=False,
+                                   model_dump=lambda **kwargs: {'events': [], 'working': False, 'has_more': False, 'closed': False})
+        def acknowledge_events(self): pass
+    from types import SimpleNamespace
+    host = hermes.Host()
+    host.sessions['handle'] = Parent()
+    try:
+        result = host.call('talk_directly', session='handle')
+        assert result['success'] and result['reference'] == 'reference'
+        assert calls[0][2] == ({'id': 'event', 'reason': 'Please join'} if invited else None)
+        assert host.call('talk_directly', session='handle')['reference'] == 'reference' and len(calls) == 1
+        for action in ('send', 'close', 'discard', 'handoff', 'execute', 'continue_privately'):
+            assert host.call(action, session='handle', text='hello')['error'] == 'direct_conversation_pending'
+        assert host.call('read', session='handle')['success']
+        data.update(status='closed_confirmed', child_id='child')
+        assert host.call('send', session='handle', text='hello')['error'] == 'direct_parent_refresh_required'
+        assert host.call('read', session='handle')['success']
+        assert host.sessions['handle'].direct_reference is None
+    finally:
+        host.loop.call_soon_threadsafe(host.loop.stop)
+        host.thread.join(timeout=2)
+
+
+def test_direct_terminal_is_explicit_opt_in(monkeypatch):
+    import poppy_hermes.host as hermes
+    monkeypatch.delenv('POPPY_TRUSTED_OPERATOR_TERMINAL', raising=False)
+    monkeypatch.setattr(hermes, 'identity_configured', lambda: True)
+    host = hermes.Host()
+    host.sessions['handle'] = object()
+    try:
+        assert host.call('talk_directly', session='handle')['error'] == 'direct_terminal_not_configured'
+    finally:
+        host.loop.call_soon_threadsafe(host.loop.stop)
+        host.thread.join(timeout=2)
+
+
+def test_direct_model_action_never_accepts_human_text_or_event(monkeypatch):
+    import json
+    import poppy_hermes as module
+    class Context:
+        def __init__(self): self.tools = {}
+        def register_tool(self, **kwargs): self.tools[kwargs['name']] = kwargs
+    context = Context()
+    module.register(context)
+    monkeypatch.setattr(module, 'converse', lambda *a, **kw: pytest.fail('invalid direct input reached host'))
+    handler = context.tools['poppy_conversation']['handler']
+    for extra in ({'text': 'hello'}, {'event_id': 'made-up'}, {'domain': 'other.example'}, {'retry': True}):
+        result = json.loads(handler({'action': 'talk_directly', 'session': 'handle', **extra}))
+        assert result['error'] == 'invalid_input'
+
+
+def test_direct_missing_receipt_allows_only_safe_read_or_local_abandon(monkeypatch):
+    import poppy_hermes.host as hermes
+    import poppy_hermes.continuation as store
+    from types import SimpleNamespace
+    monkeypatch.setattr(hermes, 'identity_configured', lambda: True)
+    monkeypatch.setattr(store, 'get_direct', lambda *args: (_ for _ in ()).throw(ValueError('missing')))
+    closed = []
+    class Parent:
+        domain = 'example.com'
+        conversation_id = 'parent'
+        cursor = None
+        direct_reference = 'reference'
+        direct_parent_checkpoint = {'conversation_id': 'parent'}
+        output_pending = False
+        uncertain_message_id = None
+        uncertain_handoff = None
+        async def read_events(self, **kwargs):
+            return SimpleNamespace(events=[], working=False, has_more=False, closed=False,
+                model_dump=lambda **kwargs: {'events': [], 'working': False, 'has_more': False, 'closed': False})
+        def acknowledge_events(self): pass
+        async def __aexit__(self, *args): closed.append('local only')
+    host = hermes.Host()
+    host.sessions['handle'] = Parent()
+    try:
+        assert host.call('send', session='handle', text='hello')['error'] == 'direct_status_unavailable'
+        assert host.call('read', session='handle')['success']
+        result = host.call('discard', session='handle')
+        assert result['success'] and 'outcome remains unknown' in result['message']
+        assert closed == ['local only'] and 'handle' not in host.sessions
+    finally:
+        host.loop.call_soon_threadsafe(host.loop.stop)
+        host.thread.join(timeout=2)
+
+
+@pytest.mark.parametrize('oversized', [False, True])
+def test_direct_invitation_must_be_delivered_before_receipt(monkeypatch, oversized):
+    import poppy_hermes.host as hermes
+    import poppy_hermes.continuation as store
+    from types import SimpleNamespace
+    monkeypatch.setenv('POPPY_TRUSTED_OPERATOR_TERMINAL', '1')
+    monkeypatch.setattr(hermes, 'identity_configured', lambda: True)
+    saved = []
+    monkeypatch.setattr(store, 'save_direct', lambda domain, checkpoint, invitation: saved.append(invitation) or 'ref')
+    event = {'type': 'user_requested', 'id': 'event', 'reason': 'Please join'}
+    class Parent:
+        domain = 'example.com'
+        conversation_id = 'parent'
+        cursor = None
+        pending_coverage = None
+        uncertain_message_id = None
+        uncertain_handoff = None
+        uncertain_close_id = None
+        output_pending = False
+        async def read_events(self, **kwargs):
+            reply = {'events': [event], 'working': False, 'has_more': False, 'closed': False}
+            if oversized: reply['padding'] = 'x' * 17000
+            return SimpleNamespace(events=[event], working=False, has_more=False, closed=False,
+                                   model_dump=lambda **kwargs: reply)
+        def acknowledge_events(self): pass
+        def discard_pending_events(self): pass
+        def export_checkpoint(self): return {'account_key': None, 'conversation_id': 'parent'}
+    host = hermes.Host()
+    host.sessions['handle'] = Parent()
+    try:
+        result = host.call('read', session='handle')
+        if oversized:
+            assert result['error'] == 'response_too_large'
+            assert host.call('talk_directly', session='handle')['error'] == 'direct_parent_not_ready'
+            assert not saved
+        else:
+            assert result['success'] and host.call('talk_directly', session='handle')['success']
+            assert saved == [{'id': 'event', 'reason': 'Please join'}]
+    finally:
+        host.loop.call_soon_threadsafe(host.loop.stop)
+        host.thread.join(timeout=2)
+
+
+def test_direct_parent_reads_confirm_only_matching_child(monkeypatch):
+    import poppy_hermes.host as hermes
+    import poppy_hermes.continuation as store
+    from types import SimpleNamespace
+    monkeypatch.setattr(hermes, 'identity_configured', lambda: True)
+    data = {'kind': 'direct', 'status': 'open', 'parent_checkpoint': {'id': 'parent'}, 'child_id': 'child'}
+    monkeypatch.setattr(store, 'get_direct', lambda *args: data)
+    confirmations = []
+    def confirm(domain, reference, child):
+        if child != data['child_id']: raise ValueError('wrong child')
+        confirmations.append(child)
+        data['status'] = 'draining'
+    monkeypatch.setattr(store, 'confirm_direct_closed', confirm)
+    monkeypatch.setattr(store, 'retire_direct', lambda *args: pytest.fail('draining receipt must remain private and readable'))
+    class Parent:
+        domain = 'example.com'
+        conversation_id = 'parent'
+        cursor = None
+        direct_reference = 'reference'
+        direct_parent_checkpoint = {'id': 'parent'}
+        output_pending = False
+        uncertain_message_id = None
+        uncertain_handoff = None
+        event = 'other'
+        async def read_events(self, **kwargs):
+            events = [{'type': 'direct_closed', 'conversation_id': self.event}]
+            return SimpleNamespace(events=events, working=False, has_more=False, closed=False,
+                model_dump=lambda **kwargs: {'events': events, 'working': False, 'has_more': False, 'closed': False})
+        def acknowledge_events(self): pass
+    host = hermes.Host()
+    parent = host.sessions['handle'] = Parent()
+    try:
+        assert host.call('read', session='handle')['success'] and not confirmations
+        assert host.call('send', session='handle', text='hello')['error'] == 'direct_conversation_pending'
+        parent.event = 'child'
+        assert host.call('read', session='handle')['success'] and confirmations == ['child']
+        assert host.call('send', session='handle', text='hello')['error'] == 'direct_parent_refresh_required'
+    finally:
+        host.loop.call_soon_threadsafe(host.loop.stop)
+        host.thread.join(timeout=2)
+
+
+@pytest.mark.parametrize('condition', ['closed', 'working', 'more', 'uncertain', 'coverage', 'account'])
+def test_direct_parent_preflight_fails_closed(monkeypatch, condition):
+    import poppy_hermes.host as hermes
+    import poppy_hermes.continuation as store
+    monkeypatch.setenv('POPPY_TRUSTED_OPERATOR_TERMINAL', '1')
+    monkeypatch.setattr(hermes, 'identity_configured', lambda: True)
+    monkeypatch.setattr(store, 'save_direct', lambda *args: pytest.fail('invalid parent must not create receipt'))
+    class Parent:
+        parent_closed = False
+        parent_working = False
+        parent_has_more = False
+        output_pending = False
+        pending_coverage = None
+        uncertain_message_id = None
+        uncertain_handoff = None
+        uncertain_close_id = None
+        def export_checkpoint(self): return {'account_key': 'bound' if condition == 'account' else None}
+    parent = Parent()
+    if condition == 'closed': parent.parent_closed = True
+    if condition == 'working': parent.parent_working = True
+    if condition == 'more': parent.parent_has_more = True
+    if condition == 'uncertain': parent.uncertain_message_id = 'unknown'
+    if condition == 'coverage': parent.pending_coverage = ('send',)
+    host = hermes.Host()
+    host.sessions['handle'] = parent
+    try:
+        result = host.call('talk_directly', session='handle')
+        assert result['error'] in ('direct_parent_not_ready', 'direct_parent_not_signed_out')
+    finally:
+        host.loop.call_soon_threadsafe(host.loop.stop)
+        host.thread.join(timeout=2)
+
+
+def test_expired_unstarted_direct_reference_preserves_invitation(monkeypatch):
+    import poppy_hermes.host as hermes
+    import poppy_hermes.continuation as store
+    from types import SimpleNamespace
+    monkeypatch.setattr(hermes, 'identity_configured', lambda: True)
+    monkeypatch.setattr(store, 'get_direct', lambda *args: (_ for _ in ()).throw(ValueError('expired')))
+    data = {'kind': 'direct', 'status': 'not_created', 'parent_checkpoint': {'id': 'parent'},
+            'child_id': None, 'parent_notification': 'none'}
+    monkeypatch.setattr(store, 'cancel_expired_direct', lambda *args: data)
+    monkeypatch.setattr(store, 'retire_direct', lambda *args: None)
+    invitation = {'id': 'event', 'reason': 'Please join'}
+    class Parent:
+        domain = 'example.com'
+        conversation_id = 'parent'
+        cursor = None
+        direct_reference = 'reference'
+        direct_parent_checkpoint = {'id': 'parent'}
+        direct_invitation = invitation
+        output_pending = False
+        uncertain_message_id = None
+        uncertain_handoff = None
+        async def read_events(self, **kwargs):
+            return SimpleNamespace(events=[], working=False, has_more=False, closed=False,
+                model_dump=lambda **kwargs: {'events': [], 'working': False, 'has_more': False, 'closed': False})
+        def acknowledge_events(self): pass
+    host = hermes.Host()
+    parent = host.sessions['handle'] = Parent()
+    try:
+        reply = host.call('read', session='handle')
+        assert reply['success'] and reply['direct_settlement']['status'] == 'not_created'
+        assert 'Ask the user' in reply['direct_settlement']['message']
+        assert parent.direct_reference is None and parent.direct_invitation == invitation
+    finally:
+        host.loop.call_soon_threadsafe(host.loop.stop)
+        host.thread.join(timeout=2)

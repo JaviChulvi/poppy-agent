@@ -166,6 +166,8 @@ class SignedOutConversation:
         self._resume_owner = None
         self._resume_version = None
         self._resume_attempted = False
+        self._direct_parent = None
+        self._read_only = False
         self._active = False
         self._retry_after = 0.0
 
@@ -233,6 +235,10 @@ class SignedOutConversation:
         """Attach host-verified account credentials without changing the current Session."""
         from .oauth import Tokens
         async with self._lock:
+            if self._read_only:
+                raise ValueError("Checkpoint permits reads only")
+            if self._direct_parent is not None:
+                raise ValueError("Direct conversation is bound to a signed-out parent")
             if (not isinstance(tokens, Tokens) or tokens.issuer != self.issuer or tokens.client_id != self.client_id
                     or not tokens.user_id or tokens.user_id != self.user_id or tokens.refresh_status != "ready"
                     or not isinstance(tokens.access_token, str) or not tokens.access_token
@@ -252,6 +258,8 @@ class SignedOutConversation:
     async def detach_account(self):
         """Stop sending the access token; this does not revoke any refresh token."""
         async with self._lock:
+            if self._read_only:
+                raise ValueError("Checkpoint permits reads only")
             self._account_tokens = self._authorize_account = None
             self._account_scopes = frozenset()
 
@@ -265,11 +273,23 @@ class SignedOutConversation:
 
     def export_checkpoint(self):
         """Export private owner-bound state only after the host has delivered the page."""
+        return self._export_checkpoint(allow_accepted_close=False)
+
+    def export_read_checkpoint(self):
+        """Export a delivered signed-out cursor after close for strict read-only resumption."""
+        if not self._close_accepted:
+            raise ValueError("Close has not been accepted")
+        if self._account_key is not None or self._account_tokens is not None:
+            raise ValueError("Read-only checkpoint requires a signed-out conversation")
+        return self._export_checkpoint(allow_accepted_close=True)
+
+    def _export_checkpoint(self, *, allow_accepted_close):
         if (self._lock.locked() or not self._active or not getattr(self, 'sid', None) or not isinstance(self.conversation_id, str)
                 or not _ID.fullmatch(self.conversation_id) or not self._checkpoint_complete
                 or self._pending_events is not None or getattr(self, 'output_pending', False)
                 or self._checkpoint_delivery_gap or self._checkpoint_delivered_cursor != self.cursor
-                or self.uncertain_message_id or self.uncertain_handoff or self.uncertain_close_id or self._close_accepted):
+                or self.uncertain_message_id or self.uncertain_handoff or self.uncertain_close_id
+                or (self._close_accepted and not allow_accepted_close)):
             raise ValueError("Conversation is not ready for a checkpoint")
         self._check_resume_owner()
         if ((self.cursor is not None and (not isinstance(self.cursor, str) or not _ID.fullmatch(self.cursor)))
@@ -280,6 +300,8 @@ class SignedOutConversation:
         data = {'version': 1, 'domain': self.domain, 'client_id': self.client_id, 'issuer': self.issuer,
                 'endpoint': self.endpoint, 'user_id': self.user_id, 'account_key': self._account_key,
                 'conversation_id': self.conversation_id, 'cursor': self.cursor, 'protocol_version': self.selected_version}
+        if allow_accepted_close:
+            data['version'] = 2
         if len(json.dumps(data, ensure_ascii=True)) > 8192:
             raise ValueError("Checkpoint is too large")
         return data
@@ -294,7 +316,7 @@ class SignedOutConversation:
             raise ValueError("Resume requires a fresh signed-out session")
         self._resume_attempted = True
         if (not isinstance(checkpoint, dict) or set(checkpoint) != keys or type(checkpoint['version']) is not int
-                or checkpoint['version'] != 1 or len(json.dumps(checkpoint, ensure_ascii=True)) > 8192):
+                or checkpoint['version'] not in (1, 2) or len(json.dumps(checkpoint, ensure_ascii=True)) > 8192):
             raise ValueError("Invalid conversation checkpoint")
         for key in ('domain', 'client_id', 'issuer', 'endpoint', 'user_id'):
             if not isinstance(checkpoint[key], str) or not checkpoint[key] or len(checkpoint[key]) > 2048:
@@ -311,6 +333,8 @@ class SignedOutConversation:
         except Exception as exc:
             raise ValueError("Conversation checkpoint version is incompatible") from exc
         account, cid, cursor = checkpoint['account_key'], checkpoint['conversation_id'], checkpoint['cursor']
+        if checkpoint['version'] == 2 and account is not None:
+            raise ValueError("Read-only checkpoint requires a signed-out conversation")
         if ((account is not None and (not isinstance(account, str) or not account or len(account) > 1024))
                 or not isinstance(cid, str) or not _ID.fullmatch(cid)
                 or (cursor is not None and (not isinstance(cursor, str) or not _ID.fullmatch(cursor)))):
@@ -321,6 +345,20 @@ class SignedOutConversation:
         self._resume_version = original_version
         self._checkpoint_complete = True
         self._checkpoint_delivered_cursor = cursor
+        if checkpoint['version'] == 2:
+            self._read_only = self._close_accepted = True
+
+    def bind_direct_parent(self, checkpoint):
+        """Bind a fresh signed-out child to a trusted parent checkpoint without sending a request."""
+        if not isinstance(checkpoint, dict) or checkpoint.get('version') != 1 or checkpoint.get('account_key') is not None:
+            raise ValueError("Direct conversation requires a signed-out parent")
+        self.resume_checkpoint(checkpoint)
+        parent = self.conversation_id
+        self.conversation_id = self.cursor = None
+        self._checkpoint_complete = False
+        self._checkpoint_delivered_cursor = None
+        self._direct_parent = parent
+        return parent
 
     async def account_resource(self):
         """Resolve and verify the conversation service's OAuth resource for a host-owned token."""
@@ -679,6 +717,8 @@ class SignedOutConversation:
 
     async def _send(self, text, *, wait, message_id, kind, retry=False):
         async with self._lock:
+            if self._direct_parent is not None and self.conversation_id is None and kind[1] != self._direct_parent:
+                raise ValueError("Direct conversation must use the bound parent")
             if self.uncertain_close_id:
                 raise CloseOutcomeUnknown(self.uncertain_close_id)
             if self.uncertain_handoff:
@@ -802,6 +842,8 @@ class SignedOutConversation:
     async def close(self, *, request_id=None):
         """Request remote closure. Read until working is false first if needed."""
         async with self._lock:
+            if self._read_only:
+                raise ValueError("Checkpoint permits reads only")
             if self.conversation_id is None:
                 raise ValueError("Start the conversation before closing it")
             if self.uncertain_message_id:
@@ -834,6 +876,8 @@ class SignedOutConversation:
 
     async def read_events(self, *, wait=10, allow_cursor_replay=True):
         async with self._lock:
+            if self._read_only and allow_cursor_replay:
+                raise ValueError("Read-only checkpoint requires a strict cursor read")
             self._commit_events()
             if not isinstance(wait, int) or isinstance(wait, bool) or not 0 <= wait <= 10 or not isinstance(allow_cursor_replay, bool):
                 raise ValueError("wait must be between 0 and 10 seconds")
