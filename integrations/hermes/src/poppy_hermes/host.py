@@ -8,6 +8,7 @@ import secrets
 import sqlite3
 import stat
 import threading
+import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -44,6 +45,38 @@ def _handoff_authorized(conversation):
     host = getattr(conversation, "company_host", None)
     return bool(isinstance(host, str) and all(re.fullmatch(valid, value) for value in domains)
                 and host.lower().rstrip(".") in domains)
+
+
+def _review_details(conversation, pending):
+    action, task = pending[:2]
+    endpoint = getattr(conversation, 'endpoint', None)
+    company = getattr(getattr(conversation, 'company', None), 'organization', None)
+    if not isinstance(endpoint, str) or not endpoint or not isinstance(company, dict):
+        return None
+    conversation_id = getattr(conversation, 'conversation_id', None)
+    if conversation_id is not None and not isinstance(conversation_id, str):
+        return None
+    destination = endpoint.rstrip('/') + '/' + conversation_id + '/messages' if conversation_id else endpoint
+    details = {'company': copy.deepcopy(company), 'operation': action, 'task': task,
+            'destination': destination, 'conversation_id': conversation_id,
+            'cursor': getattr(conversation, 'cursor', None), 'coverage': copy.deepcopy(pending[3])}
+    if action == 'retry_message':
+        preview_method = getattr(conversation, 'retryable_message', None)
+        if not callable(preview_method):
+            return None
+        try:
+            preview = preview_method()
+        except Exception:
+            return None
+        if (not isinstance(preview, dict) or set(preview) != {'id', 'text', 'destination', 'cursor', 'wait'}
+                or preview['destination'] != destination or not isinstance(preview['id'], str) or not preview['id']
+                or not isinstance(preview['text'], str) or not preview['text']
+                or type(preview['wait']) is not int or not 0 <= preview['wait'] <= 10
+                or (preview['cursor'] is not None and not isinstance(preview['cursor'], str))):
+            return None
+        details.update(task=preview['text'], message_id=preview['id'], request_cursor=preview['cursor'], wait=preview['wait'],
+                       warning='The original delivery outcome is unknown. A retry may duplicate the request if the company does not deduplicate it.')
+    return details
 
 
 def _pairwise_user_id(path, user_id, issuer):
@@ -105,6 +138,50 @@ class Host:
     def catalog(self, domain, query):
         return asyncio.run_coroutine_threadsafe(self._catalog(domain, query), self.loop).result()
 
+    def review(self, session, code, *, origin):
+        return asyncio.run_coroutine_threadsafe(self._review(session, code, origin), self.loop).result()
+
+    async def _review(self, session, code, origin):
+        if (os.environ.get('POPPY_LOCAL_COVERAGE_REVIEW') != '1' or not identity_configured()
+                or origin is None or not isinstance(session, str)):
+            return {'success': False, 'error': 'local_review_unavailable'}
+        lock = self.session_locks.setdefault(session, asyncio.Lock())
+        try:
+            async with lock:
+                conversation = self.sessions.get(session)
+                review = getattr(conversation, 'local_coverage_review', None)
+                pending = getattr(conversation, 'pending_coverage', None)
+                if not isinstance(review, dict) or review.get('origin') != origin:
+                    return {'success': False, 'error': 'local_review_unavailable'}
+                if (pending is not review.get('pending') or not pending or conversation.sid != pending[2]
+                        or conversation.coverage != pending[3] or getattr(conversation, 'uncertain_handoff', None)
+                        or (pending[0] != 'retry_message' and getattr(conversation, 'uncertain_message_id', None))
+                        or _review_details(conversation, pending) != review.get('details')):
+                    conversation.local_coverage_review = None
+                    return {'success': False, 'error': 'coverage_review_stale'}
+                if code is None:
+                    challenge = secrets.token_urlsafe(12)
+                    payload = {'success': True, 'review': review['details'], 'confirmation_code': challenge,
+                               'message': 'If an exclusion applies, stop and use its alternative. Confirmation does not send the request.',
+                               'confirm_command': '/poppy-review ' + session + ' ' + challenge}
+                    if len(json.dumps(payload, ensure_ascii=True)) > 16000:
+                        conversation.local_coverage_review = None
+                        return {'success': False, 'error': 'coverage_review_too_large'}
+                    review.update(code=challenge, expires=time.monotonic() + 300, armed=False)
+                    return payload
+                valid = (isinstance(code, str) and code.isascii() and isinstance(review.get('code'), str)
+                         and time.monotonic() < review.get('expires', 0)
+                         and secrets.compare_digest(code, review['code']))
+                review.pop('code', None)
+                if not valid:
+                    review['armed'] = False
+                    return {'success': False, 'error': 'invalid_or_expired_review_code'}
+                review['armed'] = True
+                return {'success': True, 'message': 'Review confirmed for one execute in this local session; no request was sent.'}
+        finally:
+            if session not in self.sessions and self.session_locks.get(session) is lock:
+                del self.session_locks[session]
+
     async def _catalog(self, domain, query):
         profile_url = os.environ.get("POPPY_UCP_PROFILE_URL")
         if not identity_configured() or not profile_url:
@@ -143,14 +220,15 @@ class Host:
         finally:
             self.catalog_tasks.discard(task)
 
-    async def _call(self, action, *, domain=None, text=None, session=None, retry=False):
+    async def _call(self, action, *, domain=None, text=None, session=None, retry=False, origin=None):
+        options = {'origin': origin} if origin is not None else {}
         if action == "start":
             if len(self.sessions) + len(self.starting) >= 32:
                 return {"success": False, "error": "session_limit"}
             task = asyncio.current_task()
             self.starting.add(task)
             try:
-                return await self._call_locked(action, domain=domain, text=text, session=session, retry=retry)
+                return await self._call_locked(action, domain=domain, text=text, session=session, retry=retry, **options)
             finally:
                 self.starting.discard(task)
         if not isinstance(session, str):
@@ -158,12 +236,12 @@ class Host:
         lock = self.session_locks.setdefault(session, asyncio.Lock())
         try:
             async with lock:
-                return await self._call_locked(action, domain=domain, text=text, session=session, retry=retry)
+                return await self._call_locked(action, domain=domain, text=text, session=session, retry=retry, **options)
         finally:
             if session not in self.sessions and self.session_locks.get(session) is lock:
                 del self.session_locks[session]
 
-    async def _call_locked(self, action, *, domain=None, text=None, session=None, retry=False):
+    async def _call_locked(self, action, *, domain=None, text=None, session=None, retry=False, origin=None):
         if not identity_configured():
             return identity_error()
         conversation = None
@@ -184,6 +262,7 @@ class Host:
                     return {"success": False, "error": "conversation_failed", "reason": "destination_not_authorized",
                             "message": "Conversation startup was blocked before sending the message. Ask the operator to verify the advertised destination and its conversation destination policy; do not add unverified hosts."}
                 handle = secrets.token_urlsafe(24)
+                conversation.local_origin = origin if os.environ.get('POPPY_LOCAL_COVERAGE_REVIEW') == '1' else None
                 self.sessions[handle] = conversation
                 self.starting.discard(asyncio.current_task())
                 previous_cursor = None
@@ -192,27 +271,49 @@ class Host:
                 conversation = self.sessions.get(session)
                 if conversation is None:
                     return {"success": False, "error": "unknown_session"}
+                owner = getattr(conversation, 'local_origin', None)
+                if owner is not None and owner != origin:
+                    return {"success": False, "error": "unknown_session"}
+                if getattr(conversation, 'local_review_consumed', False):
+                    coverage = conversation.coverage
+                    has_exclusions = isinstance(coverage, dict) and bool(coverage.get('excluded_tasks'))
+                    if action in ('handoff', 'cancel_handoff') and has_exclusions:
+                        return {"success": False, "error": "coverage_authorization_unavailable", "session": handle,
+                                "message": "The local review did not authorize this action."}
+                    if action in ('send', 'retry_message') and has_exclusions:
+                        raise ProtocolError('Task coverage requires a new review', code='coverage_required')
                 uncertain = getattr(conversation, "uncertain_handoff", None)
                 if action == "execute":
                     pending = getattr(conversation, "pending_coverage", None)
                     if pending is None:
                         return {"success": False, "error": "no_pending_coverage"}
                     action, text, reviewed_sid, reviewed_coverage, retry, reviewed_handoff, reviewed_message = pending
-                    if (conversation.sid != reviewed_sid or conversation.coverage != reviewed_coverage
+                    if (conversation.pending_coverage is not pending or conversation.sid != reviewed_sid or conversation.coverage != reviewed_coverage
                             or getattr(conversation, "uncertain_handoff", None) != reviewed_handoff
                             or (reviewed_message is not None and conversation.uncertain_message_id != reviewed_message)):
                         conversation.pending_coverage = None
                         return {"success": False, "error": "coverage_review_stale", "session": handle}
                     task = conversation.uncertain_text if action == "retry_message" else (text if text is not None else getattr(conversation, "coverage_task", None))
                     if not callable(self.authorize_coverage):
-                        return {"success": False, "error": "coverage_authorization_unavailable", "session": handle}
-                    try:
-                        approved = await asyncio.to_thread(self.authorize_coverage, task, copy.deepcopy(reviewed_coverage))
-                    except Exception:
-                        approved = False
+                        review = getattr(conversation, 'local_coverage_review', None)
+                        approved = (os.environ.get('POPPY_LOCAL_COVERAGE_REVIEW') == '1' and identity_configured()
+                                    and isinstance(review, dict) and origin is not None and review.get('origin') == origin
+                                    and review.get('pending') is pending and review.get('details') == _review_details(conversation, pending)
+                                    and review.get('armed') is True
+                                    and time.monotonic() < review.get('expires', 0))
+                        if not approved:
+                            return {"success": False, "error": "coverage_authorization_unavailable", "session": handle,
+                                    "message": "A matching local review must be confirmed with /poppy-review SESSION before execute."}
+                        conversation.local_coverage_review = None
+                        conversation.local_review_consumed = True
+                    else:
+                        try:
+                            approved = await asyncio.to_thread(self.authorize_coverage, task, copy.deepcopy(reviewed_coverage))
+                        except Exception:
+                            approved = False
                     if approved is not True:
                         return {"success": False, "error": "coverage_not_authorized", "session": handle}
-                    if (conversation.sid != reviewed_sid or conversation.coverage != reviewed_coverage
+                    if (conversation.pending_coverage is not pending or conversation.sid != reviewed_sid or conversation.coverage != reviewed_coverage
                             or getattr(conversation, "uncertain_handoff", None) != reviewed_handoff
                             or (reviewed_message is not None and conversation.uncertain_message_id != reviewed_message)):
                         conversation.pending_coverage = None
@@ -392,6 +493,24 @@ class Host:
                 conversation.pending_coverage = (action, text, conversation.sid, copy.deepcopy(conversation.coverage), retry,
                                                  getattr(conversation, "uncertain_handoff", None),
                                                  conversation.uncertain_message_id if action == "retry_message" else None)
+                conversation.local_coverage_review = None
+                if (os.environ.get('POPPY_LOCAL_COVERAGE_REVIEW') == '1' and origin is not None
+                        and getattr(conversation, 'local_origin', None) == origin
+                        and action in ('start', 'send', 'retry_message') and not retry
+                        and getattr(conversation, 'uncertain_handoff', None) is None
+                        and (action == 'retry_message' or not getattr(conversation, 'uncertain_message_id', None))):
+                    conversation.local_coverage_review = {'origin': origin,
+                        'pending': conversation.pending_coverage,
+                        'details': _review_details(conversation, conversation.pending_coverage)}
+                    if conversation.local_coverage_review['details'] is None:
+                        conversation.local_coverage_review = None
+                        return payload
+                    payload['message'] = ('A local operator can review this held action with /poppy-review ' + handle
+                                          + '. Wait for confirmation and the user\'s request before execute; if an exclusion applies, stop and use its alternative.')
+                    if len(json.dumps(payload, ensure_ascii=True)) > 16000:
+                        conversation.local_coverage_review = None
+                        conversation.pending_coverage = None
+                        return {'success': False, 'error': 'coverage_too_large', 'session': handle}
                 return payload
             code = exc.code if isinstance(exc.code, str) and re.fullmatch(r"[a-z0-9_]{1,64}", exc.code) else "protocol_error"
             message = "The protocol request failed."
@@ -412,6 +531,14 @@ class Host:
 
 _host = None
 _lock = threading.Lock()
+
+
+def local_review(session, code, *, origin):
+    with _lock:
+        host = _host
+    if host is None:
+        return {'success': False, 'error': 'local_review_unavailable'}
+    return host.review(session, code, origin=origin)
 
 
 def converse(action, **params):

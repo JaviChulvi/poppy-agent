@@ -2169,3 +2169,312 @@ def test_closed_page_authorization_cannot_create_continuation(monkeypatch, tmp_p
     finally:
         host.loop.call_soon_threadsafe(host.loop.stop)
         host.thread.join()
+
+
+@pytest.fixture
+def local_coverage_host(monkeypatch):
+    from types import SimpleNamespace
+    import poppy_hermes.host as module
+    from poppy_agent.conversation import ProtocolError
+    monkeypatch.setenv('POPPY_LOCAL_COVERAGE_REVIEW', '1')
+    monkeypatch.setattr(module, 'identity_configured', lambda: True)
+    monkeypatch.setattr(module, '_identity', lambda domain: ('client', 'signer', 'user', None))
+    class Conversation:
+        def __init__(self, *args, **kwargs):
+            self.sid = 'sid'
+            self.cursor = self.conversation_id = self.uncertain_message_id = self.uncertain_handoff = None
+            self.endpoint = 'https://example.com/conversation'
+            self.company = SimpleNamespace(organization={'name':'Example', 'domain':'example.com'})
+            self.coverage = {'excluded_tasks':[{'task':'Account closure', 'alternative':{'instructions':'Phone support'}}]}
+            self.approved = None
+            self.sent = []
+        async def __aenter__(self): return self
+        async def __aexit__(self, *_): pass
+        def approve_task_coverage(self, callback, *, task):
+            assert callback(self.coverage) is True
+            self.approved = task
+        async def send(self, text, wait):
+            if self.approved != text:
+                raise ProtocolError('review', code='coverage_required')
+            self.sent.append(text)
+            class Reply:
+                def model_dump(self, **kwargs): return {}
+            return Reply()
+        async def read_events(self, **kwargs):
+            self.cursor = 'new_cursor'
+            class Page:
+                events = []
+                working = has_more = False
+                def model_dump(self, **kwargs): return {'events': []}
+            return Page()
+    monkeypatch.setattr(module, 'SignedOutConversation', Conversation)
+    host = module.Host()
+    yield host
+    host.loop.call_soon_threadsafe(host.loop.stop)
+    host.thread.join()
+
+
+def test_local_review_confirms_one_original_request_and_not_model_visible(local_coverage_host):
+    host = local_coverage_host
+    origin = ('local:session', 'session-id')
+    pending = host.call('start', domain='example.com', text='Check order', origin=origin)
+    assert pending['error'] == 'coverage_review_required'
+    assert 'confirmation_code' not in pending and not host.sessions[pending['session']].sent
+    handle = pending['session']
+    review = host.review(handle, None, origin=origin)
+    assert review['review']['task'] == 'Check order'
+    assert review['review']['coverage'] == pending['task_coverage']
+    code = review['confirmation_code']
+    assert host.review(handle, code, origin=origin)['success']
+    assert not host.sessions[handle].sent
+    assert host.call('execute', session=handle, origin=origin)['success']
+    assert host.sessions[handle].sent == ['Check order']
+    assert not host.review(handle, code, origin=origin)['success']
+    assert not host.call('execute', session=handle, origin=origin)['success']
+    again = host.call('send', session=handle, text='Check order', origin=origin)
+    assert not again['success'] and host.sessions[handle].sent == ['Check order']
+
+
+@pytest.mark.parametrize('wrong', [None, ('local:other', 'session-id'), ('local:session', 'other-id')])
+def test_local_review_rejects_wrong_origin_and_unconfirmed_execution(local_coverage_host, wrong):
+    host, origin = local_coverage_host, ('local:session', 'session-id')
+    handle = host.call('start', domain='example.com', text='Check order', origin=origin)['session']
+    assert not host.review(handle, None, origin=wrong)['success']
+    assert not host.call('execute', session=handle, origin=wrong)['success']
+    assert host.sessions[handle].sent == []
+
+
+@pytest.mark.parametrize('change', ['sid', 'coverage', 'pending', 'same_pending', 'cursor', 'conversation_id'])
+def test_local_review_does_not_execute_stale_snapshot(local_coverage_host, change):
+    host, origin = local_coverage_host, ('local:session', 'session-id')
+    handle = host.call('start', domain='example.com', text='Check order', origin=origin)['session']
+    conversation = host.sessions[handle]
+    if change == 'cursor':
+        conversation.conversation_id = 'existing'
+        assert host.call('send', session=handle, text='Check order', origin=origin)['error'] == 'coverage_review_required'
+    review = host.review(handle, None, origin=origin)
+    assert host.review(handle, review['confirmation_code'], origin=origin)['success']
+    if change == 'sid': conversation.sid = 'changed'
+    if change == 'cursor':
+        assert host.call('read', session=handle, origin=origin)['success']
+    if change == 'conversation_id': conversation.conversation_id = 'new_conversation'
+    if change == 'coverage': conversation.coverage['excluded_tasks'][0]['task'] = 'Changed'
+    if change == 'pending': conversation.pending_coverage = ('send', 'Different', *conversation.pending_coverage[2:])
+    if change == 'same_pending': conversation.pending_coverage = tuple(list(conversation.pending_coverage))
+    assert not host.call('execute', session=handle, origin=origin)['success']
+    assert conversation.sent == []
+
+
+def test_local_review_invalid_expired_and_replayed_codes(local_coverage_host, monkeypatch):
+    import poppy_hermes.host as module
+    host, origin = local_coverage_host, ('local:session', 'session-id')
+    handle = host.call('start', domain='example.com', text='Check order', origin=origin)['session']
+    code = host.review(handle, None, origin=origin)['confirmation_code']
+    assert not host.review(handle, 'wrong', origin=origin)['success']
+    assert not host.review(handle, code, origin=origin)['success']
+    code = host.review(handle, None, origin=origin)['confirmation_code']
+    expiry = host.sessions[handle].local_coverage_review['expires']
+    monkeypatch.setattr(module.time, 'monotonic', lambda: expiry + 1)
+    assert not host.review(handle, code, origin=origin)['success']
+    assert not host.call('execute', session=handle, origin=origin)['success']
+    assert host.sessions[handle].sent == []
+
+
+def test_local_review_command_rejects_environment_only_and_other_surfaces(local_coverage_host, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    import poppy_hermes as module
+    host = local_coverage_host
+    class Context:
+        def __init__(self): self.tools, self.commands = {}, {}
+        def register_tool(self, **kwargs): self.tools[kwargs['name']] = kwargs
+        def register_command(self, name, handler, **kwargs): self.commands[name] = handler
+    class Var:
+        def __init__(self, value): self.value = value
+        def get(self): return self.value
+    state = SimpleNamespace(bound_session_key=lambda: 'local:session', _SESSION_PLATFORM=Var('local'),
+                            _SESSION_ID=Var('session-id'), _SESSION_PROFILE=Var(''))
+    monkeypatch.setitem(sys.modules, 'gateway', SimpleNamespace(session_context=state))
+    monkeypatch.setitem(sys.modules, 'hermes_cli.plugin_choices', SimpleNamespace(asker_bound=lambda: True))
+    monkeypatch.setattr(module, 'local_review', host.review)
+    monkeypatch.setenv('HERMES_SESSION_ID', 'session-id')
+    ctx = Context()
+    module.register(ctx)
+    command = ctx.commands['poppy-review']
+    origin = ('local:session', 'session-id', '')
+    handle = host.call('start', domain='example.com', text='Check order', origin=origin)['session']
+    source = SimpleNamespace(platform=SimpleNamespace(value='local'), profile='')
+    kwargs = dict(source=source, session_id='session-id', session_key='local:session', platform='local')
+    assert not json.loads(command(handle, **{**kwargs, 'platform':'telegram'}))['success']
+    assert not json.loads(command(handle, **{**kwargs, 'session_id':'wrong'}))['success']
+    assert not json.loads(command(handle, **{**kwargs, 'session_key':'wrong'}))['success']
+    remote_source = SimpleNamespace(platform=SimpleNamespace(value='telegram'), profile='')
+    assert not json.loads(command(handle, **{**kwargs, 'source':remote_source}))['success']
+    monkeypatch.setitem(sys.modules, 'hermes_cli.plugin_choices', SimpleNamespace(asker_bound=lambda: False))
+    assert not json.loads(command(handle, **kwargs))['success']
+    monkeypatch.setitem(sys.modules, 'hermes_cli.plugin_choices', SimpleNamespace(asker_bound=lambda: True))
+    state._SESSION_PLATFORM.value = None
+    assert not json.loads(command(handle, **kwargs))['success']
+    state._SESSION_PLATFORM.value = 'local'
+    review = json.loads(command(handle, **kwargs))
+    assert review['success'] and review['confirmation_code']
+    assert host.sessions[handle].sent == []
+
+
+def test_local_review_cannot_be_adopted_by_foreign_origin(local_coverage_host):
+    host = local_coverage_host
+    owner, foreign = ('local:owner', 'one', ''), ('local:foreign', 'two', '')
+    handle = host.call('start', domain='example.com', text='Original', origin=owner)['session']
+    result = host.call('send', session=handle, text='Original', origin=foreign)
+    assert not result['success']
+    assert not host.review(handle, None, origin=foreign)['success']
+    assert host.review(handle, None, origin=owner)['success']
+    assert host.sessions[handle].sent == []
+
+
+def test_local_review_disabled_and_bounded_full_display(local_coverage_host, monkeypatch):
+    host, origin = local_coverage_host, ('local:session', 'session-id', '')
+    monkeypatch.delenv('POPPY_LOCAL_COVERAGE_REVIEW')
+    handle = host.call('start', domain='example.com', text='Check', origin=origin)['session']
+    assert not host.review(handle, None, origin=origin)['success']
+    assert not host.call('execute', session=handle, origin=origin)['success']
+    monkeypatch.setenv('POPPY_LOCAL_COVERAGE_REVIEW', '1')
+    handle = host.call('start', domain='example.com', text='Fresh', origin=origin)['session']
+    conversation = host.sessions[handle]
+    conversation.coverage = {'excluded_tasks':[{'task':'Unsafe\x1b[31m\nline'}]}
+    assert host.call('send', session=handle, text='Next', origin=origin)['error'] == 'coverage_review_required'
+    review = host.review(handle, None, origin=origin)
+    rendered = json.dumps(review, ensure_ascii=True)
+    assert '\\u001b' in rendered and '\\n' in rendered
+    assert review['review']['coverage'] == conversation.coverage
+    conversation.company.organization['name'] = 'x' * 16000
+    assert host.call('send', session=handle, text='Oversized', origin=origin)['error'] == 'coverage_review_required'
+    assert host.review(handle, None, origin=origin)['error'] == 'coverage_review_too_large'
+    assert not host.call('execute', session=handle, origin=origin)['success']
+    assert conversation.sent == []
+
+
+def test_local_review_model_execute_without_confirmation_is_refused(local_coverage_host):
+    host, origin = local_coverage_host, ('local:session', 'session-id', '')
+    pending = host.call('start', domain='example.com', text='Check order', origin=origin)
+    assert 'confirmation_code' not in pending
+    assert not host.call('execute', session=pending['session'], origin=origin)['success']
+    assert host.sessions[pending['session']].sent == []
+
+
+def _prepare_uncertain_retry(host, origin, *, followup=False):
+    from poppy_agent.conversation import OutcomeUnknown
+    handle = host.call('start', domain='example.com', text='Original request', origin=origin)['session']
+    conversation = host.sessions[handle]
+    if followup:
+        conversation.conversation_id = 'cnv'
+        assert host.call('send', session=handle, text='Original request', origin=origin)['error'] == 'coverage_review_required'
+    async def lose_response(text, wait):
+        conversation.uncertain_message_id = 'original-id'
+        conversation.uncertain_text = text
+        conversation.uncertain_send_kind = ('agent', None, None)
+        conversation.uncertain_endpoint = conversation.endpoint
+        conversation.uncertain_cursor = 'cursor1' if followup else None
+        conversation.uncertain_wait = wait
+        raise OutcomeUnknown('original-id')
+    conversation.send = lose_response
+    review = host.review(handle, None, origin=origin)
+    assert host.review(handle, review['confirmation_code'], origin=origin)['success']
+    assert host.call('execute', session=handle, origin=origin)['error'] == 'outcome_unknown'
+    conversation._account_tokens = None
+    conversation.retried = []
+    def retryable_message():
+        if (not conversation.uncertain_message_id or conversation.uncertain_send_kind != ('agent', None, None)
+                or conversation._account_tokens is not None or conversation.uncertain_endpoint != conversation.endpoint):
+            return None
+        return {'id': conversation.uncertain_message_id, 'text': conversation.uncertain_text,
+                'destination': conversation.uncertain_endpoint + ('/' + conversation.conversation_id + '/messages' if conversation.conversation_id else ''),
+                'cursor': conversation.uncertain_cursor, 'wait': conversation.uncertain_wait}
+    conversation.retryable_message = retryable_message
+    async def retry_message():
+        conversation.retried.append((conversation.uncertain_message_id, conversation.uncertain_text,
+                                     conversation.uncertain_endpoint, conversation.uncertain_cursor))
+        conversation.uncertain_message_id = None
+        class Page:
+            events = []
+            working = has_more = False
+            def model_dump(self, **kwargs): return {'events': []}
+        return Page()
+    conversation.retry_message = retry_message
+    return handle, conversation
+
+
+@pytest.mark.parametrize('followup', [False, True])
+def test_local_review_explicit_uncertain_retry_reuses_original(local_coverage_host, followup):
+    host, origin = local_coverage_host, ('local:session', 'session-id', '')
+    handle, conversation = _prepare_uncertain_retry(host, origin, followup=followup)
+    held = host.call('retry_message', session=handle, origin=origin)
+    assert held['error'] == 'coverage_review_required' and not conversation.retried
+    review = host.review(handle, None, origin=origin)
+    assert review['success']
+    details = review['review']
+    assert details['operation'] == 'retry_message' and details['task'] == 'Original request'
+    assert details['message_id'] == 'original-id' and details['request_cursor'] == ('cursor1' if followup else None)
+    assert details['wait'] == 10
+    assert details['destination'] == 'https://example.com/conversation' + ('/cnv/messages' if followup else '')
+    assert host.review(handle, review['confirmation_code'], origin=origin)['success']
+    assert not conversation.retried
+    assert host.call('execute', session=handle, origin=origin)['success']
+    assert conversation.retried == [('original-id', 'Original request', 'https://example.com/conversation', 'cursor1' if followup else None)]
+    assert not host.call('execute', session=handle, origin=origin)['success']
+
+
+@pytest.mark.parametrize('drift', ['id', 'text', 'endpoint', 'cursor', 'wait'])
+def test_local_review_uncertain_retry_snapshot_drift_is_refused(local_coverage_host, drift):
+    host, origin = local_coverage_host, ('local:session', 'session-id', '')
+    handle, conversation = _prepare_uncertain_retry(host, origin, followup=True)
+    assert host.call('retry_message', session=handle, origin=origin)['error'] == 'coverage_review_required'
+    review = host.review(handle, None, origin=origin)
+    assert host.review(handle, review['confirmation_code'], origin=origin)['success']
+    field = {'id':'uncertain_message_id', 'text':'uncertain_text', 'endpoint':'uncertain_endpoint',
+             'cursor':'uncertain_cursor', 'wait':'uncertain_wait'}[drift]
+    setattr(conversation, field, 9 if drift == 'wait' else 'changed')
+    assert not host.call('execute', session=handle, origin=origin)['success']
+    assert not conversation.retried
+
+
+@pytest.mark.parametrize('kind', ['missing', 'human', 'account'])
+def test_local_review_uncertain_retry_cannot_authorize_other_sends(local_coverage_host, kind):
+    host, origin = local_coverage_host, ('local:session', 'session-id', '')
+    handle, conversation = _prepare_uncertain_retry(host, origin)
+    if kind == 'missing': conversation.uncertain_message_id = None
+    if kind == 'human': conversation.uncertain_send_kind = ('human', None, None)
+    if kind == 'account': conversation._account_tokens = object()
+    host.call('retry_message', session=handle, origin=origin)
+    assert not host.review(handle, None, origin=origin)['success']
+    assert not host.call('execute', session=handle, origin=origin)['success']
+    assert not conversation.retried
+
+
+def test_local_review_uncertain_retry_wrong_origin_cannot_confirm(local_coverage_host):
+    host, origin = local_coverage_host, ('local:session', 'session-id', '')
+    handle, conversation = _prepare_uncertain_retry(host, origin)
+    assert host.call('retry_message', session=handle, origin=origin)['error'] == 'coverage_review_required'
+    review = host.review(handle, None, origin=origin)
+    assert not host.review(handle, review['confirmation_code'], origin=('other', 'other', ''))['success']
+    assert not conversation.retried
+    assert host.review(handle, review['confirmation_code'], origin=origin)['success']
+    assert host.call('execute', session=handle, origin=origin)['success']
+    assert len(conversation.retried) == 1
+
+
+def test_local_review_consumed_does_not_block_no_exclusion_handoff(local_coverage_host, monkeypatch):
+    host, origin = local_coverage_host, ('local:session', 'session-id', '')
+    handle = host.call('start', domain='example.com', text='Check order', origin=origin)['session']
+    review = host.review(handle, None, origin=origin)
+    assert host.review(handle, review['confirmation_code'], origin=origin)['success']
+    assert host.call('execute', session=handle, origin=origin)['success']
+    conversation = host.sessions[handle]
+    conversation.coverage = {'excluded_tasks': []}
+    conversation.company_host = 'example.com'
+    calls = []
+    async def handoff(*, request_id=None): calls.append(request_id)
+    conversation.request_handoff = handoff
+    monkeypatch.setenv('POPPY_HANDOFF_DOMAINS', 'example.com')
+    assert host.call('handoff', session=handle, origin=origin)['success']
+    assert calls == [None]
