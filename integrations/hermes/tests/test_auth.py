@@ -772,7 +772,7 @@ def test_feedback_main_uses_safe_operation_label(monkeypatch, capsys):
     assert 'sensitive external text' not in output and 'Sign-in operation failed:' not in output
 
 
-@pytest.mark.parametrize('mode', ['missing', 'success', 'decline', 'wrong_account', 'cursor_expired', 'reduced_scope', 'new_scope'])
+@pytest.mark.parametrize('mode', ['missing', 'success', 'decline', 'wrong_account', 'cursor_expired', 'reduced_scope', 'new_scope', 'changed_grant', 'unknown_error', 'bound_missing_scope'])
 def test_private_conversation_continuation(monkeypatch, tmp_path, capsys, mode):
     from contextlib import contextmanager
     import poppy_agent.conversation as sdk
@@ -785,6 +785,8 @@ def test_private_conversation_continuation(monkeypatch, tmp_path, capsys, mode):
     receipt = SimpleNamespace(data={'checkpoint': {'account_key': None}, 'authorization': {
         'scope': 'orders:read', 'task': 'find order', 'event_id': 'event', 'error': 'insufficient_scope'}})
     if mode == 'wrong_account': receipt.data['checkpoint']['account_key'] = 'previous-grant'
+    if mode == 'unknown_error': receipt.data['authorization']['error'] = 'stronger_auth'
+    if mode == 'bound_missing_scope': receipt.data['checkpoint']['account_key'] = 'bound-grant'
     updates = []
     receipt.update = lambda value: updates.append(dict(value['checkpoint']))
     receipt.consume = lambda: pytest.fail('open conversation must remain available')
@@ -801,7 +803,9 @@ def test_private_conversation_continuation(monkeypatch, tmp_path, capsys, mode):
         cursor = None
         issuer = 'issuer'
         user_id = 'pairwise'
-        company = SimpleNamespace(organization={'domain': 'example.com', 'name': 'Example'}, identifier='issuer')
+        company = SimpleNamespace(organization={'domain': 'example.com', 'name': 'Example'}, identifier='issuer',
+                                  protocol_version='1.0', document={}, issuer_metadata={
+                                      'issuer': 'issuer', 'grant_types_supported': ['urn:ietf:params:oauth:grant-type:device_code']})
         def __init__(self, *a, **kw): pass
         async def __aenter__(self): return self
         async def __aexit__(self, *args): pass
@@ -833,11 +837,20 @@ def test_private_conversation_continuation(monkeypatch, tmp_path, capsys, mode):
     monkeypatch.setattr(auth, 'DeviceSignIn', Flow)
     root, path = auth._state('example.com')
     if mode != 'missing':
-        token = Tokens('access', 'Bearer', 'refresh', frozenset({'orders:read'}), None,
+        grant_scopes = frozenset({'other'}) if mode == 'bound_missing_scope' else frozenset({'orders:read'})
+        token = Tokens('access', 'Bearer', 'refresh', grant_scopes, None,
                        issuer='issuer', client_id='client', user_id='pairwise')
-        auth._write(root, path, auth._pack(token, 'example.com'))
-    monkeypatch.setattr('builtins.input', lambda _: 'NO' if mode == 'decline' else 'READ')
-    if mode in ('wrong_account', 'cursor_expired', 'reduced_scope'):
+        stored = auth._pack(token, 'example.com')
+        if mode == 'bound_missing_scope': stored['grant_instance'] = 'bound-grant'
+        auth._write(root, path, stored)
+    def answer(_):
+        if mode == 'changed_grant':
+            current = auth._read(path)
+            current['grant_instance'] = 'different-grant'
+            auth._write(root, path, current)
+        return 'NO' if mode == 'decline' else 'READ'
+    monkeypatch.setattr('builtins.input', answer)
+    if mode in ('wrong_account', 'cursor_expired', 'reduced_scope', 'changed_grant'):
         with pytest.raises((ValueError, sdk.ProtocolError)):
             asyncio.run(auth.run('continue-conversation', 'example.com', [], reference='reference'))
     else:
@@ -853,8 +866,28 @@ def test_private_conversation_continuation(monkeypatch, tmp_path, capsys, mode):
     elif mode == 'new_scope':
         assert receipt.data['authorization']['scope'] == 'orders:read orders:write'
         assert len(calls) == 1 and 'new scope review' in output
+    elif mode in ('unknown_error', 'bound_missing_scope'):
+        assert not calls and not updates
+        assert ('fresh sign-in' if mode == 'unknown_error' else 'bound grant lacks') in output
     elif mode == 'cursor_expired':
         assert calls == [{'wait': 10, 'allow_cursor_replay': False}]
         assert len(updates) == 1 and 'No earlier history was fetched' in output
     else:
         assert not calls and not updates
+
+
+@pytest.mark.parametrize('grants,disabled,expected,absent', [
+    (['authorization_code'], False, 'direct-sign-in example.com --port PORT', 'poppy-hermes-auth sign-in'),
+    (['urn:ietf:params:oauth:grant-type:device_code'], False, 'poppy-hermes-auth sign-in example.com', 'direct-sign-in'),
+    (['authorization_code'], True, 'disabled sign-in', 'direct-sign-in'),
+    ([], False, 'No supported sign-in flow', 'direct-sign-in'),
+])
+def test_continuation_guidance_uses_verified_grants(capsys, grants, disabled, expected, absent):
+    company = SimpleNamespace(identifier='issuer', protocol_version='1.0',
+                              document={'auth': {'disabled': disabled}},
+                              issuer_metadata={'issuer': 'issuer', 'grant_types_supported': grants})
+    auth._show_sign_in_guidance(company, 'example.com', {'orders:read'}, replace=True)
+    output = capsys.readouterr().out
+    assert expected in output and absent not in output
+    if not disabled and grants:
+        assert '--replace --scope orders:read' in output

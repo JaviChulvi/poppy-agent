@@ -473,6 +473,28 @@ async def run(action, domain, scopes, *, operation=None, api_index=0, port=None,
         os.close(lock_fd)
 
 
+def _show_sign_in_guidance(company, domain, scopes, *, replace=False):
+    from . import _sign_in_capabilities
+    capabilities = _sign_in_capabilities(company)
+    if capabilities['sign_in_disabled']:
+        print('The company has disabled sign-in; no sign-in command is available.')
+        return False
+    suffix = (' --replace' if replace else '') + ''.join(' --scope ' + shlex.quote(s) for s in sorted(scopes))
+    shown = False
+    if capabilities['direct']['enabled'] is True:
+        print('Private browser sign-in:', 'poppy-hermes-auth direct-sign-in ' + shlex.quote(domain) + ' --port PORT' + suffix)
+        print('Replace PORT with the registered loopback listener port; use a trusted tunnel for a remote host.')
+        shown = True
+    if capabilities['device']['enabled'] is True:
+        print('Private device sign-in:', 'poppy-hermes-auth sign-in ' + shlex.quote(domain) + suffix)
+        shown = True
+    if replace and shown:
+        print('Supply the complete desired scope set; scopes omitted from this example may be discarded.')
+    if not shown:
+        print('No supported sign-in flow is verified in the company metadata.')
+    return shown
+
+
 async def _continue_conversation(root, path, domain, reference, complete):
     lock_fd = os.open(root / '.oauth.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
@@ -526,6 +548,48 @@ async def _continue_locked(root, path, domain, reference, complete, lock_fd):
                        'scope_hints': {s: hints[s] for s in required if isinstance(hints, dict) and s in hints},
                        'coverage': coverage, 'resource': resource, 'method': 'GET', 'destination': target,
                        'result_audience': 'private operator terminal'}
+            stored = _read(path)
+            bound = data['checkpoint'].get('account_key')
+            if stored is not None and stored.get('refresh_status') == 'unknown':
+                print('The stored credential has an unknown refresh outcome; resolve it privately before continuing.')
+                return
+            if stored is None or stored.get('refresh_status') != 'ready':
+                if bound:
+                    print('The bound account grant is unavailable; a new grant cannot currently be verified as the same merchant account for this conversation.')
+                    return
+                print('A ready account grant is required.')
+                available = _show_sign_in_guidance(conversation.company, domain, required)
+                if authorization.get('error') != 'insufficient_scope':
+                    print('This receipt cannot yet verify the fresh sign-in for this authorization reason; continuation remains unavailable.')
+                elif available:
+                    print('Then repeat this continuation with the same reference.')
+                return
+            if (stored.get('domain', '').lower().rstrip('.') != domain.lower().rstrip('.')
+                    or stored.get('issuer') != conversation.issuer or stored.get('client_id') != client_id
+                    or stored.get('user_id') != conversation.user_id):
+                raise ValueError('Credential identity does not match the conversation')
+            token = _unpack(stored)
+            selected_grant = stored.get('grant_instance')
+            if bound and (not selected_grant or selected_grant != bound):
+                raise ValueError('This conversation is bound to a different local grant')
+            if not selected_grant:
+                selected_grant = secrets.token_urlsafe(24)
+                stored['grant_instance'] = selected_grant
+                _write(root, path, stored)
+            if authorization.get('error') != 'insufficient_scope':
+                print('The company requested a fresh sign-in for an unrecognized authorization reason. '
+                      'This continuation cannot safely verify a replacement grant as the same account; no account request was sent.')
+                if not bound:
+                    _show_sign_in_guidance(conversation.company, domain, required, replace=True)
+                    print('This receipt cannot continue after replacement until same-account continuity can be verified.')
+                return
+            if not required <= token.grant_scopes:
+                if bound:
+                    print('The bound grant lacks required scopes. A replacement grant cannot currently be verified as the same merchant account for this conversation.')
+                else:
+                    print('The existing grant lacks required scopes.')
+                    _show_sign_in_guidance(conversation.company, domain, required, replace=True)
+                return
             rendered = json.dumps(details, ensure_ascii=True)
             if len(rendered) > 30000:
                 raise ValueError('Continuation review is too large')
@@ -540,36 +604,16 @@ async def _continue_locked(root, path, domain, reference, complete, lock_fd):
             data = receipt.data
             conversation.approve_task_coverage(lambda _: True, task=authorization.get('task'))
             stored = _read(path)
-            if stored is not None and stored.get('refresh_status') == 'unknown':
-                print('The stored credential has an unknown refresh outcome; resolve it privately before continuing.')
-                return
-            if stored is None or stored.get('refresh_status') != 'ready':
-                if data['checkpoint'].get('account_key'):
-                    print('The bound account grant is unavailable; a new grant cannot currently be verified as the same merchant account for this conversation.')
-                    return
-                command = 'poppy-hermes-auth sign-in ' + shlex.quote(domain) + ''.join(' --scope ' + shlex.quote(s) for s in sorted(required))
-                print('A ready account grant is required. Run in a private terminal:', command)
-                print('Then repeat this continuation with the same reference.')
-                return
-            if (stored.get('domain', '').lower().rstrip('.') != domain.lower().rstrip('.')
+            if (not stored or stored.get('refresh_status') != 'ready'
+                    or stored.get('grant_instance') != selected_grant
                     or stored.get('issuer') != conversation.issuer or stored.get('client_id') != client_id
-                    or stored.get('user_id') != conversation.user_id):
-                raise ValueError('Credential identity does not match the conversation')
+                    or stored.get('user_id') != conversation.user_id
+                    or stored.get('domain', '').lower().rstrip('.') != domain.lower().rstrip('.')):
+                raise ValueError('Account grant changed during review')
             token = _unpack(stored)
             if not required <= token.grant_scopes:
-                if data['checkpoint'].get('account_key'):
-                    print('The bound grant lacks required scopes. A replacement grant cannot currently be verified as the same merchant account for this conversation.')
-                else:
-                    print('The existing grant lacks required scopes. Use sign-in --replace with the full desired scope set; then retry this reference.')
-                return
-            grant = stored.get('grant_instance')
-            bound = data['checkpoint'].get('account_key')
-            if bound and (not grant or grant != bound):
-                raise ValueError('This conversation is bound to a different local grant')
-            if not grant:
-                grant = secrets.token_urlsafe(24)
-                stored['grant_instance'] = grant
-                _write(root, path, stored)
+                raise ValueError('Account grant scopes changed during review')
+            grant = selected_grant
             flow = DeviceSignIn(conversation.company, client_id, signer, authorize_destination=auth_authorize)
             try:
                 stored['refresh_status'] = 'unknown'
