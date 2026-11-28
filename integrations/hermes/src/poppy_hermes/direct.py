@@ -44,7 +44,7 @@ async def _review(conversation, task, *, operation=None):
     return True
 
 
-def _delivered(conversation, page):
+def _delivered(conversation, page, *, account_bound=False):
     data = page.model_dump(mode='json', exclude_none=True)
     rendered = json.dumps(data, ensure_ascii=True, allow_nan=False)
     # The SDK bounds the wire page to 1 MiB; JSON escaping can expand it.
@@ -55,7 +55,10 @@ def _delivered(conversation, page):
         sys.stdout.write(rendered[offset:offset + 16384])
     sys.stdout.write('\n')
     if any(isinstance(event, dict) and event.get('type') == 'authorization' for event in data.get('events', [])):
-        sys.stdout.write('The company requests account authorization. Do not enter credentials here; this direct conversation remains signed out.\n')
+        if account_bound:
+            sys.stdout.write('The company requests account authorization. Do not enter credentials here.\n')
+        else:
+            sys.stdout.write('The company requests account authorization. Do not enter credentials here; this direct conversation remains signed out.\n')
     sys.stdout.flush()
     conversation.acknowledge_events()
 

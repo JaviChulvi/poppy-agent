@@ -38,6 +38,8 @@ async def run_account_direct(domain, operation, receipt, root, path, lock_fd):
         raise DirectConsoleError('There is no active direct conversation.')
     elif state.get('status') == 'opening':
         raise DirectConsoleError('The opening outcome is unknown; do not open another conversation.')
+    elif state.get('authorization_pending'):
+        raise DirectConsoleError('The child requested account authorization; further operations require a new authorization review.')
     elif operation != 'read' and (state.get('status') != 'open' or state.get('intent') or not state.get('ready')):
         raise DirectConsoleError('A strict read is required before another direct operation.')
     required = _scopes(data['authorization']['scope'].split())
@@ -170,7 +172,9 @@ async def run_account_direct(domain, operation, receipt, root, path, lock_fd):
                 return
             else:
                 page = await child.read_events(wait=10, allow_cursor_replay=False)
-            _delivered(child, page)
+            _delivered(child, page, account_bound=True)
+            if any(event.get('type') == 'authorization' for event in page.events):
+                state['authorization_pending'] = True
             closed = getattr(page, 'closed', False)
             more = getattr(page, 'has_more', False) or getattr(page, 'working', False)
             if closed and not more:
