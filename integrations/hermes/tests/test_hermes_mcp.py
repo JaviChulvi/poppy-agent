@@ -1,0 +1,77 @@
+import json
+from types import SimpleNamespace
+
+
+def test_host_exposes_coverage_and_requires_operator_binding(monkeypatch):
+    import poppy_hermes.mcp as module
+    from poppy_agent.mcp import MCPClient as ActualClient
+    monkeypatch.setattr(module, 'identity_configured', lambda: True)
+    monkeypatch.setattr(module, '_identity', lambda *a, **kw: ('client', 'signer', 'pairwise', None))
+    endpoint = 'https://example.com/mcp'
+    class Session:
+        def __init__(self, *a, **kw):
+            self.sid = 'sid'
+            self.company = SimpleNamespace(document={'apis': [{'type': 'mcp', 'url': endpoint}]})
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): pass
+        async def task_coverage(self): return {'excluded_tasks': [{'task': 'Close account'}]}
+    class Client(ActualClient):
+        async def connect(self): self.version, self._ready = '2025-11-25', True
+        async def list_tools(self, *, cursor=None):
+            self.tools['business_info'] = {'name': 'business_info'}
+            return {'tools': list(self.tools.values()), 'next_cursor': None}
+        async def _exchange(self, method, params, **kwargs): return ({'content': [{'type': 'text', 'text': 'info'}]}, {})
+    monkeypatch.setattr(module, 'SignedOutSession', Session)
+    monkeypatch.setattr(module, 'MCPClient', Client)
+    host = module.MCPHost()
+    result = host.call('prepare', domain='example.com', task='Find business details')
+    assert result['task_coverage']['excluded_tasks'][0]['task'] == 'Close account'
+    handle = result['session']
+    assert host.call('list', session=handle)['success']
+    assert not host.call('call', session=handle, name='business_info', arguments={})['success']
+    monkeypatch.setenv('POPPY_MCP_READ_ONLY', json.dumps({'example.com': {endpoint: ['business_info']}}))
+    assert host.call('call', session=handle, name='business_info', arguments={})['result']['content'][0]['text'] == 'info'
+    assert host.call('discard', session=handle)['success']
+
+
+def test_discard_keeps_session_after_failed_remote_close(monkeypatch):
+    import poppy_hermes.mcp as module
+    from poppy_agent.conversation import ProtocolError
+    host = module.MCPHost()
+    class Session:
+        closed = False
+        async def __aexit__(self, *args): self.closed = True
+    class Client:
+        attempts = 0
+        async def close(self):
+            self.attempts += 1
+            if self.attempts == 1: raise ProtocolError('temporary failure')
+    current, client = Session(), Client()
+    host.sessions['handle'] = (current, client)
+    assert not host.call('discard', session='handle')['success']
+    assert 'handle' in host.sessions and not current.closed
+    assert host.call('discard', session='handle')['success']
+    assert 'handle' not in host.sessions and current.closed and client.attempts == 2
+
+
+def test_failed_discard_allows_local_release_without_remote_retry():
+    import poppy_hermes.mcp as module
+    from poppy_agent.conversation import ProtocolError
+    host = module.MCPHost()
+    class Session:
+        closed = False
+        async def __aexit__(self, *args): self.closed = True
+    class Client:
+        attempts = 0
+        released = False
+        async def close(self):
+            self.attempts += 1
+            raise ProtocolError('remote unavailable')
+        async def release_local(self): self.released = True
+    current, client = Session(), Client()
+    host.sessions['handle'] = (current, client)
+    assert not host.call('discard', session='handle')['success']
+    result = host.call('release_local', session='handle')
+    assert result == {'success': True, 'remote_termination': 'unconfirmed'}
+    assert client.attempts == 1 and client.released and current.closed
+    assert 'handle' not in host.sessions
