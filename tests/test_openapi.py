@@ -320,3 +320,31 @@ def test_legacy_static_inspection_uses_04_version_constraint(monkeypatch):
     assert len(calls) == 1 and 'Poppy-Session' not in calls[0].headers
     doc['paths']['/jobs/{id}']['get']['parameters'][-1]['schema']['enum'] = ['1.0']
     assert not asyncio.run(ReadOnlyAPI.inspect(company))['anonymous_operations']
+
+
+def test_account_support_flags_distinguish_legacy_advertisements(monkeypatch):
+    import poppy_agent
+    import poppy_agent.openapi as module
+    doc = {'openapi': '3.1.0', 'servers': [{'url': 'https://example.com'}],
+           'components': {'securitySchemes': {
+               'session': {'type': 'apiKey', 'in': 'header', 'name': 'Poppy-Session'},
+               'bearer': {'type': 'http', 'scheme': 'bearer'},
+               'oauth': {'type': 'oauth2'}}},
+           'paths': {'/challenge': {'get': {'operationId': 'challenge', 'security': [{'session': []}, {'session': [], 'bearer': []}]}},
+                     '/account': {'get': {'operationId': 'account', 'security': [{'oauth': ['orders:read']}]}}}}
+    company = SimpleNamespace(protocol_version='0.4', source_url='https://example.com/.well-known/poppy.json',
+        document={'apis': [{'type': 'openapi', 'url': 'https://example.com/openapi.json'}]})
+    async def safe(_): pass
+    monkeypatch.setattr(poppy_agent, '_assert_safe_url', safe)
+    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=doc))))
+    for version, supported in [('0.4', False), ('1.0', True)]:
+        company.protocol_version = version
+        api = ReadOnlyAPI(SimpleNamespace(company=company), doc, company.document['apis'][0]['url'])
+        inspected = asyncio.run(ReadOnlyAPI.inspect(company))
+        assert api.operations()[0]['challenge_account_read_supported'] is supported
+        assert inspected['anonymous_operations'][0]['challenge_account_read_supported'] is supported
+        assert api.account_operations()[0]['account_read_supported'] is supported
+        account = inspected['account_operations'][0]
+        assert account['account_read_supported'] is supported
+        assert account['scope_options'] == [['orders:read']]
+        assert inspected['anonymous_operations'][0]['other_auth_options_present']

@@ -207,13 +207,13 @@ class ReadOnlyAPI:
                 plain_path = re.sub(r"\{[A-Za-z0-9_.-]+\}", "x", path)
                 if "{" in plain_path or "}" in plain_path or set(re.findall(r"\{([^{}]+)\}", path)) != names or any(part in (".", "..") for part in path.split("/")) or path.startswith("//"):
                     continue
-                result.append({"operation_id": name, "summary": str(operation.get("summary", ""))[:500], "description": str(operation.get("description", ""))[:1000], "parameters": params, "challenge_account_read_supported": _challenge_supported(self.document, operation.get("security", self.document.get("security")))})
+                result.append({"operation_id": name, "summary": str(operation.get("summary", ""))[:500], "description": str(operation.get("description", ""))[:1000], "parameters": params, "challenge_account_read_supported": self.version != "0.4" and _challenge_supported(self.document, operation.get("security", self.document.get("security")))})
             except OpenAPIError:
                 continue
         return result
 
     def account_operations(self):
-        """List supported OAuth GETs and their alternative required scope sets."""
+        """List interpretable OAuth GETs, their scope alternatives and runtime support."""
         result = []
         for name, (path, entry, spec) in self._operations().items():
             try:
@@ -232,7 +232,7 @@ class ReadOnlyAPI:
                     continue
                 result.append({'operation_id': name, 'summary': str(spec.get('summary', ''))[:500],
                                'description': str(spec.get('description', ''))[:1000],
-                               'parameters': params, 'scope_options': options})
+                               'parameters': params, 'scope_options': options, 'account_read_supported': self.version != '0.4'})
             except OpenAPIError:
                 continue
         return result
