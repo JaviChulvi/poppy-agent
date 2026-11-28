@@ -15,7 +15,7 @@ from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
 from poppy_agent import DiscoveryError
 from poppy_agent.catalog import search_catalog
-from poppy_agent.conversation import CloseOutcomeUnknown, OutcomeUnknown, ProtocolError, RetryLater, Signer, SignedOutConversation, UnsupportedConversation
+from poppy_agent.conversation import CloseOutcomeUnknown, HandoffOutcomeUnknown, OutcomeUnknown, ProtocolError, RetryLater, Signer, SignedOutConversation, UnsupportedConversation
 
 
 _IDENTITY_VARIABLES = ("POPPY_CLIENT_ID", "POPPY_KEY_PATH", "POPPY_KEY_ID", "POPPY_USER_ID")
@@ -35,6 +35,15 @@ def identity_error(*, catalog=False):
         missing.append("POPPY_UCP_PROFILE_URL")
     return {"success": False, "error": "identity_not_configured", "missing_configuration": missing,
             "message": "Ask the operator to configure these values in the Hermes process running the Poppy tools only if it serves one user. Do not enable single-user mode on a multi-user gateway. A chat client's shell environment may not reach the gateway. Do not provide private keys in chat."}
+
+
+def _handoff_authorized(conversation):
+    domains = os.environ.get("POPPY_HANDOFF_DOMAINS", "").split(",")
+    domains = [value.strip().lower().rstrip(".") for value in domains]
+    valid = r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*"
+    host = getattr(conversation, "company_host", None)
+    return bool(isinstance(host, str) and all(re.fullmatch(valid, value) for value in domains)
+                and host.lower().rstrip(".") in domains)
 
 
 def _pairwise_user_id(path, user_id, issuer):
@@ -134,14 +143,14 @@ class Host:
         finally:
             self.catalog_tasks.discard(task)
 
-    async def _call(self, action, *, domain=None, text=None, session=None):
+    async def _call(self, action, *, domain=None, text=None, session=None, retry=False):
         if action == "start":
             if len(self.sessions) + len(self.starting) >= 32:
                 return {"success": False, "error": "session_limit"}
             task = asyncio.current_task()
             self.starting.add(task)
             try:
-                return await self._call_locked(action, domain=domain, text=text, session=session)
+                return await self._call_locked(action, domain=domain, text=text, session=session, retry=retry)
             finally:
                 self.starting.discard(task)
         if not isinstance(session, str):
@@ -149,12 +158,12 @@ class Host:
         lock = self.session_locks.setdefault(session, asyncio.Lock())
         try:
             async with lock:
-                return await self._call_locked(action, domain=domain, text=text, session=session)
+                return await self._call_locked(action, domain=domain, text=text, session=session, retry=retry)
         finally:
             if session not in self.sessions and self.session_locks.get(session) is lock:
                 del self.session_locks[session]
 
-    async def _call_locked(self, action, *, domain=None, text=None, session=None):
+    async def _call_locked(self, action, *, domain=None, text=None, session=None, retry=False):
         if not identity_configured():
             return identity_error()
         conversation = None
@@ -183,12 +192,14 @@ class Host:
                 conversation = self.sessions.get(session)
                 if conversation is None:
                     return {"success": False, "error": "unknown_session"}
+                uncertain = getattr(conversation, "uncertain_handoff", None)
                 if action == "execute":
                     pending = getattr(conversation, "pending_coverage", None)
                     if pending is None:
                         return {"success": False, "error": "no_pending_coverage"}
-                    action, text, reviewed_sid, reviewed_coverage = pending
-                    if conversation.sid != reviewed_sid or conversation.coverage != reviewed_coverage:
+                    action, text, reviewed_sid, reviewed_coverage, retry, reviewed_handoff = pending
+                    if (conversation.sid != reviewed_sid or conversation.coverage != reviewed_coverage
+                            or getattr(conversation, "uncertain_handoff", None) != reviewed_handoff):
                         conversation.pending_coverage = None
                         return {"success": False, "error": "coverage_review_stale", "session": handle}
                     task = text if text is not None else getattr(conversation, "coverage_task", None)
@@ -200,16 +211,22 @@ class Host:
                         approved = False
                     if approved is not True:
                         return {"success": False, "error": "coverage_not_authorized", "session": handle}
-                    if conversation.sid != reviewed_sid or conversation.coverage != reviewed_coverage:
+                    if (conversation.sid != reviewed_sid or conversation.coverage != reviewed_coverage
+                            or getattr(conversation, "uncertain_handoff", None) != reviewed_handoff):
                         conversation.pending_coverage = None
                         return {"success": False, "error": "coverage_review_stale", "session": handle}
                     conversation.approve_task_coverage(lambda _: approved, task=task)
                     conversation.pending_coverage = None
+                    uncertain = getattr(conversation, "uncertain_handoff", None)
                     if action == "start":
                         action = "send"
+                if uncertain and action not in ("read", "handoff", "cancel_handoff", "discard"):
+                    raise HandoffOutcomeUnknown(*uncertain)
                 if action == "discard":
                     del self.sessions[session]
                     await conversation.__aexit__(None, None, None)
+                    if uncertain:
+                        return {"success": True, "message": "Local session discarded; the handoff outcome remains unknown and cannot be retried from this session."}
                     return {"success": True}
                 if action == "close":
                     if getattr(conversation, "output_pending", False) or getattr(conversation, "needs_read", True):
@@ -218,6 +235,28 @@ class Host:
                     await conversation.close(request_id=conversation.uncertain_close_id)
                     conversation.needs_read = True
                     return {"success": True, "session": handle, "close_accepted": True, "needs_read": True}
+                if action in ("handoff", "cancel_handoff"):
+                    if text is not None or not isinstance(retry, bool):
+                        return {"success": False, "error": "invalid_input"}
+                    if not _handoff_authorized(conversation):
+                        return {"success": False, "error": "handoff_not_authorized", "session": handle,
+                                "message": "The operator has not enabled handoff for this company."}
+                    if getattr(conversation, "output_pending", False):
+                        return {"success": False, "error": "response_unavailable", "session": handle,
+                                "message": "Read the previous response first."}
+                    operation = "request" if action == "handoff" else "cancel"
+                    if uncertain and (not retry or uncertain[0] != operation):
+                        raise HandoffOutcomeUnknown(*uncertain)
+                    if retry and not uncertain:
+                        return {"success": False, "error": "no_uncertain_handoff", "session": handle}
+                    request_id = uncertain[1] if uncertain else None
+                    if operation == "request":
+                        await conversation.request_handoff(request_id=request_id)
+                    else:
+                        await conversation.cancel_handoff(request_id=request_id)
+                    conversation.needs_read = True
+                    return {"success": True, "session": handle, "handoff_request_accepted": True, "needs_read": True,
+                            "message": "The company accepted the request; read events for the actual handoff and responder state."}
                 previous_cursor = conversation.cursor
                 if action == "send":
                     if getattr(conversation, "output_pending", False):
@@ -255,6 +294,10 @@ class Host:
         except CloseOutcomeUnknown:
             return {"success": False, "error": "close_outcome_unknown", "session": handle,
                     "message": "The close request may have reached the company. Do not automatically retry; read or explicitly retry close."}
+        except HandoffOutcomeUnknown as exc:
+            return {"success": False, "error": "handoff_outcome_unknown", "session": handle,
+                    "action": "handoff" if exc.action == "request" else "cancel_handoff",
+                    "message": "The request may have reached the company. Do not automatically retry; read events or explicitly retry the same action."}
         except OutcomeUnknown:
             return {"success": False, "error": "outcome_unknown", "session": handle,
                     "message": "The message may have reached the company. Do not automatically retry."}
@@ -272,7 +315,8 @@ class Host:
                         del payload["skill_guidance"]
                 if len(json.dumps(payload, ensure_ascii=True)) > 16000:
                     return {"success": False, "error": "coverage_too_large", "session": handle}
-                conversation.pending_coverage = (action, text, conversation.sid, copy.deepcopy(conversation.coverage))
+                conversation.pending_coverage = (action, text, conversation.sid, copy.deepcopy(conversation.coverage), retry,
+                                                 getattr(conversation, "uncertain_handoff", None))
                 return payload
             code = exc.code if isinstance(exc.code, str) and re.fullmatch(r"[a-z0-9_]{1,64}", exc.code) else "protocol_error"
             return {"success": False, "error": code, "message": "The protocol request failed.", "session": handle}

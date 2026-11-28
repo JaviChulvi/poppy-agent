@@ -1490,3 +1490,55 @@ def test_resource_metadata_rate_limit_preserves_delay_and_unknown_outcome(monkey
             with pytest.raises(RetryLater) as exc: await c.send('question', wait=0, message_id='same')
             assert exc.value.retry_after == 12 and c.uncertain_message_id == 'same' and len(sent) == 1
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('action', ['request', 'cancel'])
+@pytest.mark.parametrize('prior_unknown', [False, True])
+@pytest.mark.parametrize('retry_after,expected', [('12', 12), ('bad', 60)])
+def test_handoff_429_reports_delay_and_preserves_prior_uncertainty(monkeypatch, action, prior_unknown, retry_after, expected):
+    from poppy_agent.conversation import HandoffOutcomeUnknown, RetryLater
+    calls = []
+    async def handler(request):
+        calls.append((request.url.path, request.content))
+        if len(calls) == 1:
+            return httpx.Response(201, json=_page())
+        if prior_unknown and len(calls) == 2:
+            raise httpx.ReadTimeout('lost', request=request)
+        if len(calls) == (3 if prior_unknown else 2):
+            return httpx.Response(429, headers={'Retry-After': retry_after}, content=b'')
+        return httpx.Response(202, json={'conversation_id': 'cnv'})
+    _install_company(monkeypatch, handler)
+    async def exercise():
+        async with _conversation(ec.generate_private_key(ec.SECP256R1())) as c:
+            await c.send('start', wait=0)
+            async def mutate():
+                return await (c.request_handoff(request_id='fixed') if action == 'request' else c.cancel_handoff(request_id='fixed'))
+            if prior_unknown:
+                with pytest.raises(HandoffOutcomeUnknown): await mutate()
+            with pytest.raises(RetryLater) as exc: await mutate()
+            assert exc.value.retry_after == expected
+            assert c.uncertain_handoff == ((action, 'fixed') if prior_unknown else None)
+            with pytest.raises(RetryLater): await mutate()
+            if prior_unknown:
+                with pytest.raises(HandoffOutcomeUnknown): await c.send('different')
+            c._retry_after = 0
+            await mutate()
+            assert c.uncertain_handoff is None
+    asyncio.run(exercise())
+    assert len(set(calls[1:])) == 1
+
+
+def test_future_state_event_values_use_safe_defaults(monkeypatch):
+    async def handler(request):
+        if request.method == 'POST': return httpx.Response(201, json=_page())
+        return httpx.Response(200, json=_page(cursor='evt', events=[
+            {'id': 'evt', 'type': 'state', 'created_at': '2026-01-01T00:00:00Z',
+             'handoff': 'future-value', 'responder': 'future-value', 'closed': False}]))
+    _install_company(monkeypatch, handler)
+    async def exercise():
+        async with _conversation(ec.generate_private_key(ec.SECP256R1())) as c:
+            await c.send('start', wait=0)
+            page = await c.read_events(wait=0)
+            assert page.events[0]['handoff'] == 'pending'
+            assert page.events[0]['responder'] == 'human'
+    asyncio.run(exercise())
