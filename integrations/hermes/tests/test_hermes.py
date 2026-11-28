@@ -1711,6 +1711,37 @@ def test_discovery_reports_sign_in_capabilities_without_urls(monkeypatch, name, 
     assert 'issuer.example' not in raw and 'secret-url' not in raw
 
 
+def test_discovery_scope_metadata_is_bounded_and_not_authorization(monkeypatch):
+    from types import SimpleNamespace
+    import poppy_hermes as module
+    class Context:
+        def __init__(self): self.tools = {}
+        def register_tool(self, **kwargs): self.tools[kwargs['name']] = kwargs
+    ctx = Context()
+    module.register(ctx)
+    company = SimpleNamespace(organization={'name': 'Cliffside', 'domain': 'example.com'},
+        source_url='https://example.com/.well-known/poppy.json', protocol_version='1.0', interfaces={},
+        document={'auth': {'scopes': {'orders:read': 'Read orders', 'x' * 201: 'invalid',
+                                       'profile': 'a' * 501, **{f'scope{i}': 'description' for i in range(20)}}}},
+        identifier='https://issuer.example', issuer_metadata={'issuer': 'https://issuer.example',
+            'scopes_supported': ['orders:read', 'bad scope', 'y' * 201] + ['other'] * 20})
+    monkeypatch.setattr(module, 'discover', lambda _: company)
+    data = json.loads(ctx.tools['poppy_discover']['handler']({'domain': 'example.com'}))['sign_in']
+    assert data['scope_descriptions'][0] == {'name': 'orders:read', 'description': 'Read orders', 'description_truncated': False}
+    assert data['scope_descriptions'][1]['description_truncated'] and len(data['scope_descriptions'][1]['description']) == 500
+    assert data['scope_descriptions_incomplete'] and data['issuer_scopes_incomplete']
+    assert data['issuer_scopes_supported'][0] == 'orders:read' and 'bad scope' not in data['issuer_scopes_supported']
+    assert all(len(item['name']) <= 200 for item in data['scope_descriptions'])
+    assert data['account_authorization'] == 'not_checked'
+    company.issuer_metadata['issuer'] = 'https://other.example'
+    data = json.loads(ctx.tools['poppy_discover']['handler']({'domain': 'example.com'}))['sign_in']
+    assert data['issuer_scopes_supported'] is None
+    company.document['auth']['scopes'] = {}
+    assert module._sign_in_capabilities(company)['scope_descriptions'] == []
+    company.document['auth']['scopes'] = 'invalid'
+    assert module._sign_in_capabilities(company)['scope_descriptions'] is None
+
+
 def test_sign_in_capabilities_ignore_unverified_issuer_and_preserve_disabled():
     from types import SimpleNamespace
     from poppy_hermes import _sign_in_capabilities
