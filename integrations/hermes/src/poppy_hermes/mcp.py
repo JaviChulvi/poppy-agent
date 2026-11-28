@@ -70,7 +70,8 @@ class MCPHost(APIHost):
                         await client.connect()
                     payload = {'success': True, **await client.list_tools(cursor=cursor), 'protocol_version': client.version}
                 elif action == 'call':
-                    payload = {'success': True, 'result': await client.call_tool(name, arguments)}
+                    result = await client.call_tool(name, arguments)
+                    payload = {'success': result.get('isError') is not True, 'result': result}
                 else:
                     return {'success': False, 'error': 'invalid_input'}
                 if len(json.dumps(payload, ensure_ascii=True)) > 30000:

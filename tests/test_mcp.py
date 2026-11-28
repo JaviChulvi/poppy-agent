@@ -28,6 +28,8 @@ def test_lifecycle_pagination_and_authorized_read(monkeypatch):
         data = json.loads(req.content)
         seen.append((req, data))
         assert req.headers['poppy-session'] and req.headers['poppy-version'] == '1.0'
+        if data['method'] == 'server/discover':
+            return httpx.Response(400, json={})
         if data['method'] == 'notifications/initialized':
             assert req.headers['mcp-session-id'] == 'opaque-session'
             return httpx.Response(202)
@@ -60,7 +62,7 @@ def test_lifecycle_pagination_and_authorized_read(monkeypatch):
             s.sid = original_sid
             await client.close()
     asyncio.run(run())
-    assert [data['method'] for _, data in seen] == ['initialize', 'notifications/initialized', 'tools/list', 'tools/call', 'close']
+    assert [data['method'] for _, data in seen] == ['server/discover', 'initialize', 'notifications/initialized', 'tools/list', 'tools/call', 'close']
 
 
 def test_untrusted_hint_does_not_authorize():
@@ -103,7 +105,7 @@ def test_unsupported_modern_version_is_reported():
         sid = 'sid'
         company = SimpleNamespace(document={'apis': [{'type': 'mcp', 'url': endpoint}]})
         async def _request(self, *args, **kwargs):
-            return SimpleNamespace(status_code=400, data={'jsonrpc': '2.0', 'error': {'code': -32022, 'data': {'supported': ['2026-07-28']}}})
+            return SimpleNamespace(status_code=400, data={'jsonrpc': '2.0', 'id': kwargs['mcp_body']['id'], 'error': {'code': -32022, 'data': {'supported': ['2026-07-28']}}})
     client = MCPClient(Session(), endpoint, authorize_tool=lambda *args: False)
     with pytest.raises(ProtocolError) as exc:
         asyncio.run(client.connect())
@@ -124,6 +126,8 @@ def test_failed_initialization_retains_session_when_cleanup_fails(failure):
                     raise ProtocolError('cleanup failed')
                 return SimpleNamespace(status_code=204)
             body = kwargs['mcp_body']
+            if body['method'] == 'server/discover':
+                return SimpleNamespace(status_code=400, data={})
             if body['method'] == 'initialize':
                 result = {'protocolVersion': '2026-07-28' if failure == 'unsupported' else '2025-11-25',
                           'capabilities': {} if failure == 'no_tools' else {'tools': {}}}
@@ -198,6 +202,8 @@ def test_concurrent_close_waits_for_failed_connect_cleanup():
                 self.deletes += 1
                 return SimpleNamespace(status_code=204)
             body = kwargs['mcp_body']
+            if body['method'] == 'server/discover':
+                return SimpleNamespace(status_code=400, data={})
             if body['method'] == 'initialize':
                 return SimpleNamespace(status_code=200, data={'jsonrpc': '2.0', 'id': body['id'], 'result': {'protocolVersion': '2025-11-25', 'capabilities': {'tools': {}}}}, headers={'mcp-session-id': 'remote-id'})
             self.started.set()
@@ -260,6 +266,8 @@ def test_initialize_failure_after_headers_closes_remote_session(monkeypatch, fai
         if req.method == 'DELETE':
             assert req.headers['mcp-session-id'] == 'remote-id'
             return httpx.Response(204)
+        if json.loads(req.content)['method'] == 'server/discover':
+            return httpx.Response(400, json={})
         return httpx.Response(200, stream=Broken(), headers={'content-type': 'application/json', 'mcp-session-id': 'remote-id'})
     monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
     async def run():
@@ -268,7 +276,7 @@ def test_initialize_failure_after_headers_closes_remote_session(monkeypatch, fai
             client = MCPClient(s, 'https://example.com/mcp', authorize_tool=lambda *args: False)
             with pytest.raises(asyncio.CancelledError if failure == 'cancelled' else ProtocolError):
                 await client.connect()
-            assert [req.method for req in seen] == ['POST', 'DELETE']
+            assert [req.method for req in seen] == ['POST', 'POST', 'DELETE']
             assert client.mcp_session is None
     asyncio.run(run())
 
@@ -311,3 +319,134 @@ def test_local_release_forgets_state_without_network():
     client.tools['read'] = {'name': 'read'}
     asyncio.run(client.release_local())
     assert client.version is None and client.mcp_session is None and not client._ready and not client.tools
+
+
+def test_modern_stateless_negotiation_annotated_headers_and_cancel(monkeypatch):
+    endpoint = 'https://example.com/mcp'
+    company = SimpleNamespace(protocol_version='1.0', organization={'domain': 'example.com'}, source_url='https://example.com/.well-known/poppy.json', identifier='https://example.com', document={'apis': [{'type': 'mcp', 'url': endpoint}]})
+    async def discover(_): return company
+    async def safe(_): pass
+    monkeypatch.setattr(module, 'discover_async', discover)
+    monkeypatch.setattr(module, '_assert_safe_url', safe)
+    monkeypatch.setattr(module, '_rate_limited', lambda *args: 0)
+    methods = []
+    def handler(req):
+        body = json.loads(req.content)
+        method = body['method']
+        methods.append(method)
+        assert req.headers['mcp-protocol-version'] == '2026-07-28'
+        assert req.headers['mcp-method'] == method and 'mcp-session-id' not in req.headers
+        assert req.headers['poppy-session'] and req.headers['poppy-version'] == '1.0'
+        assert body['params']['_meta']['io.modelcontextprotocol/protocolVersion'] == '2026-07-28'
+        if method == 'server/discover':
+            result = {'supportedVersions': ['2026-07-28'], 'capabilities': {'tools': {}}}
+        elif method == 'tools/list':
+            result = {'tools': [{'name': 'find', 'inputSchema': {'type': 'object', 'properties': {
+                'country': {'type': 'string', 'x-mcp-header': 'Country'},
+                'options': {'type': 'object', 'properties': {'page': {'type': 'integer', 'x-mcp-header': 'Page'}}}}}},
+                {'name': 'bad', 'inputSchema': {'properties': {'v': {'type': 'number', 'x-mcp-header': 'V'}}}}]}
+        else:
+            assert req.headers['mcp-name'] == 'find'
+            assert req.headers['mcp-param-country'] == '=?base64?5pel5pys?='
+            page = body['params']['arguments']['options']['page']
+            assert req.headers['mcp-param-page'] == str(page)
+            result = ({'resultType': 'complete', 'content': [{'type': 'text', 'text': 'Remote Python jobs in Japan'}]}
+                      if page == 2 else {'resultType': 'input_required', 'inputRequests': {'personal': {'method': 'elicitation/create', 'params': {'message': 'Share private info'}}}})
+        return httpx.Response(200, json={'jsonrpc': '2.0', 'id': body['id'], 'result': result})
+    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    async def run():
+        async with SignedOutSession('example.com', client_id='https://agent.example/client', pairwise_user_id='user', signer=Signer(ec.generate_private_key(ec.SECP256R1()), 'key')) as session:
+            await session.task_coverage()
+            client = MCPClient(session, endpoint, authorize_tool=lambda *args: True)
+            assert (await client.connect())['protocol_version'] == '2026-07-28'
+            page = await client.list_tools()
+            assert [tool['name'] for tool in page['tools']] == ['find'] and page['rejected_count'] == 1
+            reply = await client.call_tool('find', {'country': '日本', 'options': {'page': 2}})
+            assert reply['content'][0]['text'] == 'Remote Python jobs in Japan'
+            with pytest.raises(ProtocolError) as exc:
+                await client.call_tool('find', {'country': '日本', 'options': {'page': 3}})
+            assert exc.value.code == 'mcp_input_required'
+            await client.close()
+    asyncio.run(run())
+    assert methods == ['server/discover', 'tools/list', 'tools/call', 'tools/call']
+
+
+@pytest.mark.parametrize('code', [-32020, -32021])
+def test_modern_negotiation_errors_do_not_downgrade(code):
+    endpoint = 'https://example.com/mcp'
+    class Session:
+        sid = 'sid'
+        company = SimpleNamespace(document={'apis': [{'type': 'mcp', 'url': endpoint}]})
+        calls = []
+        async def _request(self, *args, **kwargs):
+            self.calls.append(kwargs['mcp_body']['method'])
+            return SimpleNamespace(status_code=400, data={'jsonrpc': '2.0', 'id': kwargs['mcp_body']['id'], 'error': {'code': code}})
+    async def run():
+        session = Session()
+        client = MCPClient(session, endpoint, authorize_tool=lambda *args: False)
+        with pytest.raises(ProtocolError): await client.connect()
+        assert session.calls == ['server/discover']
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('status', [400, 404, 405])
+def test_legacy_probe_can_fall_back_on_non_json_error(monkeypatch, status):
+    company = SimpleNamespace(protocol_version='1.0', organization={'domain': 'example.com'}, source_url='https://example.com/.well-known/poppy.json', identifier='https://example.com', document={'apis': [{'type': 'mcp', 'url': 'https://example.com/mcp'}]})
+    async def discover(_): return company
+    async def safe(_): pass
+    monkeypatch.setattr(module, 'discover_async', discover)
+    monkeypatch.setattr(module, '_assert_safe_url', safe)
+    monkeypatch.setattr(module, '_rate_limited', lambda *args: 0)
+    def handler(req):
+        body = json.loads(req.content)
+        if body['method'] == 'server/discover': return httpx.Response(status, text='legacy server')
+        if body['method'] == 'notifications/initialized': return httpx.Response(202)
+        return httpx.Response(200, json={'jsonrpc': '2.0', 'id': body['id'], 'result': {'protocolVersion': '2025-11-25', 'capabilities': {'tools': {}}}})
+    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    async def run():
+        async with SignedOutSession('example.com', client_id='https://agent.example/client', pairwise_user_id='user', signer=Signer(ec.generate_private_key(ec.SECP256R1()), 'key')) as session:
+            await session.task_coverage()
+            client = MCPClient(session, 'https://example.com/mcp', authorize_tool=lambda *args: False)
+            assert (await client.connect())['protocol_version'] == '2025-11-25'
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('status', [200, 400, 404])
+def test_legacy_probe_fallback_on_method_not_found(status):
+    endpoint = 'https://example.com/mcp'
+    class Session:
+        sid = 'sid'
+        company = SimpleNamespace(document={'apis': [{'type': 'mcp', 'url': endpoint}]})
+        calls = []
+        async def _request(self, method, url, **kwargs):
+            body = kwargs['mcp_body']
+            self.calls.append(body['method'])
+            if body['method'] == 'server/discover':
+                return SimpleNamespace(status_code=status, data={'jsonrpc': '2.0', 'id': body['id'], 'error': {'code': -32601, 'message': 'Method not found'}})
+            if body['method'] == 'notifications/initialized':
+                return SimpleNamespace(status_code=202)
+            return SimpleNamespace(status_code=200, data={'jsonrpc': '2.0', 'id': body['id'], 'result': {'protocolVersion': '2025-11-25', 'capabilities': {'tools': {}}}}, headers={})
+    async def run():
+        session = Session()
+        client = MCPClient(session, endpoint, authorize_tool=lambda *args: False)
+        assert (await client.connect())['protocol_version'] == '2025-11-25'
+        assert session.calls == ['server/discover', 'initialize', 'notifications/initialized']
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('status', [200, 400, 404])
+def test_probe_rejects_method_not_found_with_wrong_id(status):
+    endpoint = 'https://example.com/mcp'
+    class Session:
+        sid = 'sid'
+        company = SimpleNamespace(document={'apis': [{'type': 'mcp', 'url': endpoint}]})
+        calls = []
+        async def _request(self, *args, **kwargs):
+            self.calls.append(kwargs['mcp_body']['method'])
+            return SimpleNamespace(status_code=status, data={'jsonrpc': '2.0', 'id': 'wrong', 'error': {'code': -32601}})
+    async def run():
+        session = Session()
+        client = MCPClient(session, endpoint, authorize_tool=lambda *args: False)
+        with pytest.raises(ProtocolError, match='Invalid MCP response'): await client.connect()
+        assert session.calls == ['server/discover']
+    asyncio.run(run())
