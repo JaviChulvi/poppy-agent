@@ -411,7 +411,7 @@ def test_legacy_probe_can_fall_back_on_non_json_error(monkeypatch, status):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize('status', [200, 400])
+@pytest.mark.parametrize('status', [200, 400, 404])
 def test_legacy_probe_fallback_on_method_not_found(status):
     endpoint = 'https://example.com/mcp'
     class Session:
@@ -434,7 +434,7 @@ def test_legacy_probe_fallback_on_method_not_found(status):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize('status', [200, 400])
+@pytest.mark.parametrize('status', [200, 400, 404])
 def test_probe_rejects_method_not_found_with_wrong_id(status):
     endpoint = 'https://example.com/mcp'
     class Session:
