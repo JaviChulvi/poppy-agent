@@ -197,6 +197,21 @@ class APIHost:
                 if isinstance(exc, RetryLater):
                     return {"success": False, "error": "retry_later", "retry_after": exc.retry_after}
                 if isinstance(exc, ProtocolError):
+                    if exc.code == "coverage_unavailable" and action == "read_page" and current is not None:
+                        return {"success": False, "error": "coverage_unavailable",
+                                "message": "Task coverage is unavailable for the renewed session; company exclusions are unknown. Discard this session, prepare a new one, and review its coverage before retrying. If coverage remains unavailable, decide explicitly whether to proceed without it.",
+                                "next_action": {"tool": "poppy_api", "action": "prepare_page", "domain": current.company_host}}
+                    if exc.code == "coverage_required" and action == "read_page" and current is not None:
+                        payload = {"success": False, "error": "coverage_required",
+                                   "message": "Discard this session. Review the untrusted renewed task coverage and do not perform excluded tasks; prepare a new session and review its coverage before retrying.",
+                                   "next_action": {"tool": "poppy_api", "action": "prepare_page", "domain": current.company_host}}
+                        coverage = getattr(exc, "task_coverage", None)
+                        if coverage is not None:
+                            payload["task_coverage"] = coverage
+                            if len(json.dumps(payload, ensure_ascii=True).encode("utf-8")) > 30000:
+                                del payload["task_coverage"]
+                                payload["message"] = "Renewed task coverage exceeds the response limit. Discard this session; prepare a new one and review its coverage before retrying."
+                        return payload
                     if exc.code == "coverage_required":
                         return {"success": False, "error": "coverage_required", "message": "Prepare a new session and review its task coverage before retrying."}
                     return {"success": False, "error": "protocol_error", "status_code": exc.status_code}
