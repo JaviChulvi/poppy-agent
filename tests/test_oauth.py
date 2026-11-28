@@ -193,3 +193,35 @@ def test_refresh_rotation_blocks_old_token_and_definite_rejection_allows_retry(m
         assert len(calls) == 2
         await flow.http.aclose()
     asyncio.run(run())
+
+
+def test_refresh_transfers_ownership_even_without_rotation(monkeypatch):
+    from poppy_agent.oauth import Tokens
+    calls = []
+    async def handler(request):
+        calls.append(request.url.path)
+        if len(calls) == 1:
+            return httpx.Response(200, json={'access_token': 'first', 'token_type': 'Bearer'})
+        if request.url.path == '/token':
+            return httpx.Response(200, json={'access_token': 'second', 'refresh_token': 'rotated', 'token_type': 'Bearer'})
+        return httpx.Response(200)
+    flow = setup(monkeypatch, handler)
+    token = Tokens('access', 'Bearer', 'refresh', frozenset({'read'}), None,
+                   issuer=flow.company.identifier, client_id=flow.client_id)
+    async def run():
+        first, other = await asyncio.gather(flow.refresh(token), flow.refresh(token), return_exceptions=True)
+        assert first.refresh_token == 'refresh'
+        assert isinstance(other, OAuthError) and other.code == 'refresh_token_replaced'
+        with pytest.raises(OAuthError, match='refresh_token_replaced'):
+            await flow.revoke(token)
+        second = await flow.refresh(first)
+        assert first.refresh_status == 'replaced' and second.refresh_token == 'rotated'
+        with pytest.raises(OAuthError, match='refresh_token_replaced'):
+            await flow.refresh(first)
+        await flow.revoke(second)
+        assert second.refresh_status == 'revoked'
+        with pytest.raises(OAuthError, match='refresh_token_revoked'):
+            await flow.refresh(second)
+        assert calls == ['/token', '/token', '/revoke']
+        await flow.http.aclose()
+    asyncio.run(run())

@@ -49,7 +49,7 @@ class Tokens:
         self.scopes, self.dpop_key, self.expires_in = scopes, dpop_key, expires_in
         self.grant_scopes = grant_scopes if grant_scopes is not None else scopes
         self.issuer, self.client_id = issuer, client_id
-        if refresh_status not in ("ready", "unknown", "replaced"):
+        if refresh_status not in ("ready", "unknown", "replaced", "revoked"):
             raise ValueError("Invalid refresh status")
         self.refresh_status = refresh_status
         self._refresh_lock = asyncio.Lock()
@@ -231,7 +231,7 @@ class DeviceSignIn:
             form['resource'] = resource
         async with tokens._refresh_lock:
             if tokens.refresh_status != 'ready':
-                raise OAuthError('refresh_outcome_unknown' if tokens.refresh_status == 'unknown' else 'refresh_token_replaced')
+                raise OAuthError({'unknown': 'refresh_outcome_unknown', 'replaced': 'refresh_token_replaced', 'revoked': 'refresh_token_revoked'}[tokens.refresh_status])
             tokens.refresh_status = 'unknown'
             try:
                 data = await self._post(self.metadata['token_endpoint'], form, dpop_key=tokens.dpop_key)
@@ -241,7 +241,7 @@ class DeviceSignIn:
                     tokens.refresh_status = 'ready'
                     raise
                 raise OAuthError('refresh_outcome_unknown') from None
-            tokens.refresh_status = 'replaced' if refreshed.refresh_token != tokens.refresh_token else 'ready'
+            tokens.refresh_status = 'replaced'
             return refreshed
 
     def _check_tokens(self, tokens):
@@ -250,4 +250,15 @@ class DeviceSignIn:
 
     async def revoke(self, tokens):
         self._check_tokens(tokens)
-        await self._post(self.metadata['revocation_endpoint'], {'token': tokens.refresh_token, 'token_type_hint': 'refresh_token'})
+        async with tokens._refresh_lock:
+            if tokens.refresh_status in ('replaced', 'revoked'):
+                raise OAuthError('refresh_token_' + tokens.refresh_status)
+            previous = tokens.refresh_status
+            tokens.refresh_status = 'unknown'
+            try:
+                await self._post(self.metadata['revocation_endpoint'], {'token': tokens.refresh_token, 'token_type_hint': 'refresh_token'})
+            except OAuthError as exc:
+                if exc.code in {'retry_later', 'invalid_client', 'unauthorized_client'}:
+                    tokens.refresh_status = previous
+                raise
+            tokens.refresh_status = 'revoked'
