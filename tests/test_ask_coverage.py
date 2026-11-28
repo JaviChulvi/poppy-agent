@@ -1,3 +1,4 @@
+import asyncio
 import pytest
 from types import SimpleNamespace
 
@@ -21,15 +22,13 @@ class Session:
         return self.result
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize('document,result', [({}, None), ({'tasks': {'endpoint': 'https://example.com/tasks'}}, {}), ({'tasks': {'endpoint': 'https://example.com/tasks'}}, {'excluded_tasks': []})])
-async def test_coverage_allows_no_exclusions(document, result):
+def test_coverage_allows_no_exclusions(document, result):
     session = Session(document, result)
-    assert await check_ask_coverage(session) == 'session-1'
+    assert asyncio.run(check_ask_coverage(session)) == 'session-1'
     assert session.calls == 1
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize('document,result', [
     ({'tasks': {'endpoint': 'https://example.com/tasks'}}, None),
     ({'tasks': {'endpoint': 'https://example.com/tasks'}}, {'excluded_tasks': [{'task': 'Buy only under conditions'}]}),
@@ -37,19 +36,17 @@ async def test_coverage_allows_no_exclusions(document, result):
     ({'tasks': {'endpoint': 'https://example.com/tasks'}}, []),
     ({'excluded_tasks': {'url': 'https://example.com/tasks'}}, None),
 ])
-async def test_coverage_rejects_exclusions_and_indeterminate(document, result):
+def test_coverage_rejects_exclusions_and_indeterminate(document, result):
     with pytest.raises(ProtocolError):
-        await check_ask_coverage(Session(document, result))
+        asyncio.run(check_ask_coverage(Session(document, result)))
 
 
-@pytest.mark.asyncio
-async def test_coverage_failure_propagates():
+def test_coverage_failure_propagates():
     with pytest.raises(ProtocolError, match='unavailable'):
-        await check_ask_coverage(Session({'tasks': {}}, ProtocolError('unavailable')))
+        asyncio.run(check_ask_coverage(Session({'tasks': {}}, ProtocolError('unavailable'))))
 
 
-@pytest.mark.asyncio
-async def test_session_replacement_is_rejected():
+def test_session_replacement_is_rejected():
     session = Session({'tasks': {}}, {})
     async def replace():
         session.sid = 'session-2'
@@ -57,12 +54,11 @@ async def test_session_replacement_is_rejected():
         return {}
     session.task_coverage = replace
     with pytest.raises(ProtocolError, match='Session changed'):
-        await check_ask_coverage(session)
+        asyncio.run(check_ask_coverage(session))
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize('version,excluded', [('1.0', []), ('1.0', [{'task': 'Search when restricted'}]), ('0.4', [])])
-async def test_real_session_fetches_coverage_with_same_sid(monkeypatch, version, excluded):
+def test_real_session_fetches_coverage_with_same_sid(monkeypatch, version, excluded):
     import base64
     import json
     import httpx
@@ -86,14 +82,18 @@ async def test_real_session_fetches_coverage_with_same_sid(monkeypatch, version,
     monkeypatch.setattr(module, '_rate_limited', lambda *args: 0)
     monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handle)))
     signer = Signer(ec.generate_private_key(ec.SECP256R1()), 'key')
-    async with SignedOutSession('example.com', client_id='https://agent.example/client', pairwise_user_id='user',
-                                signer=signer, allow_legacy_openapi=True) as session:
-        if excluded:
-            with pytest.raises(ProtocolError, match='review'):
-                await check_ask_coverage(session)
-        else:
-            assert await check_ask_coverage(session) == session.sid
-        assert len(seen) == 1 and 'authorization' not in seen[0].headers
-        jwt = seen[0].headers['poppy-session'].split('.')[1]
-        claims = json.loads(base64.urlsafe_b64decode(jwt + '=' * (-len(jwt) % 4)))
-        assert claims['sid'] == session.sid
+
+    async def run():
+        async with SignedOutSession('example.com', client_id='https://agent.example/client', pairwise_user_id='user',
+                                    signer=signer, allow_legacy_openapi=True) as session:
+            if excluded:
+                with pytest.raises(ProtocolError, match='review'):
+                    await check_ask_coverage(session)
+            else:
+                assert await check_ask_coverage(session) == session.sid
+            assert len(seen) == 1 and 'authorization' not in seen[0].headers
+            jwt = seen[0].headers['poppy-session'].split('.')[1]
+            claims = json.loads(base64.urlsafe_b64decode(jwt + '=' * (-len(jwt) % 4)))
+            assert claims['sid'] == session.sid
+
+    asyncio.run(run())
