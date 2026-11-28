@@ -21,6 +21,9 @@ class SessionResponse:
     status_code: int
     data: object
     headers: object = None
+    auth_error: str | None = None
+    required_scope: str | None = None
+    resource_metadata: str | None = None
 
 
 def _validate_task_coverage(data, company):
@@ -102,7 +105,7 @@ class SignedOutSession:
         """Send an explicitly approved GET, without following redirects or sending access tokens."""
         return await self._request(method, url, params=params, authorize_url=authorize_url, coverage=False)
 
-    async def _request(self, method, url, *, params=None, authorize_url=None, coverage=False, recover=True, mcp_body=None, mcp_headers=None, mcp_cleanup=False, mcp_on_headers=None):
+    async def _request(self, method, url, *, params=None, authorize_url=None, coverage=False, recover=True, mcp_body=None, mcp_headers=None, mcp_cleanup=False, mcp_on_headers=None, tokens=None):
         if (method != 'GET' and not (method == 'POST' and mcp_body is not None) and not (method == 'DELETE' and mcp_cleanup)) or authorize_url is None:
             raise ValueError('An explicitly authorized GET is required')
         try:
@@ -115,7 +118,7 @@ class SignedOutSession:
             if not coverage and self._coverage_sid != self.sid:
                 raise ProtocolError('Task coverage must be checked for this session', code='coverage_required')
             try:
-                return await self._request_locked(method, url, authorize_url, recover, mcp_body, mcp_headers, mcp_cleanup, mcp_on_headers)
+                return await self._request_locked(method, url, authorize_url, recover, mcp_body, mcp_headers, mcp_cleanup, mcp_on_headers, tokens)
             except _AddressLookupFailed as exc:
                 if not coverage:
                     raise
@@ -127,7 +130,7 @@ class SignedOutSession:
                     raise ProtocolError('Task coverage unavailable', code='coverage_unavailable') from exc
                 raise
 
-    async def _request_locked(self, method, url, authorize_url, recover, mcp_body=None, mcp_headers=None, mcp_cleanup=False, mcp_on_headers=None, *, body=None):
+    async def _request_locked(self, method, url, authorize_url, recover, mcp_body=None, mcp_headers=None, mcp_cleanup=False, mcp_on_headers=None, tokens=None, *, body=None):
         await _assert_safe_url(url)
         await _authorize_url(url, authorize_url)
         host = urlsplit(url).hostname.lower().rstrip('.')
@@ -144,15 +147,25 @@ class SignedOutSession:
             self.delegation = self.signer.delegate(self.client_id)
         headers = {'Accept-Encoding': 'identity', 'Poppy-Version': '1.0',
                    'Poppy-Session': self.delegation.session(self.client_id, self.company.identifier,
-                                                            self.sid, self.user_id, method, url)}
+                                                            self.sid, self.user_id, method, url,
+                                                            tokens.access_token if tokens else None)}
         if mcp_headers:
             headers.update(mcp_headers)
+        if tokens:
+            headers['Authorization'] = tokens.token_type + ' ' + tokens.access_token
+            if tokens.token_type.lower() == 'dpop':
+                headers['DPoP'] = tokens.dpop(method, url)
         response_started = False
         async def fetch():
             nonlocal response_started
             async with self.http.stream(method, url, headers=headers, json=body if body is not None else mcp_body,
                                         follow_redirects=False, timeout=20) as response:
                 response_started = True
+                if (tokens and tokens.token_type.lower() == 'dpop' and response.status_code == 401
+                        and 'use_dpop_nonce' in response.headers.get('www-authenticate', '').lower()):
+                    nonce = response.headers.get('dpop-nonce', '')
+                    if nonce and len(nonce) <= 1024:
+                        return nonce
                 if mcp_on_headers is not None and response.status_code == 200:
                     mcp_on_headers(response.headers)
                 if response.status_code == 429:
@@ -231,13 +244,39 @@ class SignedOutSession:
                     return SessionResponse(response.status_code, None, dict(response.headers))
                 if response.status_code == 202 and mcp_body is not None and 'id' not in mcp_body:
                     return SessionResponse(response.status_code, None, dict(response.headers))
+                error = required_scope = metadata_url = None
+                if tokens and response.status_code in (401, 403):
+                    challenge = response.headers.get('www-authenticate', '')[:2048]
+                    match = re.search(r'\berror\s*=\s*"(invalid_token|insufficient_scope)"', challenge)
+                    scope = re.search(r'\bscope\s*=\s*"([\x21\x23-\x5b\x5d-\x7e ]{1,512})"', challenge)
+                    metadata = re.search(r'\bresource_metadata\s*=\s*"([^"\s]{1,1024})"', challenge)
+                    error = match.group(1) if match else None
+                    required_scope = scope.group(1) if scope else None
+                    if metadata:
+                        try:
+                            parsed = urlsplit(metadata.group(1))
+                            if parsed.scheme == 'https' and parsed.hostname and parsed.username is None and parsed.password is None and parsed.port in (None, 443) and not parsed.fragment:
+                                metadata_url = metadata.group(1)
+                        except ValueError:
+                            pass
+                    if not content:
+                        return SessionResponse(response.status_code, None, None, error, required_scope, metadata_url)
                 try:
                     data = json.loads(content)
                 except (ValueError, UnicodeDecodeError) as exc:
+                    if tokens and response.status_code in (401, 403):
+                        return SessionResponse(response.status_code, None, None, error, required_scope, metadata_url)
                     raise ProtocolError('Invalid JSON response', status_code=response.status_code) from exc
-                return SessionResponse(response.status_code, data, dict(response.headers))
+                return SessionResponse(response.status_code, data, None if tokens else dict(response.headers), error, required_scope, metadata_url)
         try:
             result = await asyncio.wait_for(fetch(), timeout=20)
+            if isinstance(result, str):
+                headers['DPoP'] = tokens.dpop(method, url, result)
+                headers['Poppy-Session'] = self.delegation.session(self.client_id, self.company.identifier,
+                                                                  self.sid, self.user_id, method, url, tokens.access_token)
+                result = await asyncio.wait_for(fetch(), timeout=20)
+                if isinstance(result, str):
+                    raise ProtocolError('DPoP nonce rejected', status_code=401)
         except (httpx.HTTPError, asyncio.TimeoutError) as exc:
             raise ProtocolError('Company request failed', code='protocol_error' if response_started else 'request_unavailable') from exc
         error = result.data.get('error') if result.status_code == 400 and isinstance(result.data, dict) else None
