@@ -31,7 +31,13 @@ def _pairwise_user_id(path, user_id, issuer):
         return db.execute("SELECT value FROM pairwise_ids WHERE user_id = ? AND issuer = ?", (user_id, issuer)).fetchone()[0]
 
 
-def _identity(domain, client_id, key_path, key_id, user_id, destination_setting):
+def _identity(domain, *, destinations_env="POPPY_CONVERSATION_DESTINATIONS"):
+    client_id = os.environ.get("POPPY_CLIENT_ID")
+    key_path = os.environ.get("POPPY_KEY_PATH")
+    key_id = os.environ.get("POPPY_KEY_ID")
+    user_id = os.environ.get("POPPY_USER_ID")
+    if os.environ.get("POPPY_SINGLE_USER") != "1" or not all((client_id, key_path, key_id, user_id)):
+        raise ValueError("Identity not configured")
     signer = Signer(load_pem_private_key(Path(key_path).read_bytes(), password=None), key_id)
     root = Path(os.environ.get("POPPY_STATE_DIR", str(Path.home() / ".local/state/poppy-agent")))
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -49,13 +55,13 @@ def _identity(domain, client_id, key_path, key_id, user_id, destination_setting)
     async def pairwise(issuer):
         return await asyncio.to_thread(_pairwise_user_id, db, user_id, issuer)
     allowed_hosts = set()
-    for entry in os.environ.get(destination_setting, "").split(","):
+    for entry in os.environ.get(destinations_env, "").split(","):
         company, separator, destination = entry.strip().lower().partition("=")
         if separator and company.rstrip(".") == domain.lower().rstrip(".") and destination:
             allowed_hosts.add(destination.rstrip("."))
     def authorize_destination(url):
         return urlsplit(url).hostname.lower().rstrip(".") in allowed_hosts
-    return signer, pairwise, authorize_destination if allowed_hosts else None
+    return client_id, signer, pairwise, authorize_destination if allowed_hosts else None
 
 
 class Host:
@@ -88,7 +94,7 @@ class Host:
         task = asyncio.current_task()
         self.catalog_tasks.add(task)
         try:
-            signer, pairwise, authorize = _identity(domain, client_id, key_path, key_id, user_id, "POPPY_CATALOG_DESTINATIONS")
+            client_id, signer, pairwise, authorize = _identity(domain, destinations_env="POPPY_CATALOG_DESTINATIONS")
             result = await search_catalog(domain, query, platform_profile_url=profile_url, client_id=client_id,
                                           pairwise_user_id=pairwise, signer=signer, authorize_destination=authorize)
             payload = {"success": True, "result": result}
@@ -150,8 +156,7 @@ class Host:
         handle = session
         try:
             if action == "start":
-                signer, pairwise, authorize_destination = _identity(
-                    domain, client_id, key_path, key_id, user_id, "POPPY_CONVERSATION_DESTINATIONS")
+                client_id, signer, pairwise, authorize_destination = _identity(domain)
                 conversation = SignedOutConversation(domain, client_id=client_id, pairwise_user_id=pairwise,
                                                      signer=signer, tenant_id="hermes",
                                                      authorize_destination=authorize_destination)

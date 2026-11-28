@@ -18,7 +18,7 @@ def test_installed_entry_point_registers_all_tools():
             tools[kwargs["name"]] = kwargs
 
     entry.load()(Context())
-    assert set(tools) == {"poppy_discover", "poppy_search", "poppy_conversation", "poppy_catalog"}
+    assert set(tools) == {"poppy_discover", "poppy_search", "poppy_conversation", "poppy_catalog", "poppy_api"}
 
 
 def test_installed_hermes_requires_sdk_with_catalog():
@@ -27,7 +27,7 @@ def test_installed_hermes_requires_sdk_with_catalog():
 
     dependency = next(Requirement(item) for item in requires("poppy-hermes")
                       if Requirement(item).name == "poppy-agent")
-    assert "0.1.6" not in dependency.specifier
+    assert "0.1.8" not in dependency.specifier
     assert version("poppy-agent") in dependency.specifier
 
 
@@ -38,7 +38,7 @@ def test_installed_hermes_requires_sdk_with_search_filter():
 
     dependency = next(Requirement(item) for item in requires("poppy-hermes")
                       if Requirement(item).name == "poppy-agent")
-    assert "0.1.6" not in dependency.specifier
+    assert "0.1.8" not in dependency.specifier
     assert version("poppy-agent") in dependency.specifier
 
 
@@ -410,7 +410,7 @@ def test_hermes_discovery_reports_protocol_and_api_types(monkeypatch):
         interfaces={"agent": {"protocols": [{"type": "ucp", "description": "Product questions"}]}, "apis": [{"type": "mcp", "description": "Catalog"}], "web": {"disabled": True}},
         document={"extensions": {"ucp": [{"version": "1"}]}}))
     data = json.loads(ctx.tools["poppy_discover"]["handler"]({"domain": "example.com"}))
-    assert data["interfaces"] == {"conversation_protocols": ["ucp"], "api_types": ["mcp"], "web_advertised": True, "web_disabled": True}
+    assert data["interfaces"] == {"conversation_protocols": ["ucp"], "api_types": ["mcp"], "openapi": [], "web_advertised": True, "web_disabled": True}
     assert data["agent_protocols"][0]["description"] == "Product questions"
     assert data["apis"][0]["description"] == "Catalog"
     assert data["extensions"] == [{"name": "ucp", "versions": ["1"]}]
@@ -514,7 +514,7 @@ def test_catalog_tool_bounds_output_and_model_inputs(monkeypatch):
 
     async def search(*args, **kwargs): return {'products': ['x' * 16000]}
     monkeypatch.setattr(hermes, 'search_catalog', search)
-    monkeypatch.setattr(hermes, '_identity', lambda *args: (None, None, None))
+    monkeypatch.setattr(hermes, '_identity', lambda *args, **kwargs: ('client', None, None, None))
     for name in ('POPPY_CLIENT_ID', 'POPPY_KEY_PATH', 'POPPY_KEY_ID', 'POPPY_USER_ID', 'POPPY_UCP_PROFILE_URL'):
         monkeypatch.setenv(name, 'configured')
     monkeypatch.setenv('POPPY_SINGLE_USER', '1')
@@ -532,7 +532,7 @@ def test_catalog_preserves_rate_limit(monkeypatch, delay, expected):
     async def search(*args, **kwargs):
         raise hermes.RetryLater(delay)
     monkeypatch.setattr(hermes, 'search_catalog', search)
-    monkeypatch.setattr(hermes, '_identity', lambda *args: (None, None, None))
+    monkeypatch.setattr(hermes, '_identity', lambda *args, **kwargs: ('client', None, None, None))
     for name in ('POPPY_CLIENT_ID', 'POPPY_KEY_PATH', 'POPPY_KEY_ID', 'POPPY_USER_ID', 'POPPY_UCP_PROFILE_URL'):
         monkeypatch.setenv(name, 'configured')
     monkeypatch.setenv('POPPY_SINGLE_USER', '1')
@@ -550,7 +550,7 @@ def test_catalog_truncates_complete_products_preserving_messages_and_actions(mon
               'actions': [{'type': 'review'}], 'next_cursor': 'upstream-next', 'products': [{'id': str(i), 'description': 'x' * 8500} for i in range(10)]}
     async def search(*args, **kwargs): return result
     monkeypatch.setattr(hermes, 'search_catalog', search)
-    monkeypatch.setattr(hermes, '_identity', lambda *args: (None, None, None))
+    monkeypatch.setattr(hermes, '_identity', lambda *args, **kwargs: ('client', None, None, None))
     for name in ('POPPY_CLIENT_ID', 'POPPY_KEY_PATH', 'POPPY_KEY_ID', 'POPPY_USER_ID', 'POPPY_UCP_PROFILE_URL'):
         monkeypatch.setenv(name, 'configured')
     monkeypatch.setenv('POPPY_SINGLE_USER', '1')
@@ -680,7 +680,7 @@ def test_catalog_maps_discovery_rate_limit_without_exposing_errors(monkeypatch, 
     async def search(*args, **kwargs):
         raise DiscoveryError('remote_error', 'secret business detail', status_code=status, retry_after=delay)
     monkeypatch.setattr(hermes, 'search_catalog', search)
-    monkeypatch.setattr(hermes, '_identity', lambda *args: (None, None, None))
+    monkeypatch.setattr(hermes, '_identity', lambda *args, **kwargs: ('client', None, None, None))
     for name in ('POPPY_CLIENT_ID', 'POPPY_KEY_PATH', 'POPPY_KEY_ID', 'POPPY_USER_ID', 'POPPY_UCP_PROFILE_URL'):
         monkeypatch.setenv(name, 'configured')
     monkeypatch.setenv('POPPY_SINGLE_USER', '1')
@@ -694,6 +694,81 @@ def test_catalog_maps_discovery_rate_limit_without_exposing_errors(monkeypatch, 
     finally:
         host.loop.call_soon_threadsafe(host.loop.stop)
         host.thread.join()
+
+
+def test_api_host_surfaces_coverage_before_dispatch_and_bounds_response(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from poppy_hermes import api as module
+
+    seen = []
+    class Session:
+        def __init__(self, *args, **kwargs):
+            pass
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *args):
+            seen.append('discard')
+        async def task_coverage(self):
+            seen.append('coverage')
+            return {'excluded_tasks': [{'task': 'Purchase'}]}
+    class API:
+        @classmethod
+        async def load(cls, session, **kwargs):
+            seen.append('load')
+            return cls()
+        def operations(self):
+            return [{'operation_id': 'browse'}]
+        async def get(self, operation_id, parameters, **kwargs):
+            seen.append((operation_id, parameters))
+            return SimpleNamespace(status_code=200, data={'results': [{'name': 'x' * 1000} for _ in range(100)]})
+    for key in ('POPPY_CLIENT_ID', 'POPPY_KEY_PATH', 'POPPY_KEY_ID', 'POPPY_USER_ID', 'POPPY_SINGLE_USER'):
+        monkeypatch.setenv(key, '1')
+    monkeypatch.setattr(module, '_identity', lambda domain, **kwargs: ('id', None, 'user', None))
+    monkeypatch.setattr(module, 'SignedOutSession', Session)
+    monkeypatch.setattr(module, 'ReadOnlyAPI', API)
+    host = module.APIHost()
+    prepared = host.call('prepare', domain='example.com')
+    assert prepared['task_coverage']['excluded_tasks'][0]['task'] == 'Purchase'
+    assert seen == ['coverage', 'load']
+    result = host.call('get', session=prepared['session'], operation_id='browse', parameters={})
+    assert result['success'] and result['truncated'] and len(result['data']['results']) == 4
+    assert host.call('discard', session=prepared['session'])['success']
+    assert seen[-1] == 'discard'
+
+
+def test_api_host_explicitly_proceeds_after_unavailable_coverage(monkeypatch):
+    from poppy_agent.conversation import ProtocolError
+    from poppy_hermes import api as module
+    class Session:
+        def __init__(self, *args, **kwargs): self.allowed = False
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): pass
+        async def task_coverage(self): raise ProtocolError('unavailable', code='coverage_unavailable')
+        def continue_without_task_coverage(self): self.allowed = True
+    class API:
+        @classmethod
+        async def load(cls, session, **kwargs):
+            result = cls()
+            result.session = session
+            return result
+        def operations(self): return [{'operation_id': 'browse'}]
+        async def get(self, *args, **kwargs):
+            if not self.session.allowed: raise ProtocolError('coverage required', code='coverage_required')
+            from types import SimpleNamespace
+            return SimpleNamespace(status_code=200, data={'ok': True})
+    for key in ('POPPY_CLIENT_ID', 'POPPY_KEY_PATH', 'POPPY_KEY_ID', 'POPPY_USER_ID', 'POPPY_SINGLE_USER'):
+        monkeypatch.setenv(key, '1')
+    monkeypatch.setattr(module, '_identity', lambda domain, **kwargs: ('id', None, 'user', None))
+    monkeypatch.setattr(module, 'SignedOutSession', Session)
+    monkeypatch.setattr(module, 'ReadOnlyAPI', API)
+    host = module.APIHost()
+    prepared = host.call('prepare', domain='example.com')
+    assert prepared['coverage_state'] == 'unavailable'
+    handle = prepared['session']
+    assert host.call('get', session=handle, operation_id='browse')['error'] == 'coverage_required'
+    assert host.call('proceed_without_coverage', session=handle)['coverage_state'] == 'unavailable'
+    assert host.call('get', session=handle, operation_id='browse')['success']
 
 
 @pytest.mark.parametrize("version,protocols,supported", [
