@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from urllib.parse import unquote, urljoin, urlsplit
 
 import httpx
+from cryptography.hazmat.primitives.asymmetric import ec
 
 from . import FeedbackNotSent, FeedbackOutcomeUnknown, _AddressLookupFailed, _assert_safe_url, _authorize_url, _rate_limited, _retry_delay, _safe_client, discover_async
 from .conversation import ProtocolError, RetryLater
@@ -153,16 +154,20 @@ def _page_excluded(url, company, client_id, skill_index):
 class SignedOutSession:
     """A host-owned signed-out session for authorized reads and explicit feedback."""
 
-    def __init__(self, domain, *, client_id, pairwise_user_id, signer, authorize_destination=None):
+    def __init__(self, domain, *, client_id, pairwise_user_id, signer, authorize_destination=None, allow_legacy_openapi=False):
         self.domain, self.client_id = domain, client_id
         self.pairwise_user_id, self.signer = pairwise_user_id, signer
         self.authorize_destination = authorize_destination
+        self.allow_legacy_openapi = allow_legacy_openapi
         self._lock = asyncio.Lock()
 
     async def __aenter__(self):
         self.company = await discover_async(self.domain)
         if not self.company.protocol_version.startswith('1.'):
-            raise ValueError('Signed-out sessions require Poppy 1.x')
+            if self.company.protocol_version != '0.4' or self.allow_legacy_openapi is not True:
+                raise ValueError('Signed-out sessions require Poppy 1.x or explicit 0.4 OpenAPI opt-in')
+            if not (isinstance(self.signer.key, ec.EllipticCurvePrivateKey) and isinstance(self.signer.key.curve, ec.SECP256R1)):
+                raise ValueError('Poppy 0.4 requires a P-256 identity key')
         self.company_host = self.company.organization['domain'].lower().rstrip('.')
         if self.company_host != self.domain.lower().rstrip('.'):
             if self.authorize_destination is None:
@@ -195,6 +200,8 @@ class SignedOutSession:
 
     async def read_page(self, url, *, authorize_page):
         """Read an explicitly approved public website page, returning untrusted text."""
+        if self.selected_version == '0.4':
+            raise ValueError('Website pages require Poppy 1.x')
         from ._page_content import extract_page_content
 
         if not callable(authorize_page):
@@ -276,7 +283,9 @@ class SignedOutSession:
             except (httpx.HTTPError, asyncio.TimeoutError) as exc:
                 raise ProtocolError('Page request failed', code='page_request_failed') from exc
 
-    async def _request(self, method, url, *, params=None, authorize_url=None, coverage=False, recover=True, mcp_body=None, mcp_headers=None, mcp_cleanup=False, mcp_on_headers=None, tokens=None, capture_challenge=False, validate_binding=None, account_preflight=None, dpop_nonce=None, on_dpop_nonce=None):
+    async def _request(self, method, url, *, params=None, authorize_url=None, coverage=False, recover=True, mcp_body=None, mcp_headers=None, mcp_cleanup=False, mcp_on_headers=None, tokens=None, capture_challenge=False, validate_binding=None, account_preflight=None, dpop_nonce=None, on_dpop_nonce=None, legacy_openapi=False):
+        if self.selected_version == '0.4' and (method != 'GET' or not (coverage or legacy_openapi) or tokens is not None or mcp_body is not None or mcp_headers is not None or mcp_cleanup):
+            raise ValueError('Poppy 0.4 session only supports signed-out OpenAPI reads and task coverage')
         if (method != 'GET' and not (method == 'POST' and mcp_body is not None) and not (method == 'DELETE' and mcp_cleanup)) or authorize_url is None:
             raise ValueError('An explicitly authorized GET is required')
         try:
@@ -320,7 +329,7 @@ class SignedOutSession:
             await account_preflight()
         if validate_binding is not None:
             validate_binding()
-        headers = {'Accept-Encoding': 'identity', 'Poppy-Version': '1.0',
+        headers = {'Accept-Encoding': 'identity', 'Poppy-Version': '0.4' if self.selected_version == '0.4' else '1.0',
                    'Poppy-Session': self.delegation.session(self.client_id, self.company.identifier,
                                                             self.sid, self.user_id, method, url,
                                                             tokens.access_token if tokens else None)}
@@ -484,7 +493,7 @@ class SignedOutSession:
 
     async def _rediscover_version(self):
         company = await discover_async(self.domain)
-        if (company.identifier != self.company.identifier or company.protocol_version == self.selected_version
+        if (self.selected_version == '0.4' or company.identifier != self.company.identifier or company.protocol_version == self.selected_version
                 or not company.protocol_version.startswith('1.')):
             raise ProtocolError('Company version is unsupported', status_code=400, code='version_unsupported')
         host = company.organization['domain'].lower().rstrip('.')
@@ -547,6 +556,8 @@ class SignedOutSession:
 
     async def send_feedback(self, task, description, *, authorize_report):
         """Submit one host-reviewed unmet-task report; never retry an uncertain outcome."""
+        if self.selected_version == '0.4':
+            raise ValueError('Feedback requires Poppy 1.x')
         if not callable(authorize_report):
             raise ValueError('Feedback authorization callback is required')
         if not isinstance(task, str) or not isinstance(description, str):
@@ -695,6 +706,8 @@ class SignedOutSession:
 
     async def read_skill(self, name):
         """Fetch one current skill-md as verified, untrusted UTF-8 text; never execute it."""
+        if self.selected_version == '0.4':
+            raise ValueError('Skills require Poppy 1.x')
         snapshot = self._skill_index
         generation = self._skill_generation
         if snapshot is None or snapshot[0] != self.sid or self._coverage_sid != self.sid:
