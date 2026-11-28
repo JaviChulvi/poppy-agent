@@ -353,6 +353,8 @@ async def search_catalog(domain, query, *, platform_profile_url, client_id, pair
                             raise ProtocolError("MCP session termination failed", status_code=response.status_code)
                 except Exception as exc:
                     if prior_error is None:
+                        if isinstance(exc, RetryLater):
+                            raise
                         raise ProtocolError("MCP session termination failed") from exc
                     if hasattr(prior_error, "add_note"):
                         prior_error.add_note("MCP session termination failed")
