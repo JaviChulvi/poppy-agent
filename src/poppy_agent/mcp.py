@@ -23,6 +23,7 @@ class MCPClient:
         self.tools = {}
         self._lock = asyncio.Lock()
         self._account = None
+        self._dpop_nonce = None
         self._verified_resource = None
 
     async def account_resource(self):
@@ -67,6 +68,7 @@ class MCPClient:
             resource = await self.account_resource()
             if tokens.resource != resource:
                 raise ValueError('Account token is for a different resource')
+            self._dpop_nonce = None
             self._account = (tokens, scopes, authorize_account, self._binding(tokens))
 
     def _binding(self, tokens):
@@ -79,6 +81,7 @@ class MCPClient:
             if self.version is not None:
                 raise ValueError('Close or release the MCP session before detaching the account')
             self._account = None
+            self._dpop_nonce = None
 
     async def _request(self, method, **kwargs):
         account = self._account
@@ -87,15 +90,19 @@ class MCPClient:
         tokens, scopes, authorize, binding = account
         def validate():
             if self._account is not account or self._binding(tokens) != binding or self.sid != self.session.sid:
+                self._dpop_nonce = None
                 raise ProtocolError('Account binding changed', code='account_preflight_failed')
         async def preflight():
             validate()
             if await asyncio.to_thread(authorize, method, self.endpoint, scopes) is not True:
                 raise ProtocolError('Account request was not authorized', code='account_preflight_failed')
             validate()
+        def save_nonce(nonce):
+            validate()
+            self._dpop_nonce = nonce
         async with tokens._refresh_lock:
             return await self.session._request(method, self.endpoint, tokens=tokens, validate_binding=validate,
-                                               account_preflight=preflight, **kwargs)
+                                               account_preflight=preflight, dpop_nonce=self._dpop_nonce, on_dpop_nonce=save_nonce, **kwargs)
 
     async def _exchange(self, method, params, *, notification=False, probe=False, extra_headers=None):
         if self.sid != self.session.sid:

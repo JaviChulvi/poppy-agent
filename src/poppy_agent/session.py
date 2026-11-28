@@ -276,7 +276,7 @@ class SignedOutSession:
             except (httpx.HTTPError, asyncio.TimeoutError) as exc:
                 raise ProtocolError('Page request failed', code='page_request_failed') from exc
 
-    async def _request(self, method, url, *, params=None, authorize_url=None, coverage=False, recover=True, mcp_body=None, mcp_headers=None, mcp_cleanup=False, mcp_on_headers=None, tokens=None, capture_challenge=False, validate_binding=None, account_preflight=None):
+    async def _request(self, method, url, *, params=None, authorize_url=None, coverage=False, recover=True, mcp_body=None, mcp_headers=None, mcp_cleanup=False, mcp_on_headers=None, tokens=None, capture_challenge=False, validate_binding=None, account_preflight=None, dpop_nonce=None, on_dpop_nonce=None):
         if (method != 'GET' and not (method == 'POST' and mcp_body is not None) and not (method == 'DELETE' and mcp_cleanup)) or authorize_url is None:
             raise ValueError('An explicitly authorized GET is required')
         try:
@@ -289,7 +289,7 @@ class SignedOutSession:
             if not coverage and self._coverage_sid != self.sid:
                 raise ProtocolError('Task coverage must be checked for this session', code='coverage_required')
             try:
-                return await self._request_locked(method, url, authorize_url, recover, mcp_body, mcp_headers, mcp_cleanup, mcp_on_headers, tokens, capture_challenge=capture_challenge, validate_binding=validate_binding, account_preflight=account_preflight)
+                return await self._request_locked(method, url, authorize_url, recover, mcp_body, mcp_headers, mcp_cleanup, mcp_on_headers, tokens, capture_challenge=capture_challenge, validate_binding=validate_binding, account_preflight=account_preflight, dpop_nonce=dpop_nonce, on_dpop_nonce=on_dpop_nonce)
             except _AddressLookupFailed as exc:
                 if not coverage:
                     raise
@@ -301,7 +301,7 @@ class SignedOutSession:
                     raise ProtocolError('Task coverage unavailable', code='coverage_unavailable') from exc
                 raise
 
-    async def _request_locked(self, method, url, authorize_url, recover, mcp_body=None, mcp_headers=None, mcp_cleanup=False, mcp_on_headers=None, tokens=None, *, body=None, capture_challenge=False, validate_binding=None, account_preflight=None):
+    async def _request_locked(self, method, url, authorize_url, recover, mcp_body=None, mcp_headers=None, mcp_cleanup=False, mcp_on_headers=None, tokens=None, *, body=None, capture_challenge=False, validate_binding=None, account_preflight=None, dpop_nonce=None, on_dpop_nonce=None):
         await _assert_safe_url(url)
         await _authorize_url(url, authorize_url)
         host = urlsplit(url).hostname.lower().rstrip('.')
@@ -329,7 +329,7 @@ class SignedOutSession:
         if tokens:
             headers['Authorization'] = tokens.token_type + ' ' + tokens.access_token
             if tokens.token_type.lower() == 'dpop':
-                headers['DPoP'] = tokens.dpop(method, url)
+                headers['DPoP'] = tokens.dpop(method, url, dpop_nonce)
         response_started = False
         async def fetch():
             nonlocal response_started
@@ -338,11 +338,13 @@ class SignedOutSession:
             async with self.http.stream(method, url, headers=headers, json=body if body is not None else mcp_body,
                                         follow_redirects=False, timeout=20) as response:
                 response_started = True
-                if (tokens and tokens.token_type.lower() == 'dpop' and response.status_code == 401
-                        and 'use_dpop_nonce' in response.headers.get('www-authenticate', '').lower()):
+                if tokens and tokens.token_type.lower() == 'dpop':
                     nonce = response.headers.get('dpop-nonce', '')
-                    if nonce and len(nonce) <= 1024:
-                        return nonce
+                    if re.fullmatch(r'[\x21-\x7e]{1,1024}', nonce):
+                        if on_dpop_nonce is not None:
+                            on_dpop_nonce(nonce)
+                        if response.status_code == 401 and 'use_dpop_nonce' in response.headers.get('www-authenticate', '').lower():
+                            return nonce
                 if mcp_on_headers is not None and response.status_code == 200:
                     mcp_on_headers(response.headers)
                 if response.status_code == 429:

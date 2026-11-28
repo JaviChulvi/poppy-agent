@@ -577,3 +577,62 @@ def test_tool_call_owns_argument_snapshot_during_async_approval():
     asyncio.run(client.call_tool('plan_trip_gear', arguments))
     assert seen[0]['weather']['forecast'] == 'snow'
     assert arguments['weather']['forecast'] == 'sun'
+
+
+def test_dpop_nonce_is_reused_across_mcp_requests_without_replaying_tools(monkeypatch):
+    import base64
+    import poppy_agent.oauth as oauth
+    from poppy_agent.oauth import Tokens
+    endpoint = 'https://example.com/mcp'
+    company = SimpleNamespace(protocol_version='1.0', organization={'domain': 'example.com'},
+        source_url='https://example.com/.well-known/poppy.json', identifier='https://example.com',
+        document={'apis': [{'type': 'mcp', 'url': endpoint}]})
+    async def discover(_): return company
+    async def safe(_): pass
+    async def resource(*args, **kwargs): return endpoint
+    monkeypatch.setattr(oauth, '_resource_for_server', resource)
+    monkeypatch.setattr(module, 'discover_async', discover)
+    monkeypatch.setattr(module, '_assert_safe_url', safe)
+    monkeypatch.setattr(module, '_rate_limited', lambda *args: 0)
+    state = {'nonce': 'nonce-0', 'tools': 0, 'seen': []}
+    def handler(req):
+        payload = req.headers['dpop'].split('.')[1]
+        claims = json.loads(base64.urlsafe_b64decode(payload + '=' * (-len(payload) % 4)))
+        body = json.loads(req.content) if req.method == 'POST' else {}
+        method = body.get('method', 'close')
+        state['seen'].append(method)
+        if claims.get('nonce') != state['nonce'] or method == 'tools/call' and state['tools'] == 0:
+            if method == 'tools/call': state['tools'] += 1
+            state['nonce'] += 'x'
+            return httpx.Response(401, headers={'www-authenticate': 'DPoP error="use_dpop_nonce"', 'dpop-nonce': state['nonce']})
+        state['nonce'] += 'x'
+        headers = {'dpop-nonce': state['nonce']}
+        if method == 'server/discover': return httpx.Response(400, json={}, headers=headers)
+        if method == 'initialize':
+            result = {'protocolVersion': '2025-11-25', 'capabilities': {'tools': {}}}
+            headers['mcp-session-id'] = 'session'
+        elif method == 'notifications/initialized': return httpx.Response(202, headers=headers)
+        elif method == 'tools/list': result = {'tools': [{'name': 'read', 'inputSchema': {'type': 'object'}}]}
+        elif method == 'tools/call':
+            state['tools'] += 1
+            result = {'content': []}
+        else: return httpx.Response(204, headers=headers)
+        return httpx.Response(200, json={'jsonrpc': '2.0', 'id': body['id'], 'result': result}, headers=headers)
+    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    async def run():
+        async with SignedOutSession('example.com', client_id='https://agent.example/client', pairwise_user_id='user', signer=Signer(ec.generate_private_key(ec.SECP256R1()), 'key')) as session:
+            await session.task_coverage()
+            client = MCPClient(session, endpoint, authorize_tool=lambda *args: True)
+            token = Tokens('secret', 'DPoP', 'refresh', {'read'}, ec.generate_private_key(ec.SECP256R1()), issuer=company.identifier, client_id=session.client_id, resource=endpoint, user_id='user')
+            await client.attach_account(token, required_scopes={'read'}, authorize_account=lambda *args: True)
+            await client.connect()
+            await client.list_tools()
+            with pytest.raises(ProtocolError, match='not retried'): await client.call_tool('read', {})
+            assert state['tools'] == 1
+            await client.call_tool('read', {})
+            assert state['tools'] == 2
+            await client.close()
+            await client.detach_account()
+            assert client._dpop_nonce is None
+    asyncio.run(run())
+    assert state['seen'] == ['server/discover', 'server/discover', 'initialize', 'notifications/initialized', 'tools/list', 'tools/call', 'tools/call', 'close']
