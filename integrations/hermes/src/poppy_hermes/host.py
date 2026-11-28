@@ -266,6 +266,10 @@ class Host:
                 payload = {"success": False, "error": "coverage_review_required", "session": handle,
                            "task_coverage": conversation.coverage, "task": text if text is not None else getattr(conversation, "coverage_task", None),
                            "message": "Review the exclusions and conditions for the user's task. Execution additionally requires authorization by the host; report any applicable exclusion and alternative."}
+                if isinstance(conversation.coverage, dict) and isinstance(conversation.coverage.get("skill_index"), dict):
+                    payload["skill_guidance"] = "Use poppy_api prepare_skills, then read_skill with a name from its new session's skill index; coverage can differ between sessions."
+                    if len(json.dumps(payload, ensure_ascii=True)) > 16000:
+                        del payload["skill_guidance"]
                 if len(json.dumps(payload, ensure_ascii=True)) > 16000:
                     return {"success": False, "error": "coverage_too_large", "session": handle}
                 conversation.pending_coverage = (action, text, conversation.sid, copy.deepcopy(conversation.coverage))

@@ -15,7 +15,7 @@ def test_host_exposes_coverage_and_requires_operator_binding(monkeypatch):
             self.company = SimpleNamespace(document={'apis': [{'type': 'mcp', 'url': endpoint}]})
         async def __aenter__(self): return self
         async def __aexit__(self, *a): pass
-        async def task_coverage(self): return {'excluded_tasks': [{'task': 'Close account'}]}
+        async def task_coverage(self): return {'excluded_tasks': [{'task': 'Close account'}], 'skill_index': {'skills': [{'name': 'guide'}]}}
     class Client(ActualClient):
         calls = 0
         async def connect(self): self.version, self._ready = '2025-11-25', True
@@ -31,6 +31,7 @@ def test_host_exposes_coverage_and_requires_operator_binding(monkeypatch):
     host = module.MCPHost()
     result = host.call('prepare', domain='example.com', task='Find business details')
     assert result['task_coverage']['excluded_tasks'][0]['task'] == 'Close account'
+    assert 'prepare_skills' in result['skill_guidance'] and 'differ between sessions' in result['skill_guidance']
     handle = result['session']
     listing = host.call('list', session=handle)
     assert listing['operator_bound_indices'] == []
@@ -45,6 +46,24 @@ def test_host_exposes_coverage_and_requires_operator_binding(monkeypatch):
     assert host.call('call', session=handle, name='business_info', arguments={})['error'] == 'mcp_tool_not_authorized_locally'
     assert host.sessions[handle][1].calls == 1
     assert host.call('discard', session=handle)['success']
+
+
+def test_skill_routing_hint_does_not_overflow_coverage(monkeypatch):
+    import poppy_hermes.mcp as module
+    monkeypatch.setattr(module, 'identity_configured', lambda: True)
+    monkeypatch.setattr(module, '_identity', lambda *a, **kw: ('client', 'signer', 'pairwise', None))
+    class Session:
+        def __init__(self, *a, **kw):
+            self.company = SimpleNamespace(document={'apis': [{'type': 'mcp', 'url': 'https://example.com/mcp'}]})
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): pass
+        async def task_coverage(self): return {'skill_index': {'skills': []}, 'text': 'x' * 29450}
+    monkeypatch.setattr(module, 'SignedOutSession', Session)
+    monkeypatch.setattr(module, 'MCPClient', lambda *a, **kw: object())
+    host = module.MCPHost()
+    result = host.call('prepare', domain='example.com', task='test')
+    assert result['success'] and len(json.dumps(result, ensure_ascii=True)) <= 30000
+    assert 'skill_guidance' not in result
 
 
 def test_near_limit_tool_page_preserves_original_payload():
