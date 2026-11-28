@@ -3,7 +3,7 @@ import json
 import os
 import re
 from poppy_agent.search import SearchError, search
-from .host import converse
+from .host import converse, identity_configured
 
 from poppy_agent import DiscoveryError, discover
 
@@ -64,7 +64,7 @@ def register(ctx):
         domain, text, session = params.get("domain"), params.get("text"), params.get("session")
         if action not in ("start", "send", "read", "close", "discard") or (action == "start" and not isinstance(domain, str)) or (action in ("start", "send") and (not isinstance(text, str) or not text or len(text) > 8000)) or (action != "start" and not isinstance(session, str)):
             return json.dumps({"success": False, "error": "invalid_input"})
-        if action == "start":
+        if action == "start" and not identity_configured():
             try:
                 company = discover(domain)
             except DiscoveryError:
