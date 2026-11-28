@@ -11,6 +11,7 @@ def test_host_exposes_coverage_and_requires_operator_binding(monkeypatch):
     class Session:
         def __init__(self, *a, **kw):
             self.sid = 'sid'
+            self.domain = a[0]
             self.company = SimpleNamespace(document={'apis': [{'type': 'mcp', 'url': endpoint}]})
         async def __aenter__(self): return self
         async def __aexit__(self, *a): pass
@@ -55,7 +56,7 @@ def test_near_limit_tool_page_preserves_original_payload():
         def authorize_tool(self, *args): return True
         async def list_tools(self, *, cursor=None):
             return {'tools': [{'name': 'read', 'description': 'x' * 29700}], 'next_cursor': None}
-    host.sessions['handle'] = (object(), Client())
+    host.sessions['handle'] = (SimpleNamespace(domain='example.com'), Client())
     result = host.call('list', session='handle')
     assert result == {'success': True, 'tools': [{'name': 'read', 'description': 'x' * 29700}],
                       'next_cursor': None, 'protocol_version': '2025-11-25'}
@@ -114,3 +115,13 @@ def test_tool_error_is_not_reported_as_success():
     host.sessions['handle'] = (object(), Client())
     result = host.call('call', session='handle', name='find', arguments={})
     assert result['success'] is False and result['result']['isError'] is True
+
+
+def test_unrelated_value_error_is_not_reported_as_local_denial():
+    import poppy_hermes.mcp as module
+    host = module.MCPHost()
+    class Client:
+        async def call_tool(self, *args):
+            raise ValueError('MCP tool call was not authorized')
+    host.sessions['handle'] = (object(), Client())
+    assert host.call('call', session='handle', name='find', arguments={})['error'] == 'mcp_request_failed'
