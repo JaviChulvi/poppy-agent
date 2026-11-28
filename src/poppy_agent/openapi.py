@@ -5,6 +5,7 @@ import httpx
 from urllib.parse import quote, urljoin, urlsplit
 
 from . import _authorize_url, _fetch, _safe_client
+from .oauth import Tokens
 
 
 class OpenAPIError(ValueError):
@@ -103,13 +104,94 @@ class ReadOnlyAPI:
                 continue
         return result
 
+    def account_operations(self):
+        """List supported OAuth GETs and their alternative required scope sets."""
+        result = []
+        schemes = self.document.get('components', {}).get('securitySchemes', {})
+        if not isinstance(schemes, dict):
+            return result
+        for name, (path, entry, spec) in self._operations().items():
+            try:
+                security = spec.get('security', self.document.get('security'))
+                if not isinstance(security, list):
+                    continue
+                options = [scopes for option in security if isinstance(option, dict) and len(option) == 1
+                           for key, scopes in option.items() if isinstance(scopes, list)
+                           and all(isinstance(scope, str) for scope in scopes)
+                           and isinstance(schemes.get(key), dict) and schemes[key].get('type') == 'oauth2']
+                if not options:
+                    continue
+                self._server(entry, spec)
+                params = _parameters(entry, spec)
+                names = {p['name'] for p in params if p['in'] == 'path'}
+                plain_path = re.sub(r'\{[A-Za-z0-9_.-]+\}', 'x', path)
+                if ('{' in plain_path or '}' in plain_path or set(re.findall(r'\{([^{}]+)\}', path)) != names
+                        or any(part in ('.', '..') for part in path.split('/')) or path.startswith('//')):
+                    continue
+                result.append({'operation_id': name, 'summary': str(spec.get('summary', ''))[:500],
+                               'description': str(spec.get('description', ''))[:1000],
+                               'parameters': params, 'scope_options': options})
+            except OpenAPIError:
+                continue
+        return result
+
     async def get(self, operation_id, parameters=None, *, authorize_destination=None):
+        return await self._get(operation_id, parameters, authorize_destination=authorize_destination)
+
+    async def signed_in_get(self, operation_id, tokens, parameters=None, *, authorize_account, authorize_destination=None):
+        """Read one approved OAuth operation using the existing Session and coverage."""
+        if authorize_account is None:
+            raise OpenAPIError('Account use requires host authorization')
+        return await self._get(operation_id, parameters, authorize_destination=authorize_destination,
+                               tokens=tokens, authorize_account=authorize_account)
+
+    async def resource_for(self, operation_id, *, authorize_destination=None):
+        """Return the resource argument needed for a token for an advertised GET."""
+        operation = self._operations().get(operation_id)
+        if operation is None:
+            raise OpenAPIError('Unknown GET operation')
+        _, entry, spec = operation
+        server = self._server(entry, spec)
+        if urlsplit(server).hostname != urlsplit(self.session.company.source_url).hostname:
+            if authorize_destination is None:
+                raise OpenAPIError('API destination requires operator authorization')
+            await _authorize_url(server, authorize_destination)
+        return await self._resource_for_server(server)
+
+    async def _resource_for_server(self, server):
+        parts = urlsplit(server)
+        metadata_url = f'{parts.scheme}://{parts.netloc}/.well-known/oauth-protected-resource' + parts.path.rstrip('/')
+        async with _safe_client() as client:
+            metadata, _ = await _fetch(client, metadata_url, None, optional=True)
+        if metadata is not None and metadata.get('resource') == server:
+            issuers = metadata.get('authorization_servers', [])
+            if not isinstance(issuers, list) or (issuers and self.session.company.identifier not in issuers):
+                raise OpenAPIError('Resource issuer is not the company issuer')
+            if server.rstrip('/') != 'https://' + self.session.company_host:
+                return server
+        return None
+
+    async def _get(self, operation_id, parameters=None, *, authorize_destination=None, tokens=None, authorize_account=None):
         operation = self._operations().get(operation_id)
         if operation is None:
             raise OpenAPIError("Unknown GET operation")
         path, entry, spec = operation
-        if not _anonymous(spec.get("security", self.document.get("security"))):
+        security = spec.get("security", self.document.get("security"))
+        if tokens is None and not _anonymous(security):
             raise OpenAPIError("Operation requires authentication")
+        if tokens is not None:
+            schemes = self.document.get('components', {}).get('securitySchemes', {})
+            if not isinstance(tokens, Tokens) or not isinstance(security, list) or not isinstance(schemes, dict):
+                raise OpenAPIError('Unsupported account authorization')
+            options = [set(scopes) for option in security if isinstance(option, dict) and len(option) == 1
+                       for name, scopes in option.items() if isinstance(scopes, list)
+                       and all(isinstance(scope, str) for scope in scopes)
+                       and isinstance(schemes.get(name), dict) and schemes[name].get('type') == 'oauth2']
+            if not options or not any(option <= tokens.scopes for option in options):
+                raise OpenAPIError('Account scope is insufficient or unsupported')
+            if (tokens.issuer != self.session.company.identifier or tokens.client_id != self.session.client_id
+                    or tokens.refresh_status != 'ready'):
+                raise OpenAPIError('Account is not valid for this session')
         server = self._server(entry, spec)
         values = {} if parameters is None else parameters
         if not isinstance(values, dict) or len(values) > 30:
@@ -151,4 +233,11 @@ class ReadOnlyAPI:
                 raise OpenAPIError("API destination requires operator authorization")
             await _authorize_url(url, authorize_destination)
         target = str(httpx.URL(url).copy_merge_params(query))
+        if tokens is not None:
+            await _authorize_url(target, authorize_account)
+            resource = await self._resource_for_server(server)
+            if tokens.resource != resource:
+                raise OpenAPIError('Account token is for a different resource')
+            return await self.session._request('GET', url, params=query,
+                                               authorize_url=lambda candidate: candidate == target, tokens=tokens)
         return await self.session.request("GET", url, params=query, authorize_url=lambda candidate: candidate == target)

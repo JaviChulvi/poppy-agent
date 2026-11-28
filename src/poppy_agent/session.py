@@ -54,7 +54,7 @@ class SignedOutSession:
         """Send an explicitly approved GET, without following redirects or sending access tokens."""
         return await self._request(method, url, params=params, authorize_url=authorize_url, coverage=False)
 
-    async def _request(self, method, url, *, params=None, authorize_url=None, coverage=False, recover=True):
+    async def _request(self, method, url, *, params=None, authorize_url=None, coverage=False, recover=True, tokens=None):
         if method != 'GET' or authorize_url is None:
             raise ValueError('An explicitly authorized GET is required')
         try:
@@ -67,7 +67,7 @@ class SignedOutSession:
             if not coverage and self._coverage_sid != self.sid:
                 raise ProtocolError('Task coverage must be checked for this session', code='coverage_required')
             try:
-                return await self._request_locked(method, url, authorize_url, recover)
+                return await self._request_locked(method, url, authorize_url, recover, tokens)
             except _AddressLookupFailed as exc:
                 if not coverage:
                     raise
@@ -79,7 +79,7 @@ class SignedOutSession:
                     raise ProtocolError('Task coverage unavailable', code='coverage_unavailable') from exc
                 raise
 
-    async def _request_locked(self, method, url, authorize_url, recover):
+    async def _request_locked(self, method, url, authorize_url, recover, tokens=None):
         await _assert_safe_url(url)
         await _authorize_url(url, authorize_url)
         host = urlsplit(url).hostname.lower().rstrip('.')
@@ -96,13 +96,23 @@ class SignedOutSession:
             self.delegation = self.signer.delegate(self.client_id)
         headers = {'Accept-Encoding': 'identity', 'Poppy-Version': '1.0',
                    'Poppy-Session': self.delegation.session(self.client_id, self.company.identifier,
-                                                            self.sid, self.user_id, method, url)}
+                                                            self.sid, self.user_id, method, url,
+                                                            tokens.access_token if tokens else None)}
+        if tokens:
+            headers['Authorization'] = tokens.token_type + ' ' + tokens.access_token
+            if tokens.token_type.lower() == 'dpop':
+                headers['DPoP'] = tokens.dpop(method, url)
         response_started = False
         async def fetch():
             nonlocal response_started
             async with self.http.stream(method, url, headers=headers,
                                         follow_redirects=False, timeout=20) as response:
                 response_started = True
+                if (tokens and tokens.token_type.lower() == 'dpop' and response.status_code == 401
+                        and 'use_dpop_nonce' in response.headers.get('www-authenticate', '').lower()):
+                    nonce = response.headers.get('dpop-nonce', '')
+                    if nonce and len(nonce) <= 1024:
+                        return nonce
                 if response.status_code == 429:
                     delay = _retry_delay(response.headers.get('retry-after', ''))
                     delay = 60 if delay is None else delay
@@ -124,6 +134,13 @@ class SignedOutSession:
                 return SessionResponse(response.status_code, data)
         try:
             result = await asyncio.wait_for(fetch(), timeout=20)
+            if isinstance(result, str):
+                headers['DPoP'] = tokens.dpop(method, url, result)
+                headers['Poppy-Session'] = self.delegation.session(self.client_id, self.company.identifier,
+                                                                  self.sid, self.user_id, method, url, tokens.access_token)
+                result = await asyncio.wait_for(fetch(), timeout=20)
+                if isinstance(result, str):
+                    raise ProtocolError('DPoP nonce rejected', status_code=401)
         except (httpx.HTTPError, asyncio.TimeoutError) as exc:
             raise ProtocolError('Company request failed', code='protocol_error' if response_started else 'request_unavailable') from exc
         error = result.data.get('error') if result.status_code == 400 and isinstance(result.data, dict) else None

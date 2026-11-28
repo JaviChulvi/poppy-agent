@@ -225,3 +225,20 @@ def test_refresh_transfers_ownership_even_without_rotation(monkeypatch):
         assert calls == ['/token', '/token', '/revoke']
         await flow.http.aclose()
     asyncio.run(run())
+
+
+def test_refresh_records_requested_resource_on_returned_token(monkeypatch):
+    from poppy_agent.oauth import Tokens
+    async def handler(request):
+        form = parse_qs(request.content.decode())
+        assert form['resource'] == ['https://api.example/service']
+        return httpx.Response(200, json={'access_token': 'a2', 'token_type': 'Bearer'})
+    flow = setup(monkeypatch, handler)
+    token = Tokens('a', 'Bearer', 'r', frozenset({'read'}), None,
+                   issuer=flow.company.identifier, client_id=flow.client_id)
+    async def run():
+        result = await flow.refresh(token, resource='https://api.example/service')
+        assert result.resource == 'https://api.example/service'
+        assert token.refresh_status == 'replaced'
+        await flow.http.aclose()
+    asyncio.run(run())

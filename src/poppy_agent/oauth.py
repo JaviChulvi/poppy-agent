@@ -44,11 +44,12 @@ def _url(value):
 
 class Tokens:
     """Credentials for one user. Persist securely together with the DPoP key."""
-    def __init__(self, access_token, token_type, refresh_token, scopes, dpop_key, expires_in=None, grant_scopes=None, issuer=None, client_id=None, refresh_status="ready"):
+    def __init__(self, access_token, token_type, refresh_token, scopes, dpop_key, expires_in=None, grant_scopes=None, issuer=None, client_id=None, refresh_status="ready", resource=None):
         self.access_token, self.token_type, self.refresh_token = access_token, token_type, refresh_token
         self.scopes, self.dpop_key, self.expires_in = scopes, dpop_key, expires_in
         self.grant_scopes = grant_scopes if grant_scopes is not None else scopes
         self.issuer, self.client_id = issuer, client_id
+        self.resource = resource
         if refresh_status not in ("ready", "unknown", "replaced", "revoked"):
             raise ValueError("Invalid refresh status")
         self.refresh_status = refresh_status
@@ -202,7 +203,7 @@ class DeviceSignIn:
             self._device_code = None
             return tokens
 
-    def _tokens(self, data, requested, previous, key, grant_scopes=None):
+    def _tokens(self, data, requested, previous, key, grant_scopes=None, resource=None):
         access, kind, refresh = data.get('access_token'), data.get('token_type'), data.get('refresh_token', previous)
         if not isinstance(access, str) or not access or not isinstance(refresh, str) or not refresh or not isinstance(kind, str) or kind.lower() not in ('bearer', 'dpop') or (kind.lower() == 'dpop' and key is None):
             raise OAuthError('invalid_response')
@@ -216,7 +217,7 @@ class DeviceSignIn:
         expiry = data.get('expires_in')
         if expiry is not None and (isinstance(expiry, bool) or not isinstance(expiry, int) or expiry < 0):
             raise OAuthError('invalid_response')
-        return Tokens(access, kind, refresh, granted, key, expiry, grant_scopes, self.company.identifier, self.client_id)
+        return Tokens(access, kind, refresh, granted, key, expiry, grant_scopes, self.company.identifier, self.client_id, resource=resource)
 
     async def refresh(self, tokens, *, scopes=None, resource=None):
         self._check_tokens(tokens)
@@ -235,7 +236,7 @@ class DeviceSignIn:
             tokens.refresh_status = 'unknown'
             try:
                 data = await self._post(self.metadata['token_endpoint'], form, dpop_key=tokens.dpop_key)
-                refreshed = self._tokens(data, requested, tokens.refresh_token, tokens.dpop_key, tokens.grant_scopes)
+                refreshed = self._tokens(data, requested, tokens.refresh_token, tokens.dpop_key, tokens.grant_scopes, resource)
             except OAuthError as exc:
                 if exc.code in {'retry_later', 'invalid_grant', 'invalid_scope', 'invalid_client', 'unauthorized_client', 'invalid_target', 'use_dpop_nonce'}:
                     tokens.refresh_status = 'ready'
