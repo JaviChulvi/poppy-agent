@@ -162,3 +162,99 @@ def test_signed_read_empty_auth_challenge(monkeypatch, status, error, body):
             assert (result.status_code, result.data, result.auth_error, result.required_scope) == (status, None, error, 'sites:read')
             assert result.headers is None
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('header,status,token_scopes,allowed', [
+    ('Bearer scope="orders:read"', 401, {'orders:read'}, True),
+    ('Bearer scope="orders:read"', 401, {'orders:read', 'other'}, False),
+    ('Bearer scope="orders:read"', 403, {'orders:read'}, False),
+    ('Bearer scope=""', 401, {'orders:read'}, False),
+    ('Bearer scope="orders:read", scope="other"', 401, {'orders:read'}, False),
+    ('Basic realm="x", Bearer scope="orders:read"', 401, {'orders:read'}, False),
+    ('Bearer scope="orders:read orders:read"', 401, {'orders:read'}, False),
+])
+def test_challenge_backed_bearer_is_bound_and_approved(monkeypatch, header, status, token_scopes, allowed):
+    company = SimpleNamespace(protocol_version='1.0', organization={'domain': 'example.com'},
+        source_url='https://example.com/.well-known/poppy.json', identifier='https://issuer.example', document={'apis': []})
+    async def discover(_): return company
+    async def safe(_): pass
+    requests, approvals = [], []
+    def handler(req):
+        requests.append(req)
+        if 'authorization' not in req.headers:
+            return httpx.Response(status, headers={'www-authenticate': header}, content=b'')
+        return httpx.Response(200, json={'points': 5})
+    async def fetch(*args, **kwargs):
+        return {'resource': 'https://example.com/service', 'authorization_servers': [company.identifier]}, None
+    monkeypatch.setattr(module, '_fetch', fetch)
+    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    monkeypatch.setattr(session_module, 'discover_async', discover)
+    monkeypatch.setattr(session_module, '_assert_safe_url', safe)
+    monkeypatch.setattr(session_module, '_rate_limited', lambda *args: 0)
+    monkeypatch.setattr(session_module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    doc = {'openapi': '3.1.0', 'servers': [{'url': 'https://example.com/service'}],
+           'components': {'securitySchemes': {'session': {'type': 'apiKey', 'in': 'header', 'name': 'Poppy-Session'},
+                                              'bearer': {'type': 'http', 'scheme': 'bearer'}}},
+           'security': [{'session': []}, {'session': [], 'bearer': []}],
+           'paths': {'/rewards': {'get': {'operationId': 'rewards', 'parameters': [
+               {'name': 'page', 'in': 'query', 'schema': {'type': 'integer'}}]}}}}
+    key = ec.generate_private_key(ec.SECP256R1())
+    token = Tokens('access', 'Bearer', 'refresh', frozenset(token_scopes), key, issuer=company.identifier,
+                   client_id='https://agent.example/client', resource='https://example.com/service', user_id='u')
+    async def run():
+        async with SignedOutSession('example.com', client_id=token.client_id, pairwise_user_id='u', signer=Signer(key, 'k')) as session:
+            await session.task_coverage()
+            api = ReadOnlyAPI(session, doc, 'https://example.com/openapi.json')
+            with pytest.raises(OpenAPIError):
+                await api.signed_in_get('rewards', token, {'page': 2}, authorize_account=lambda _: True)
+            def approve(url, scopes):
+                approvals.append((url, scopes))
+                return True
+            if allowed:
+                result = await api.challenge_signed_in_get('rewards', token, {'page': 2}, authorize_account=approve)
+                assert result.data == {'points': 5}
+            else:
+                with pytest.raises(OpenAPIError):
+                    await api.challenge_signed_in_get('rewards', token, {'page': 2}, authorize_account=approve)
+    asyncio.run(run())
+    assert len(requests) == (2 if allowed else 1)
+    assert all(str(req.url) == 'https://example.com/service/rewards?page=2' for req in requests)
+    assert 'authorization' not in requests[0].headers
+    assert approvals == ([('https://example.com/service/rewards?page=2', frozenset({'orders:read'}))] if allowed else [])
+    if allowed:
+        assert requests[1].headers['authorization'] == 'Bearer access'
+        assert claims(requests[1].headers['poppy-session'])['ath']
+
+
+def test_challenge_requires_declared_branches_and_stable_approved_binding():
+    company = SimpleNamespace(identifier='issuer', source_url='https://example.com/.well-known/poppy.json')
+    class Session:
+        client_id, user_id, sid = 'client', 'user', 'session'
+        def __init__(self): self.company, self.calls = company, []
+        async def _request(self, method, url, **kwargs):
+            self.calls.append(kwargs)
+            assert not kwargs.get('tokens')
+            return SimpleNamespace(status_code=401, headers={'www-authenticate': 'Bearer scope="read"'})
+    doc = {'openapi': '3.1.0', 'servers': [{'url': 'https://example.com'}],
+           'components': {'securitySchemes': {'session': {'type': 'apiKey', 'in': 'header', 'name': 'Poppy-Session'},
+                                              'bearer': {'type': 'http', 'scheme': 'bearer'}}},
+           'security': [{'session': []}, {'session': [], 'bearer': []}],
+           'paths': {'/x': {'get': {'operationId': 'x'}}}}
+    session = Session()
+    api = ReadOnlyAPI(session, doc, 'https://example.com/openapi.json')
+    async def resource(_): return 'https://example.com/'
+    api._resource_for_server = resource
+    token = Tokens('a', 'Bearer', 'r', frozenset({'read'}), None, issuer='issuer', client_id='client',
+                   user_id='user', resource='https://example.com/')
+    assert api.operations()[0]['challenge_account_read_supported']
+    def change_token(url, scopes):
+        token.access_token = 'changed'
+        return True
+    with pytest.raises(OpenAPIError, match='changed during authorization'):
+        asyncio.run(api.challenge_signed_in_get('x', token, authorize_account=change_token))
+    assert len(session.calls) == 1
+    doc['security'] = [{'session': []}, {'bearer': [], 'unknown': []}]
+    assert not api.operations()[0]['challenge_account_read_supported']
+    with pytest.raises(OpenAPIError, match='Unsupported Bearer'):
+        asyncio.run(api.challenge_signed_in_get('x', token, authorize_account=lambda *_: True))
+    assert len(session.calls) == 1

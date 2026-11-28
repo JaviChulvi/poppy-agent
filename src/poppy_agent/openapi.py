@@ -43,6 +43,26 @@ def _security_options(document, security):
     return options
 
 
+def _challenge_supported(document, security):
+    components = document.get('components', {})
+    schemes = components.get('securitySchemes', {}) if isinstance(components, dict) else {}
+    if not isinstance(security, list) or not isinstance(schemes, dict):
+        return False
+    sessions = {name for name, scheme in schemes.items() if isinstance(scheme, dict)
+                and scheme.get('type') == 'apiKey' and scheme.get('in') == 'header'
+                and scheme.get('name') == 'Poppy-Session'}
+    bearers = {name for name, scheme in schemes.items() if isinstance(scheme, dict)
+               and scheme.get('type') == 'http' and isinstance(scheme.get('scheme'), str)
+               and scheme['scheme'].lower() == 'bearer'}
+    session_branch = any(isinstance(option, dict) and len(option) == 1
+                         and next(iter(option), None) in sessions and next(iter(option.values())) == []
+                         for option in security)
+    bearer_branch = any(isinstance(option, dict) and len(option) in (1, 2)
+                        and all(value == [] and (key in bearers or key in sessions) for key, value in option.items())
+                        and sum(key in bearers for key in option) == 1 for option in security)
+    return session_branch and bearer_branch
+
+
 def _parameters(document, path, operation):
     params = []
     for item in path.get("parameters", []) + operation.get("parameters", []):
@@ -181,7 +201,7 @@ class ReadOnlyAPI:
                 plain_path = re.sub(r"\{[A-Za-z0-9_.-]+\}", "x", path)
                 if "{" in plain_path or "}" in plain_path or set(re.findall(r"\{([^{}]+)\}", path)) != names or any(part in (".", "..") for part in path.split("/")) or path.startswith("//"):
                     continue
-                result.append({"operation_id": name, "summary": str(operation.get("summary", ""))[:500], "description": str(operation.get("description", ""))[:1000], "parameters": params})
+                result.append({"operation_id": name, "summary": str(operation.get("summary", ""))[:500], "description": str(operation.get("description", ""))[:1000], "parameters": params, "challenge_account_read_supported": _challenge_supported(self.document, operation.get("security", self.document.get("security")))})
             except OpenAPIError:
                 continue
         return result
@@ -221,6 +241,13 @@ class ReadOnlyAPI:
         return await self._get(operation_id, parameters, authorize_destination=authorize_destination,
                                tokens=tokens, authorize_account=authorize_account)
 
+    async def challenge_signed_in_get(self, operation_id, tokens, parameters=None, *, authorize_account, authorize_destination=None):
+        """Probe a declared Bearer alternative and use a token only after host approval."""
+        if not callable(authorize_account):
+            raise OpenAPIError('Account use requires host authorization')
+        return await self._get(operation_id, parameters, authorize_destination=authorize_destination,
+                               tokens=tokens, authorize_account=authorize_account, challenge=True)
+
     async def resource_for(self, operation_id, *, authorize_destination=None):
         """Return the resource argument needed for a token for an advertised GET."""
         operation = self._operations().get(operation_id)
@@ -240,7 +267,7 @@ class ReadOnlyAPI:
         except OAuthError as exc:
             raise OpenAPIError('Resource issuer is not the company issuer') from exc
 
-    async def _get(self, operation_id, parameters=None, *, authorize_destination=None, tokens=None, authorize_account=None):
+    async def _get(self, operation_id, parameters=None, *, authorize_destination=None, tokens=None, authorize_account=None, challenge=False):
         operation = self._operations().get(operation_id)
         if operation is None:
             raise OpenAPIError("Unknown GET operation")
@@ -252,8 +279,16 @@ class ReadOnlyAPI:
             if not isinstance(tokens, Tokens):
                 raise OpenAPIError('Unsupported account authorization')
             options = [set(option) for option in _security_options(self.document, security) if option is not None]
-            if not options or not any(option <= tokens.scopes for option in options):
+            if not challenge and (not options or not any(option <= tokens.scopes for option in options)):
                 raise OpenAPIError('Account scope is insufficient or unsupported')
+            if challenge:
+                if not _challenge_supported(self.document, security) or tokens.token_type.lower() != 'bearer':
+                    raise OpenAPIError('Unsupported Bearer alternative')
+                if not tokens.scopes <= tokens.grant_scopes:
+                    raise OpenAPIError('Token exceeds its grant')
+                binding = (tokens.access_token, tokens.token_type, frozenset(tokens.scopes), frozenset(tokens.grant_scopes),
+                           tokens.issuer, tokens.client_id, tokens.user_id, tokens.resource, tokens.refresh_status,
+                           self.session.company.identifier, self.session.client_id, self.session.user_id, self.session.sid)
             if (tokens.issuer != self.session.company.identifier or tokens.client_id != self.session.client_id
                     or not tokens.user_id or tokens.user_id != self.session.user_id
                     or tokens.refresh_status != 'ready'):
@@ -300,10 +335,24 @@ class ReadOnlyAPI:
             await _authorize_url(url, authorize_destination)
         target = str(httpx.URL(url).copy_merge_params(query))
         if tokens is not None:
-            await _authorize_url(target, authorize_account)
+            if challenge:
+                response = await self.session._request('GET', url, params=query,
+                    authorize_url=lambda candidate: candidate == target, capture_challenge=True)
+                header = response.headers.get('www-authenticate', '') if response.headers else ''
+                match = len(header) <= 1024 and re.fullmatch(r'Bearer[ \t]+scope="([\x21\x23-\x5b\x5d-\x7e]+(?: [\x21\x23-\x5b\x5d-\x7e]+)*)"', header, re.IGNORECASE)
+                scopes = match.group(1).split(' ') if response.status_code == 401 and match else []
+                if not scopes or len(scopes) != len(set(scopes)) or set(scopes) != tokens.scopes:
+                    raise OpenAPIError('Bearer challenge or token scope is unsupported')
+                await _authorize_url(target, lambda candidate: authorize_account(candidate, frozenset(scopes)))
+            else:
+                await _authorize_url(target, authorize_account)
             resource = await self._resource_for_server(server)
             if tokens.resource != resource:
                 raise OpenAPIError('Account token is for a different resource')
+            if challenge and binding != (tokens.access_token, tokens.token_type, frozenset(tokens.scopes), frozenset(tokens.grant_scopes),
+                                         tokens.issuer, tokens.client_id, tokens.user_id, tokens.resource, tokens.refresh_status,
+                                         self.session.company.identifier, self.session.client_id, self.session.user_id, self.session.sid):
+                raise OpenAPIError('Account token changed during authorization')
             return await self.session._request('GET', url, params=query,
                                                authorize_url=lambda candidate: candidate == target, tokens=tokens)
         return await self.session.request("GET", url, params=query, authorize_url=lambda candidate: candidate == target)
