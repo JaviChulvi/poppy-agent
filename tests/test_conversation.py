@@ -1899,3 +1899,100 @@ def test_resume_rejects_previously_attached_account(monkeypatch):
             await resumed.detach_account()
             with pytest.raises(ValueError, match='fresh'): resumed.resume_checkpoint(checkpoint)
     asyncio.run(run())
+
+
+def test_direct_parent_binding_pins_owner_and_sends_only_invitation(monkeypatch):
+    requests = []
+    async def handler(request):
+        requests.append(request)
+        return httpx.Response(201, json=_page(cid='parent' if len(requests) == 1 else 'child', cursor='c1'))
+    _install_company(monkeypatch, handler)
+    key = ec.generate_private_key(ec.SECP256R1())
+    async def run():
+        async with _conversation(key) as parent:
+            await parent.send('agent task', wait=0)
+            parent.acknowledge_events()
+            checkpoint = parent.export_checkpoint()
+        async with _conversation(key) as child:
+            assert child.bind_direct_parent(checkpoint) == 'parent'
+            assert child.cursor is None and len(requests) == 1
+            with pytest.raises(ValueError, match='bound parent'):
+                await child.start_direct('other', user_requested_event_id='invite', wait=0)
+            with pytest.raises(ValueError, match='bound parent'):
+                await child.send('not a direct start', wait=0)
+            with pytest.raises(ValueError, match='signed-out parent'):
+                await child.attach_account(None, account_key='x', required_scopes=[], authorize_account=lambda *x: True)
+            assert len(requests) == 1
+            await child.start_direct('parent', user_requested_event_id='invite', wait=0, request_id='req')
+            assert json.loads(requests[-1].content) == {'id': 'req', 'parent_conversation_id': 'parent', 'user_requested_event_id': 'invite'}
+            child.acknowledge_events()
+            assert child.export_checkpoint()['conversation_id'] == 'child'
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('field', ['domain', 'client_id', 'issuer', 'endpoint', 'user_id', 'protocol_version', 'account_key'])
+def test_direct_parent_binding_rejects_owner_mismatch_without_dispatch(monkeypatch, field):
+    requests = []
+    async def handler(request):
+        requests.append(request)
+        return httpx.Response(201, json=_page(cursor='c1'))
+    _install_company(monkeypatch, handler)
+    key = ec.generate_private_key(ec.SECP256R1())
+    async def run():
+        async with _conversation(key) as parent:
+            await parent.send('task', wait=0)
+            parent.acknowledge_events()
+            checkpoint = parent.export_checkpoint()
+        checkpoint[field] = '1.1' if field == 'protocol_version' else 'different'
+        async with _conversation(key) as child:
+            with pytest.raises(ValueError): child.bind_direct_parent(checkpoint)
+        assert len(requests) == 1
+    asyncio.run(run())
+
+
+def test_accepted_close_read_checkpoint_requires_delivered_cursor(monkeypatch):
+    async def handler(request):
+        if request.url.path.endswith('/close'):
+            return httpx.Response(202, json={'conversation_id': 'cnv'})
+        if request.method == 'GET':
+            cursor = request.url.params['cursor']
+            assert cursor in ('c1', 'c2')
+            return httpx.Response(200, json=dict(_page(cursor='c2' if cursor == 'c1' else 'c3'), has_more=True))
+        return httpx.Response(201, json=_page(cursor='c1'))
+    _install_company(monkeypatch, handler)
+    key = ec.generate_private_key(ec.SECP256R1())
+    async def run():
+        async with _conversation(key) as c:
+            await c.send('hello', wait=0)
+            c.acknowledge_events()
+            with pytest.raises(ValueError, match='not been accepted'): c.export_read_checkpoint()
+            await c.close(request_id='close1')
+            with pytest.raises(ValueError, match='checkpoint'): c.export_checkpoint()
+            await c.read_events(wait=0, allow_cursor_replay=False)
+            with pytest.raises(ValueError, match='checkpoint'): c.export_read_checkpoint()
+            c.acknowledge_events()
+            c._account_key = 'account'
+            with pytest.raises(ValueError, match='signed-out'): c.export_read_checkpoint()
+            c._account_key = None
+            checkpoint = c.export_read_checkpoint()
+            assert checkpoint['cursor'] == 'c2' and checkpoint['version'] == 2
+            with pytest.raises(ValueError, match='checkpoint'): c.export_checkpoint()
+        async with _conversation(key) as invalid:
+            with pytest.raises(ValueError, match='signed-out'):
+                invalid.resume_checkpoint({**checkpoint, 'account_key': 'account'})
+        async with _conversation(key) as resumed:
+            resumed.resume_checkpoint(checkpoint)
+            assert resumed.cursor == 'c2'
+            for operation in (lambda: resumed.send('no'), lambda: resumed.request_handoff(), lambda: resumed.cancel_handoff(), lambda: resumed.close(), lambda: resumed.attach_account(None, account_key='x', required_scopes=[], authorize_account=lambda *x: True), lambda: resumed.detach_account(), lambda: resumed.read_events(wait=0)):
+                with pytest.raises(ValueError): await operation()
+            await resumed.read_events(wait=0, allow_cursor_replay=False)
+            resumed.acknowledge_events()
+            next_checkpoint = resumed.export_read_checkpoint()
+            assert next_checkpoint['version'] == 2 and next_checkpoint['cursor'] == 'c3'
+        async with _conversation(key) as resumed_again:
+            resumed_again.resume_checkpoint(next_checkpoint)
+            assert resumed_again.cursor == 'c3'
+            with pytest.raises(ValueError): await resumed_again.send('no')
+        async with _conversation(key) as child:
+            with pytest.raises(ValueError): child.bind_direct_parent(next_checkpoint)
+    asyncio.run(run())

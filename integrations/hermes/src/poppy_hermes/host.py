@@ -5,6 +5,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import sqlite3
 import stat
 import threading
@@ -274,6 +275,65 @@ class Host:
                 owner = getattr(conversation, 'local_origin', None)
                 if owner is not None and owner != origin:
                     return {"success": False, "error": "unknown_session"}
+                if action == 'talk_directly' and os.environ.get('POPPY_TRUSTED_OPERATOR_TERMINAL') != '1':
+                    return {'success': False, 'error': 'direct_terminal_not_configured', 'session': handle,
+                            'message': 'Direct conversation requires an operator-configured trusted private terminal.'}
+                direct_ref = getattr(conversation, 'direct_reference', None)
+                if direct_ref:
+                    try:
+                        from .continuation import get_direct
+                        direct = await asyncio.to_thread(get_direct, conversation.domain, direct_ref)
+                    except Exception:
+                        try:
+                            from .continuation import cancel_expired_direct
+                            direct = await asyncio.to_thread(cancel_expired_direct, conversation.domain, direct_ref)
+                        except Exception:
+                            direct = None
+                    if (not isinstance(direct, dict) or direct.get('kind') != 'direct'
+                            or direct.get('parent_checkpoint') != getattr(conversation, 'direct_parent_checkpoint', None)):
+                        if action == 'discard':
+                            del self.sessions[session]
+                            await conversation.__aexit__(None, None, None)
+                            return {'success': True, 'message': 'Local parent handle abandoned without closing the company conversation. The direct conversation outcome remains unknown.'}
+                        if action != 'read':
+                            return {'success': False, 'error': 'direct_status_unavailable', 'session': handle,
+                                    'message': 'The direct conversation status is unavailable; the parent remains protected.'}
+                        direct = {}
+                    status = direct.get('status')
+                    finished = ((status in ('closed_confirmed', 'draining') and isinstance(direct.get('child_id'), str) and direct['child_id'])
+                                or (status == 'not_created' and direct.get('child_id') is None)
+                                or (status == 'declined_not_created' and direct.get('child_id') is None
+                                    and (direct.get('invitation') is None or direct.get('parent_notification') == 'sent')))
+                    if finished:
+                        if status in ('closed_confirmed', 'draining') and getattr(conversation, 'observed_direct_child', None) == direct.get('child_id'):
+                            conversation.observed_direct_child = None
+                        conversation.direct_reference = None
+                        conversation.direct_parent_checkpoint = None
+                        if status != 'not_created' or direct.get('rejection'):
+                            conversation.direct_invitation = None
+                        conversation.direct_sync_required = True
+                        conversation.direct_settlement = {'status': status,
+                                                          'parent_notification': direct.get('parent_notification')}
+                        if status == 'not_created':
+                            conversation.direct_settlement['message'] = ('No child was created; notification to the company is not confirmed. '
+                                                                        'Ask the user whether they still want to join before preparing another reference.')
+                        if status == 'draining':
+                            conversation.direct_settlement['message'] = 'The child is closed; its private terminal may still have unread company messages.'
+                        try:
+                            from .continuation import retire_direct
+                            await asyncio.to_thread(retire_direct, conversation.domain, direct_ref, direct['parent_checkpoint'])
+                        except Exception:
+                            pass
+                    elif action == 'talk_directly':
+                        return {'success': True, 'session': handle, 'reference': direct_ref,
+                                'command': 'poppy-hermes-auth direct-conversation ' + shlex.quote(conversation.domain) + ' --reference ' + direct_ref,
+                                'message': 'A direct conversation is pending, open, or has an unresolved outcome. Use the same private reference; no new child was started by this action.'}
+                    elif action != 'read':
+                        return {'success': False, 'error': 'direct_conversation_pending', 'session': handle,
+                                'message': 'The parent remains protected while the direct conversation is pending or open.'}
+                if getattr(conversation, 'direct_sync_required', False) and action != 'read':
+                    return {'success': False, 'error': 'direct_parent_refresh_required', 'session': handle,
+                            'message': 'Read the parent conversation before continuing after the direct conversation.'}
                 if getattr(conversation, 'local_review_consumed', False):
                     coverage = conversation.coverage
                     has_exclusions = isinstance(coverage, dict) and bool(coverage.get('excluded_tasks'))
@@ -283,6 +343,29 @@ class Host:
                     if action in ('send', 'retry_message') and has_exclusions:
                         raise ProtocolError('Task coverage requires a new review', code='coverage_required')
                 uncertain = getattr(conversation, "uncertain_handoff", None)
+                if action == 'talk_directly':
+                    if (getattr(conversation, 'parent_closed', None) is not False
+                            or getattr(conversation, 'parent_has_more', True)
+                            or getattr(conversation, 'parent_working', True)
+                            or getattr(conversation, 'output_pending', False)
+                            or getattr(conversation, 'pending_coverage', None) is not None
+                            or getattr(conversation, 'uncertain_message_id', None)
+                            or getattr(conversation, 'uncertain_handoff', None)
+                            or getattr(conversation, 'uncertain_close_id', None)
+                            or getattr(conversation, 'observed_direct_child', None)):
+                        return {'success': False, 'error': 'direct_parent_not_ready', 'session': handle,
+                                'message': 'Read the open parent and resolve pending actions before starting a direct conversation.'}
+                    checkpoint = conversation.export_checkpoint()
+                    if checkpoint.get('account_key') is not None:
+                        return {'success': False, 'error': 'direct_parent_not_signed_out', 'session': handle}
+                    invitation = copy.deepcopy(getattr(conversation, 'direct_invitation', None))
+                    from .continuation import save_direct
+                    reference = await asyncio.to_thread(save_direct, conversation.domain, checkpoint, invitation)
+                    conversation.direct_reference = reference
+                    conversation.direct_parent_checkpoint = checkpoint
+                    return {'success': True, 'session': handle, 'reference': reference,
+                            'command': 'poppy-hermes-auth direct-conversation ' + shlex.quote(conversation.domain) + ' --reference ' + reference,
+                            'message': 'The operator can start the direct conversation privately. The parent remains open and protected; no child has been started yet.'}
                 if action == "execute":
                     pending = getattr(conversation, "pending_coverage", None)
                     if pending is None:
@@ -416,6 +499,8 @@ class Host:
             payload = {"success": True, "session": handle,
                        "needs_read": not hasattr(reply, "events") or bool(getattr(reply, "working", False)) or bool(getattr(reply, "has_more", False)),
                        "reply": reply.model_dump(mode="json", exclude_none=True)}
+            if action == 'read' and getattr(conversation, 'direct_sync_required', False):
+                payload['direct_settlement'] = conversation.direct_settlement
             if len(json.dumps(payload, ensure_ascii=True)) > 16000:
                 conversation.cursor = previous_cursor
                 if hasattr(conversation, "discard_pending_events"):
@@ -428,6 +513,41 @@ class Host:
             authorizations = [event for event in events if isinstance(event, dict) and event.get("type") == "authorization"]
             if hasattr(conversation, "acknowledge_events") and hasattr(reply, "events"):
                 conversation.acknowledge_events()
+            closed = payload['reply'].get('closed')
+            has_more = payload['reply'].get('has_more')
+            working = payload['reply'].get('working')
+            conversation.parent_closed = closed if isinstance(closed, bool) else None
+            conversation.parent_has_more = has_more if isinstance(has_more, bool) else True
+            conversation.parent_working = working if isinstance(working, bool) else True
+            if action in ('send', 'retry_message'):
+                conversation.direct_invitation = None
+            if action == 'read' and getattr(conversation, 'direct_sync_required', False) and has_more is False and working is False:
+                conversation.direct_sync_required = False
+            for event in events:
+                if not isinstance(event, dict):
+                    continue
+                if event.get('type') == 'user_requested' and isinstance(event.get('id'), str) and isinstance(event.get('reason'), str):
+                    conversation.direct_invitation = {'id': event['id'], 'reason': event['reason']}
+                    notice = ('The company invited the user to join. Ask whether the user wants to talk directly; '
+                              'only on explicit request use talk_directly.' if os.environ.get('POPPY_TRUSTED_OPERATOR_TERMINAL') == '1'
+                              else 'The company invited the user to join, but a trusted private operator terminal is not configured.')
+                    payload['direct_invitation_notice'] = notice
+                    if len(json.dumps(payload, ensure_ascii=True)) > 16000:
+                        del payload['direct_invitation_notice']
+                elif event.get('type') == 'direct_opened' and isinstance(event.get('conversation_id'), str):
+                    conversation.observed_direct_child = event['conversation_id']
+                elif event.get('type') == 'direct_closed' and isinstance(event.get('conversation_id'), str):
+                    child = event['conversation_id']
+                    conversation.direct_invitation = None
+                    if getattr(conversation, 'observed_direct_child', None) == child:
+                        conversation.observed_direct_child = None
+                    reference = getattr(conversation, 'direct_reference', None)
+                    if reference:
+                        try:
+                            from .continuation import confirm_direct_closed
+                            await asyncio.to_thread(confirm_direct_closed, conversation.domain, reference, child)
+                        except Exception:
+                            pass
             if not authorizations and getattr(conversation, "pending_authorization", None):
                 anchor = getattr(conversation, "pending_authorization_anchor", None)
                 if (action in ("send", "retry_message") or anchor != (conversation.conversation_id, conversation.cursor) or events

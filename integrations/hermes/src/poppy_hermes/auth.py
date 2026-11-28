@@ -18,6 +18,7 @@ from poppy_agent import DiscoveryError, discover_async, _assert_safe_url, _autho
 from poppy_agent.oauth import DeviceSignIn, DirectSignIn, OAuthError, Tokens, _url, _scopes
 from poppy_agent.openapi import ReadOnlyAPI
 from poppy_agent.session import SignedOutSession
+from .continuation import DirectConsoleError
 from .host import _identity
 from .loopback import DirectLoopback
 
@@ -267,6 +268,10 @@ async def run(action, domain, scopes, *, operation=None, api_index=0, port=None,
             raise ValueError('Invalid selected domain')
         domain = domains[0]
     root, path = _state(domain)
+    if action == 'direct-conversation':
+        from .direct import run_direct
+        await run_direct(domain, reference)
+        return
     if action == 'continue-conversation':
         await _continue_conversation(root, path, domain, reference, complete)
         return
@@ -799,7 +804,7 @@ def _show_feedback_alternative(result):
 
 def main():
     parser = argparse.ArgumentParser(description='Manage Poppy sign-in from a private operator terminal')
-    parser.add_argument('action', choices=('sign-in', 'direct-sign-in', 'status', 'refresh', 'disconnect', 'forget', 'read', 'cleanup', 'feedback', 'continue-conversation'))
+    parser.add_argument('action', choices=('sign-in', 'direct-sign-in', 'status', 'refresh', 'disconnect', 'forget', 'read', 'cleanup', 'feedback', 'continue-conversation', 'direct-conversation'))
     parser.add_argument('domain')
     parser.add_argument('--scope', action='append', default=[])
     parser.add_argument('--operation')
@@ -814,8 +819,10 @@ def main():
         parser.error('Use a private interactive terminal')
     try:
         asyncio.run(run(args.action, args.domain, args.scope, operation=args.operation, api_index=args.api_index, port=args.port, same_account=args.same_account, replace=args.replace, reference=args.reference, complete=args.complete))
+    except DirectConsoleError as exc:
+        parser.exit(1, f'{exc}\n')
     except Exception as exc:
         label = ('Feedback operation failed:' if args.action == 'feedback' else
-                 'Conversation continuation failed:' if args.action == 'continue-conversation' else 'Sign-in operation failed:')
+                 'Conversation continuation failed:' if args.action in ('continue-conversation', 'direct-conversation') else 'Sign-in operation failed:')
         print(label, exc.code if isinstance(exc, OAuthError) else 'configuration or state error')
         raise SystemExit(1)

@@ -1,5 +1,6 @@
 """Identity-bound, private continuation receipts for the operator console."""
 import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -10,9 +11,14 @@ import stat
 import time
 
 _TTL = 24 * 60 * 60
+_UNOBSERVED_EXPIRY = 253402300799.0
 _MAX = 128
 _LIMIT = 131072
 _REF = re.compile(r'[A-Za-z0-9_-]{32}\Z')
+
+
+class DirectConsoleError(ValueError):
+    """A local error that may be displayed to the operator."""
 
 
 def _binding(domain):
@@ -53,18 +59,79 @@ def _encode(value):
     return result
 
 
-def save(domain, checkpoint, authorization):
+def _insert(domain, value):
     binding = _binding(domain)
-    data = _encode({'checkpoint': checkpoint, 'authorization': authorization})
+    data = _encode(value)
     reference = secrets.token_urlsafe(24)
     now = time.time()
     with _database(domain) as db:
         with db:
-            db.execute('DELETE FROM receipts WHERE expires <= ?', (now,))
-            if db.execute('SELECT COUNT(*) FROM receipts').fetchone()[0] >= _MAX:
+            db.execute('BEGIN IMMEDIATE')
+            expired = db.execute('SELECT ref, data FROM receipts WHERE expires <= ?', (now,)).fetchall()
+            for old_ref, raw in expired:
+                try:
+                    old = json.loads(raw)
+                except (ValueError, TypeError):
+                    continue
+                if not isinstance(old, dict):
+                    continue
+                if old.get('kind') != 'direct':
+                    db.execute('DELETE FROM receipts WHERE ref = ? AND data = ?', (old_ref, raw))
+                elif (old.get('status') == 'pending' and old.get('intent') is None
+                      and old.get('child_id') is None and old.get('child_checkpoint') is None
+                      and old.get('parent_notification') == 'none' and type(old.get('revision')) is int):
+                    compact = _encode({**old, 'status': 'not_created', 'revision': old['revision'] + 1})
+                    db.execute('UPDATE receipts SET data = ?, expires = ? WHERE ref = ? AND data = ?', (compact, _UNOBSERVED_EXPIRY, old_ref, raw))
+                elif old.get('parent_observed') is True and old.get('status') in ('closed_confirmed', 'declined_not_created', 'not_created'):
+                    db.execute('DELETE FROM receipts WHERE ref = ? AND data = ?', (old_ref, raw))
+                elif old.get('status') in ('closed_confirmed', 'declined_not_created', 'not_created'):
+                    db.execute('UPDATE receipts SET expires = ? WHERE ref = ? AND data = ?', (_UNOBSERVED_EXPIRY, old_ref, raw))
+            direct = value.get('kind') == 'direct'
+            try:
+                count = db.execute("SELECT COUNT(*) FROM receipts WHERE CASE WHEN json_valid(data) THEN "
+                    "CASE WHEN json_extract(data, '$.kind') = 'direct' THEN "
+                    "CASE WHEN json_extract(data, '$.status') IN ('closed_confirmed','declined_not_created','not_created') THEN -1 ELSE 1 END "
+                    "ELSE 0 END ELSE 0 END = ?", (int(direct),)).fetchone()[0]
+            except sqlite3.OperationalError:
+                count = 0
+                for (raw,) in db.execute('SELECT data FROM receipts'):
+                    try:
+                        item = json.loads(raw)
+                    except (ValueError, TypeError):
+                        item = None
+                    is_direct = isinstance(item, dict) and item.get('kind') == 'direct'
+                    settled = is_direct and item.get('status') in ('closed_confirmed', 'declined_not_created', 'not_created')
+                    count += not settled and is_direct == direct
+            if count >= _MAX:
                 raise ValueError('Continuation receipt limit reached')
             db.execute('INSERT INTO receipts VALUES (?, ?, ?, ?)', (reference, binding, now + _TTL, data))
     return reference
+
+
+def save(domain, checkpoint, authorization):
+    return _insert(domain, {'checkpoint': checkpoint, 'authorization': authorization})
+
+
+def _signed_out_checkpoint(domain, checkpoint, *, allow_read_only=False):
+    keys = {'version', 'domain', 'client_id', 'issuer', 'endpoint', 'user_id', 'account_key', 'conversation_id', 'cursor', 'protocol_version'}
+    return (isinstance(checkpoint, dict) and set(checkpoint) == keys
+            and type(checkpoint.get('version')) is int and checkpoint['version'] in ((1, 2) if allow_read_only else (1,))
+            and checkpoint.get('domain') == domain and checkpoint.get('client_id') == os.environ.get('POPPY_CLIENT_ID')
+            and checkpoint.get('account_key') is None
+            and all(isinstance(checkpoint.get(k), str) and checkpoint[k] for k in ('issuer', 'endpoint', 'user_id', 'conversation_id', 'protocol_version'))
+            and (checkpoint.get('cursor') is None or isinstance(checkpoint['cursor'], str)))
+
+
+def save_direct(domain, parent_checkpoint, invitation):
+    if not _signed_out_checkpoint(domain, parent_checkpoint):
+        raise ValueError('A signed-out parent checkpoint is required')
+    if invitation is not None and (not isinstance(invitation, dict) or set(invitation) != {'id', 'reason'}
+                                   or not isinstance(invitation.get('id'), str) or not invitation['id']
+                                   or not isinstance(invitation.get('reason'), str)):
+        raise ValueError('Invalid delivered invitation')
+    return _insert(domain, {'kind': 'direct', 'revision': 0, 'parent_checkpoint': parent_checkpoint,
+                            'invitation': invitation, 'status': 'pending', 'intent': None,
+                            'child_id': None, 'child_checkpoint': None, 'parent_notification': 'none', 'parent_observed': False})
 
 
 class _Claim:
@@ -107,6 +174,167 @@ def claim(domain, ref):
     if row is None or len(row[0]) > _LIMIT:
         raise ValueError('Continuation receipt is invalid or expired')
     data = json.loads(row[0])
-    if not isinstance(data, dict):
-        raise ValueError('Invalid continuation data')
+    if not isinstance(data, dict) or data.get('kind') == 'direct':
+        raise ValueError('Invalid account continuation data')
     yield _Claim(domain, ref, binding, data)
+
+
+_DIRECT_TRANSITIONS = {
+    'pending': {'pending', 'opening', 'declined_not_created', 'not_created'},
+    'opening': {'opening', 'open', 'unknown', 'not_created', 'closed_confirmed', 'draining'},
+    'unknown': {'unknown', 'open', 'closed_confirmed'},
+    'open': {'open', 'closing', 'closed_confirmed', 'draining'},
+    'closing': {'closing', 'closed_confirmed', 'draining'},
+    'draining': {'draining', 'closed_confirmed'},
+    'closed_confirmed': {'closed_confirmed'},
+    'declined_not_created': {'declined_not_created'},
+    'not_created': {'not_created'},
+}
+
+
+def _direct_row(domain, ref, *, expired=False):
+    binding = _binding(domain)
+    if not isinstance(ref, str) or not _REF.fullmatch(ref):
+        raise ValueError('Invalid continuation reference')
+    with _database(domain) as db:
+        row = db.execute('SELECT data, expires FROM receipts WHERE ref = ? AND binding = ?', (ref, binding)).fetchone()
+    if row is None or len(row[0]) > _LIMIT:
+        raise ValueError('Direct receipt is invalid or expired')
+    data = json.loads(row[0])
+    if not isinstance(data, dict) or data.get('kind') != 'direct' or type(data.get('revision')) is not int:
+        raise ValueError('Invalid direct receipt')
+    if (not expired and row[1] <= time.time() and data.get('status') == 'pending'
+            and data.get('intent') is None and data.get('parent_notification') == 'none'):
+        raise ValueError('Direct receipt is invalid or expired')
+    return binding, row[0], row[1], data
+
+
+def get_direct(domain, ref):
+    return _direct_row(domain, ref)[3]
+
+
+class _DirectClaim:
+    def __init__(self, domain, ref, binding, raw, data):
+        self.domain, self.reference, self.binding, self._raw, self.data = domain, ref, binding, raw, data
+
+    def update(self, data):
+        if not isinstance(data, dict):
+            raise ValueError('Invalid direct update')
+        old = json.loads(self._raw)
+        if (set(data) - {'kind', 'revision', 'parent_checkpoint', 'invitation', 'status', 'intent', 'child_id', 'child_checkpoint', 'parent_notification', 'parent_observed', 'rejection'}
+                or any(data.get(k) != old.get(k) for k in ('kind', 'revision', 'parent_checkpoint', 'invitation'))
+                or data.get('status') not in _DIRECT_TRANSITIONS.get(old.get('status'), set())
+                or data.get('parent_notification') not in ('none', 'sending', 'sent')):
+            raise ValueError('Invalid direct transition')
+        status, previous = data.get('status'), old.get('status')
+        child = data.get('child_id')
+        intent = data.get('intent')
+        notification = data.get('parent_notification')
+        checkpoint = data.get('child_checkpoint')
+        if status == 'closed_confirmed' and isinstance(checkpoint, dict) and checkpoint.get('version') == 2:
+            data = {**data, 'child_checkpoint': None}
+            checkpoint = None
+        parent = data['parent_checkpoint']
+        if (not isinstance(data.get('parent_observed', False), bool)
+                or (old.get('parent_observed') is True and data.get('parent_observed') is not True)
+                or checkpoint is not None and (not _signed_out_checkpoint(self.domain, checkpoint, allow_read_only=status in ('closing', 'draining'))
+                    or checkpoint.get('conversation_id') != child
+                    or any(checkpoint.get(k) != parent.get(k) for k in ('issuer', 'endpoint', 'user_id', 'client_id', 'domain')))
+                or old.get('child_id') is not None and child != old['child_id']
+                or notification not in {'none': {'none', 'sending'}, 'sending': {'sending', 'sent'}, 'sent': {'sent'}}[old['parent_notification']]
+                or (intent is not None and (not isinstance(intent, dict) or set(intent) != {'operation', 'id'}
+                    or intent.get('operation') not in ('open', 'send', 'close', 'decline')
+                    or not isinstance(intent.get('id'), str) or not intent['id']))
+                or (status == 'opening' and (not isinstance(intent, dict) or intent.get('operation') != 'open'))
+                or (previous == 'opening' and status == 'opening' and intent != old.get('intent'))
+                or (status in ('open', 'draining') and (not isinstance(child, str) or not child or not isinstance(data.get('child_checkpoint'), dict)))
+                or (status in ('closing', 'closed_confirmed') and (not isinstance(child, str) or not child))
+                or (status in ('declined_not_created', 'not_created') and (child is not None or data.get('child_checkpoint') is not None or intent is not None))
+                or (previous == 'opening' and status == 'not_created' and (not isinstance(data.get('rejection'), str) or not data['rejection']))
+                or (status == 'declined_not_created' and data.get('invitation') is not None and notification != 'sent')):
+            raise ValueError('Invalid direct transition')
+        value = {**data, 'revision': old['revision'] + 1}
+        encoded = _encode(value)
+        with _database(self.domain) as db:
+            with db:
+                settled = status in ('closed_confirmed', 'declined_not_created', 'not_created') and previous != status
+                changed = db.execute('UPDATE receipts SET data = ?, expires = CASE WHEN ? THEN ? ELSE expires END WHERE ref = ? AND binding = ? AND data = ? AND (expires > ? OR ?)',
+                                     (encoded, settled, time.time() + _TTL if value.get('parent_observed') is True else _UNOBSERVED_EXPIRY, self.reference, self.binding, self._raw, time.time(), previous != 'pending')).rowcount
+                if changed != 1:
+                    raise ValueError('Direct receipt changed or expired')
+        self._raw, self.data = encoded, value
+
+
+@contextlib.contextmanager
+def claim_direct(domain, ref):
+    binding, raw, _, data = _direct_row(domain, ref)
+    yield _DirectClaim(domain, ref, binding, raw, data)
+
+
+def confirm_direct_closed(domain, ref, child_id):
+    with claim_direct(domain, ref) as receipt:
+        data = receipt.data
+        if (not isinstance(child_id, str) or not child_id or data.get('child_id') != child_id
+                or data.get('status') not in ('open', 'closing')):
+            raise ValueError('No matching open direct conversation')
+        receipt.update({**data, 'status': 'draining'})
+        return receipt.data
+
+
+def cancel_expired_direct(domain, ref):
+    binding, raw, expires, data = _direct_row(domain, ref, expired=True)
+    if (expires > time.time() or data.get('status') != 'pending' or data.get('intent') is not None
+            or data.get('child_id') is not None or data.get('child_checkpoint') is not None
+            or data.get('parent_notification') != 'none'):
+        raise ValueError('Expired direct receipt may not be safely cancelled')
+    updated = _encode({**data, 'status': 'not_created', 'revision': data['revision'] + 1})
+    with _database(domain) as db:
+        with db:
+            changed = db.execute('UPDATE receipts SET data = ?, expires = ? WHERE ref = ? AND binding = ? AND data = ? AND expires <= ?',
+                                 (updated, _UNOBSERVED_EXPIRY, ref, binding, raw, time.time())).rowcount
+            if changed != 1:
+                raise ValueError('Direct receipt changed')
+    return json.loads(updated)
+
+
+def retire_direct(domain, ref, parent_checkpoint):
+    for _ in range(4):
+        binding, raw, _, data = _direct_row(domain, ref)
+        status = data.get('status')
+        if status not in ('draining', 'closed_confirmed', 'declined_not_created', 'not_created') or data.get('parent_checkpoint') != parent_checkpoint:
+            raise ValueError('Direct receipt is not settled for this parent')
+        if status == 'draining':
+            try:
+                _DirectClaim(domain, ref, binding, raw, data).update({**data, 'parent_observed': True})
+                return
+            except ValueError as exc:
+                if str(exc) != 'Direct receipt changed or expired':
+                    raise
+                continue
+        with _database(domain) as db:
+            with db:
+                changed = db.execute('DELETE FROM receipts WHERE ref = ? AND binding = ? AND data = ?', (ref, binding, raw)).rowcount
+                if changed == 1:
+                    return
+    raise ValueError('Direct receipt changed')
+
+
+@contextlib.contextmanager
+def direct_terminal_lock(domain, ref):
+    """Hold a nonblocking per-reference terminal lock; gateway reads use CAS."""
+    _direct_row(domain, ref)
+    from .auth import _state
+    root, _ = _state(domain)
+    fd = os.open(root / '.direct-terminal.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise ValueError('Invalid direct terminal lock')
+        offset = int.from_bytes(hashlib.sha256(ref.encode()).digest()[:7], 'big')
+        try:
+            fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, offset)
+        except BlockingIOError as exc:
+            raise DirectConsoleError('This conversation is already open in another terminal') from exc
+        yield
+    finally:
+        os.close(fd)
