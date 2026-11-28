@@ -39,8 +39,8 @@ def test_signed_operation_preserves_session_and_binds_proofs(monkeypatch, kind):
     monkeypatch.setattr(session_module, '_assert_safe_url', safe)
     monkeypatch.setattr(session_module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
     doc = {'openapi': '3.1.0', 'servers': [{'url': 'https://example.com/service'}],
-           'components': {'securitySchemes': {'oauth': {'type': 'oauth2'}}},
-           'paths': {'/sites/{idOrSlug}/activity': {'parameters': [{'name': 'idOrSlug', 'in': 'path', 'required': True, 'schema': {'type': 'string'}}], 'get': {'operationId': 'activity', 'security': [{'oauth': ['sites:read']}]}}}}
+           'components': {'securitySchemes': {'oauth': {'type': 'oauth2'}, 'session': {'type': 'apiKey', 'in': 'header', 'name': 'Poppy-Session'}}},
+           'paths': {'/sites/{idOrSlug}/activity': {'parameters': [{'name': 'idOrSlug', 'in': 'path', 'required': True, 'schema': {'type': 'string'}}], 'get': {'operationId': 'activity', 'security': [{'oauth': ['sites:read'], 'session': []}]}}}}
     key = ec.generate_private_key(ec.SECP256R1())
     token = Tokens('access', kind, 'refresh', frozenset({'sites:read'}), key, issuer=company.identifier,
                    client_id='https://agent.example/client', resource='https://example.com/service', user_id='u')

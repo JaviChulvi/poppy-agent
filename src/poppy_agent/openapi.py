@@ -3,6 +3,7 @@ import json
 import math
 import re
 import httpx
+import jsonschema
 from urllib.parse import quote, urljoin, urlsplit
 
 from . import _authorize_url, _fetch, _safe_client
@@ -13,13 +14,57 @@ class OpenAPIError(ValueError):
     """The advertised operation is unavailable or outside the supported subset."""
 
 
-def _anonymous(security):
-    return security is None or security == [] or (isinstance(security, list) and all(isinstance(item, dict) and all(isinstance(k, str) and isinstance(v, list) and all(isinstance(scope, str) for scope in v) for k, v in item.items()) for item in security) and any(item == {} for item in security))
+def _security_options(document, security):
+    components = document.get("components", {})
+    schemes = components.get("securitySchemes", {}) if isinstance(components, dict) else {}
+    if not isinstance(schemes, dict):
+        schemes = {}
+    if security is None or security == []:
+        return [None]
+    if not isinstance(security, list):
+        return []
+    options = []
+    for option in security:
+        if not isinstance(option, dict):
+            continue
+        oauth = []
+        for name, scopes in option.items():
+            scheme = schemes.get(name)
+            if not isinstance(name, str) or not isinstance(scopes, list) or not all(isinstance(scope, str) for scope in scopes) or not isinstance(scheme, dict):
+                break
+            if scheme.get("type") == "apiKey" and scheme.get("in") == "header" and scheme.get("name") == "Poppy-Session" and not scopes:
+                continue
+            if scheme.get("type") == "oauth2" and not oauth:
+                oauth.append(scopes)
+                continue
+            break
+        else:
+            options.append(oauth[0] if oauth else None)
+    return options
 
 
-def _parameters(path, operation):
+def _parameters(document, path, operation):
     params = []
     for item in path.get("parameters", []) + operation.get("parameters", []):
+        if isinstance(item, dict) and set(item) == {"$ref"} and isinstance(item["$ref"], str):
+            match = re.fullmatch(r"#/components/parameters/([A-Za-z0-9_.-]+)", item["$ref"])
+            components = document.get("components", {})
+            definitions = components.get("parameters", {}) if isinstance(components, dict) else {}
+            item = definitions.get(match.group(1)) if match and isinstance(definitions, dict) else None
+            if not isinstance(item, dict) or item.get("in") != "header" or not isinstance(item.get("name"), str) or item["name"].lower() != "poppy-version":
+                raise OpenAPIError("Unsupported parameter reference")
+        if isinstance(item, dict) and item.get("in") == "header" and isinstance(item.get("name"), str) and item["name"].lower() == "poppy-version":
+            schema = item.get("schema")
+            if (not isinstance(schema, dict) or schema.get("type") != "string"
+                    or set(schema) - {"type", "pattern", "enum", "minLength", "maxLength", "description", "default", "example"}):
+                raise OpenAPIError("Unsupported Poppy-Version constraint")
+            try:
+                jsonschema.Draft202012Validator.check_schema(schema)
+                if not jsonschema.Draft202012Validator(schema).is_valid("1.0"):
+                    raise OpenAPIError("Unsupported Poppy-Version constraint")
+            except (jsonschema.exceptions.SchemaError, re.error):
+                raise OpenAPIError("Unsupported Poppy-Version constraint")
+            continue
         if not isinstance(item, dict) or "$ref" in item or item.get("in") not in ("path", "query"):
             raise OpenAPIError("Unsupported parameter")
         name, schema = item.get("name"), item.get("schema")
@@ -77,21 +122,6 @@ class ReadOnlyAPI:
         api = cls(None, document, url)
         result = {"anonymous_operations": [], "account_operations": [], "truncated": False}
         operations_by_id = api._operations()
-        components = document.get("components")
-        schemes = components.get("securitySchemes", {}) if isinstance(components, dict) else {}
-        if not isinstance(schemes, dict):
-            schemes = {}
-        def supported_alternative(option):
-            if not isinstance(option, dict):
-                return False
-            if not option:
-                return True
-            if len(option) != 1:
-                return False
-            name, scopes = next(iter(option.items()))
-            scheme = schemes.get(name)
-            return (isinstance(scheme, dict) and scheme.get("type") == "oauth2"
-                    and isinstance(scopes, list) and all(isinstance(scope, str) for scope in scopes))
 
         count = 0
         for key, operations in (("anonymous_operations", api.operations()), ("account_operations", api.account_operations())):
@@ -101,7 +131,7 @@ class ReadOnlyAPI:
                 spec = operations_by_id[operation["operation_id"]][2]
                 security = spec.get("security", document.get("security"))
                 operation["other_auth_options_present"] = (isinstance(security, list)
-                    and any(not supported_alternative(option) for option in security))
+                    and any(not _security_options(document, [option]) for option in security))
                 result[key].append(operation)
                 count += 1
                 if count > 100 or len(json.dumps(result, ensure_ascii=True)) > 24000:
@@ -143,10 +173,10 @@ class ReadOnlyAPI:
         result = []
         for name, (path, entry, operation) in self._operations().items():
             try:
-                if not _anonymous(operation.get("security", self.document.get("security"))):
+                if None not in _security_options(self.document, operation.get("security", self.document.get("security"))):
                     continue
                 self._server(entry, operation)
-                params = _parameters(entry, operation)
+                params = _parameters(self.document, entry, operation)
                 names = {p["name"] for p in params if p["in"] == "path"}
                 plain_path = re.sub(r"\{[A-Za-z0-9_.-]+\}", "x", path)
                 if "{" in plain_path or "}" in plain_path or set(re.findall(r"\{([^{}]+)\}", path)) != names or any(part in (".", "..") for part in path.split("/")) or path.startswith("//"):
@@ -159,22 +189,16 @@ class ReadOnlyAPI:
     def account_operations(self):
         """List supported OAuth GETs and their alternative required scope sets."""
         result = []
-        schemes = self.document.get('components', {}).get('securitySchemes', {})
-        if not isinstance(schemes, dict):
-            return result
         for name, (path, entry, spec) in self._operations().items():
             try:
                 security = spec.get('security', self.document.get('security'))
                 if not isinstance(security, list):
                     continue
-                options = [scopes for option in security if isinstance(option, dict) and len(option) == 1
-                           for key, scopes in option.items() if isinstance(scopes, list)
-                           and all(isinstance(scope, str) for scope in scopes)
-                           and isinstance(schemes.get(key), dict) and schemes[key].get('type') == 'oauth2']
+                options = [option for option in _security_options(self.document, security) if option is not None]
                 if not options:
                     continue
                 self._server(entry, spec)
-                params = _parameters(entry, spec)
+                params = _parameters(self.document, entry, spec)
                 names = {p['name'] for p in params if p['in'] == 'path'}
                 plain_path = re.sub(r'\{[A-Za-z0-9_.-]+\}', 'x', path)
                 if ('{' in plain_path or '}' in plain_path or set(re.findall(r'\{([^{}]+)\}', path)) != names
@@ -222,16 +246,12 @@ class ReadOnlyAPI:
             raise OpenAPIError("Unknown GET operation")
         path, entry, spec = operation
         security = spec.get("security", self.document.get("security"))
-        if tokens is None and not _anonymous(security):
+        if tokens is None and None not in _security_options(self.document, security):
             raise OpenAPIError("Operation requires authentication")
         if tokens is not None:
-            schemes = self.document.get('components', {}).get('securitySchemes', {})
-            if not isinstance(tokens, Tokens) or not isinstance(security, list) or not isinstance(schemes, dict):
+            if not isinstance(tokens, Tokens):
                 raise OpenAPIError('Unsupported account authorization')
-            options = [set(scopes) for option in security if isinstance(option, dict) and len(option) == 1
-                       for name, scopes in option.items() if isinstance(scopes, list)
-                       and all(isinstance(scope, str) for scope in scopes)
-                       and isinstance(schemes.get(name), dict) and schemes[name].get('type') == 'oauth2']
+            options = [set(option) for option in _security_options(self.document, security) if option is not None]
             if not options or not any(option <= tokens.scopes for option in options):
                 raise OpenAPIError('Account scope is insufficient or unsupported')
             if (tokens.issuer != self.session.company.identifier or tokens.client_id != self.session.client_id
@@ -242,7 +262,7 @@ class ReadOnlyAPI:
         values = {} if parameters is None else parameters
         if not isinstance(values, dict) or len(values) > 30:
             raise OpenAPIError("Invalid parameters")
-        definitions = _parameters(entry, spec)
+        definitions = _parameters(self.document, entry, spec)
         if set(values) - {p["name"] for p in definitions}:
             raise OpenAPIError("Unknown parameter")
         query = {}
