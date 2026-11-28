@@ -77,16 +77,18 @@ class _Delegation:
                           {"iss": client_id, "cnf": {"jwk": jwk}, "iat": now,
                            "exp": self.expires, "jti": secrets.token_urlsafe(24)}, key)
 
-    def session(self, client_id, issuer, sid, user_id, method, url):
+    def session(self, client_id, issuer, sid, user_id, method, url, access_token=None):
         if time.time() >= self.expires:
             raise ValueError("Session delegation expired")
         parts = urlsplit(url)
         target = urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+        claims = {"iss": client_id, "aud": issuer, "sid": sid, "sub": user_id,
+                  "htm": method, "htu": target, "iat": int(time.time()), "jti": secrets.token_urlsafe(24)}
+        if access_token is not None:
+            claims['ath'] = _b64(hashlib.sha256(access_token.encode()).digest())
         return _jwt({"typ": "poppy-session+jwt", "alg": "ES256", "kid": self.thumbprint,
                      "poppy_dlg": self.token},
-                    {"iss": client_id, "aud": issuer, "sid": sid, "sub": user_id,
-                     "htm": method, "htu": target, "iat": int(time.time()),
-                     "jti": secrets.token_urlsafe(24)}, self.key)
+                    claims, self.key)
 
 
 class OutcomeUnknown(Exception):

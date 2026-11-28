@@ -45,15 +45,23 @@ def _url(value):
 
 class Tokens:
     """Credentials for one user. Persist securely together with the DPoP key."""
-    def __init__(self, access_token, token_type, refresh_token, scopes, dpop_key, expires_in=None, grant_scopes=None, issuer=None, client_id=None, refresh_status="ready"):
+    def __init__(self, access_token, token_type, refresh_token, scopes, dpop_key, expires_in=None, grant_scopes=None, issuer=None, client_id=None, refresh_status="ready", resource=None, user_id=None):
         self.access_token, self.token_type, self.refresh_token = access_token, token_type, refresh_token
         self.scopes, self.dpop_key, self.expires_in = scopes, dpop_key, expires_in
         self.grant_scopes = grant_scopes if grant_scopes is not None else scopes
         self.issuer, self.client_id = issuer, client_id
+        self.resource = resource
+        self.user_id = user_id
         if refresh_status not in ("ready", "unknown", "replaced", "revoked"):
             raise ValueError("Invalid refresh status")
         self.refresh_status = refresh_status
         self._refresh_lock = asyncio.Lock()
+
+    def bind_user(self, user_id):
+        """Bind credentials to the host-verified pairwise user for this company."""
+        if not isinstance(user_id, str) or not user_id or (self.user_id is not None and self.user_id != user_id):
+            raise OAuthError('token_user_mismatch')
+        self.user_id = user_id
 
     def dpop(self, method, url, nonce=None):
         if self.dpop_key is None:
@@ -155,7 +163,7 @@ class _OAuthClient:
             return parsed
         raise OAuthError('request_failed')
 
-    def _tokens(self, data, requested, previous, key, grant_scopes=None):
+    def _tokens(self, data, requested, previous, key, grant_scopes=None, resource=None, user_id=None):
         access, kind, refresh = data.get('access_token'), data.get('token_type'), data.get('refresh_token', previous)
         if not isinstance(access, str) or not access or not isinstance(refresh, str) or not refresh or not isinstance(kind, str) or kind.lower() not in ('bearer', 'dpop') or (kind.lower() == 'dpop' and key is None):
             raise OAuthError('invalid_response')
@@ -169,7 +177,7 @@ class _OAuthClient:
         expiry = data.get('expires_in')
         if expiry is not None and (isinstance(expiry, bool) or not isinstance(expiry, int) or expiry < 0):
             raise OAuthError('invalid_response')
-        return Tokens(access, kind, refresh, granted, key, expiry, grant_scopes, self.company.identifier, self.client_id)
+        return Tokens(access, kind, refresh, granted, key, expiry, grant_scopes, self.company.identifier, self.client_id, resource=resource, user_id=user_id)
 
     async def refresh(self, tokens, *, scopes=None, resource=None):
         self._check_tokens(tokens)
@@ -188,7 +196,7 @@ class _OAuthClient:
             tokens.refresh_status = 'unknown'
             try:
                 data = await self._post(self.metadata['token_endpoint'], form, dpop_key=tokens.dpop_key)
-                refreshed = self._tokens(data, requested, tokens.refresh_token, tokens.dpop_key, tokens.grant_scopes)
+                refreshed = self._tokens(data, requested, tokens.refresh_token, tokens.dpop_key, tokens.grant_scopes, resource, tokens.user_id)
             except OAuthError as exc:
                 if exc.code in {'retry_later', 'invalid_grant', 'invalid_scope', 'invalid_client', 'unauthorized_client', 'invalid_target', 'use_dpop_nonce'}:
                     tokens.refresh_status = 'ready'
