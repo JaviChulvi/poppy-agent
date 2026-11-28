@@ -20,7 +20,7 @@ Async applications can `await discover_async(domain)`. Results contain the input
 
 Discovery returns `DiscoveryError` with `code="http_error"`, `status_code=429` and `retry_after` in seconds when metadata requests are rate-limited. A valid `Retry-After` prevents another request to that exact metadata URL in the same process until its deadline; other URLs are unaffected. The SDK does not sleep or retry automatically. Missing or malformed headers provide no usable deadline, and exceptionally large delays can produce `retry_after=None` and block until restart. Cooldowns are in memory, shared by sync and async calls, and lost on restart; hosts running multiple processes must coordinate them separately. Requests already in flight when a 429 arrives cannot be recalled.
 
-`await discover_ucp_async(domain)` discovers the company and, when it advertises version 1 of the UCP extension, fetches its UCP profile from the validated company host without following redirects. It accepts the same `authorize_url` and `user_agent` options as discovery. The returned profile is untrusted metadata, not a negotiated capability or proof that an endpoint works. The SDK does not yet call UCP Ask; protocol and schema negotiation and transport support remain to be implemented.
+`await discover_ucp_async(domain)` discovers the company and, when it advertises version 1 of the UCP extension, fetches its UCP profile from the validated company host without following redirects. It accepts the same `authorize_url` and `user_agent` options as discovery. The returned profile is untrusted metadata, not a negotiated capability or proof that an endpoint works. For a merchant question, use the signed-out Ask client described below.
 
 The SDK implements discovery of Poppy 1.0 and 0.4 and verifies issuer metadata before returning. It does not depend on another Poppy SDK; it uses HTTP and cryptography libraries. The HTTP transport currently pins httpx and httpcore to tested versions because public-address socket pinning uses an internal pool hook. It uses HTTPS, public-only DNS and pinned connections, bounded metadata responses and timeouts. Discovery checks identity and security-relevant fields but is not a complete conformance validator; for example, it accepts missing descriptive text. Metadata is untrusted and describes advertised capabilities; it does not establish a session, authorize account access or prove an interface works. Callers can pass `authorize_url=` (a synchronous callback returning exactly `True`) to approve each metadata URL before it is fetched, and `user_agent=` to identify requests. The callback runs on a worker thread outside the SDK network deadline so that policies can honor crawl delays. Callers must bound its runtime and secure any network requests it makes itself; a timed-out thread cannot be forcibly cancelled. Refusals raise `url_not_authorized`.
 
@@ -81,6 +81,7 @@ Use a Hermes version that supports the `hermes_agent.plugins` entry-point group.
 
 - `poppy_discover` reports advertised interface presence. It does not imply access or availability.
 - `poppy_search` uses `POPPY_SEARCH_URL`, set by the operator to an HTTPS origin (HTTP loopback is allowed for local development). Search results are untrusted, may be stale, and must be rediscovered before use. Search calls have a 10-second deadline; the network worker is terminated and reaped if it expires. No index is required for known-domain discovery.
+- `poppy_ask` sends a signed-out question to a company that offers UCP Ask. Configure the gateway identity, an Ask-capable platform profile and any approved cross-domain Ask destination. See the [Hermes integration guide](integrations/hermes/README.md).
 - `poppy_catalog` performs experimental signed-out Shopify catalog search at a known company, using the same operator identity and pairwise state as conversations. Set `POPPY_UCP_PROFILE_URL` to the public platform profile described below. For a cross-domain catalog endpoint, explicitly set `POPPY_CATALOG_DESTINATIONS` as comma-separated `company.example=endpoint.example` entries; conversation destination approvals do not grant catalog access. Results are untrusted. Oversized product lists return complete products that fit, with `products_truncated` set; other response fields are retained. Omitted products cannot be retrieved through this tool, and any upstream cursor does not retrieve them. If no complete product fits, the response is refused. This supports neither sign-in nor checkout.
 - `poppy_conversation` starts, sends, reads and closes signed-out sessions. Set `POPPY_SINGLE_USER=1` only for a gateway serving one user, and set `POPPY_CLIENT_ID`, `POPPY_KEY_PATH`, `POPPY_KEY_ID` and `POPPY_USER_ID` in the gateway's environment. The operator must publish matching valid client metadata and JWKS and protect the private PEM key. These values must not come from model input. Pairwise identifiers are stored in a private directory (`POPPY_STATE_DIR` or `~/.local/state/poppy-agent`); existing state files and directory must be owner-only and owned by the current user.
 
@@ -178,6 +179,34 @@ This implementation supports MCP Streamable HTTP revisions 2025-06-18, 2025-11-2
 
 
 For account access, the host first signs in, verifies and binds the pairwise user to `Tokens`, and obtains a token with the exact resource returned by `await client.account_resource()` and the exact approved scopes. The MCP resource metadata must identify that exact endpoint and the discovered company issuer. Cross-host metadata access also requires destination approval. Before connecting, call `await client.attach_account(tokens, required_scopes={"orders:read"}, authorize_account=callback)`. The callback receives `(http_method, endpoint, scopes)` for each authenticated lifecycle request and must return exactly `True`. Continue to approve each exact tool call separately with `authorize_tool`. `orders:read` is an example; request only scopes the host has approved for the task. The token is bound to the issuer, client, user and Poppy Session; changes require a new authorization. Close the MCP session before `await client.detach_account()`; `release_local()` drops local state if termination cannot be confirmed. A DPoP nonce challenge on a tool call is reported without automatically repeating the call; a valid server nonce is retained for a later host-approved request on the same account binding. Authenticated company data remains untrusted and should be shared only as authorized by the host.
+
+### Ask a merchant a question
+
+Use the first-party Python client when a company advertises the UCP `2026-08-25` Ask capability and its common MCP service. Supply your public Poppy client ID, signer, pairwise user ID and an operator-hosted UCP platform profile. The platform profile must advertise `dev.ucp.common.ask` and `dev.ucp.common` over MCP. For a company that delegates questions to another host, supply an `authorize_destination` callback that checks the company's approved destination.
+
+```python
+from poppy_agent.ask import ask_business
+
+identity = dict(
+    platform_profile_url="https://agent.example/ucp/ask.json",
+    client_id=client_id,
+    pairwise_user_id=pairwise_user_id,
+    signer=signer,
+)
+answer = await ask_business(
+    "shop.example", "Are discounted running shorts eligible for return in the US?",
+    **identity,
+)
+print(answer.answer)
+if answer.continuation is not None:
+    followup = await ask_business(
+        "shop.example", "Does the same policy apply to final-sale items?",
+        continuation=answer.continuation, **identity,
+    )
+    print(followup.answer)
+```
+
+`answer.answer` is the merchant's plain-text reply. Keep any accompanying messages and links with the answer so users can check qualifications. A merchant can answer a single question without issuing a continuation. Only send a follow-up in the same conversation when the SDK returns a continuation. Treat its contents as private. [UCP Ask specification](https://ucp.dev/2026-08-25/specification/common/ask/)
 
 ### Signed-out UCP catalog search
 
