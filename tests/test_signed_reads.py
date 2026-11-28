@@ -139,13 +139,14 @@ def test_resource_origin_slash_is_not_default(monkeypatch):
 
 
 @pytest.mark.parametrize(('status', 'error'), [(401, 'invalid_token'), (403, 'insufficient_scope')])
-def test_signed_read_empty_auth_challenge(monkeypatch, status, error):
+@pytest.mark.parametrize('body', [b'', b'<html>proxy error</html>'])
+def test_signed_read_empty_auth_challenge(monkeypatch, status, error, body):
     company = SimpleNamespace(protocol_version='1.0', organization={'domain': 'example.com'}, source_url='https://example.com/.well-known/poppy.json', identifier='issuer', document={'apis': []})
     async def discover(_): return company
     async def safe(_): pass
     async def fetch(*args, **kwargs): return None, None
     def handler(req):
-        return httpx.Response(status, headers={'www-authenticate': f'Bearer error="{error}", scope="sites:read"', 'set-cookie': 'secret=hidden'}, content=b'')
+        return httpx.Response(status, headers={'www-authenticate': f'Bearer error="{error}", scope="sites:read"', 'set-cookie': 'secret=hidden'}, content=body)
     monkeypatch.setattr(module, '_fetch', fetch)
     monkeypatch.setattr(session_module, 'discover_async', discover)
     monkeypatch.setattr(session_module, '_assert_safe_url', safe)

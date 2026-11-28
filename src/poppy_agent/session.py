@@ -219,6 +219,8 @@ class SignedOutSession:
                 try:
                     data = json.loads(content)
                 except (ValueError, UnicodeDecodeError) as exc:
+                    if tokens and response.status_code in (401, 403):
+                        return SessionResponse(response.status_code, None, None, error, required_scope, metadata_url)
                     raise ProtocolError('Invalid JSON response', status_code=response.status_code) from exc
                 return SessionResponse(response.status_code, data, None if tokens else dict(response.headers), error, required_scope, metadata_url)
         try:
