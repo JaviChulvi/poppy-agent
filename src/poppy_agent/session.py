@@ -276,7 +276,7 @@ class SignedOutSession:
             except (httpx.HTTPError, asyncio.TimeoutError) as exc:
                 raise ProtocolError('Page request failed', code='page_request_failed') from exc
 
-    async def _request(self, method, url, *, params=None, authorize_url=None, coverage=False, recover=True, mcp_body=None, mcp_headers=None, mcp_cleanup=False, mcp_on_headers=None, tokens=None, capture_challenge=False, validate_binding=None):
+    async def _request(self, method, url, *, params=None, authorize_url=None, coverage=False, recover=True, mcp_body=None, mcp_headers=None, mcp_cleanup=False, mcp_on_headers=None, tokens=None, capture_challenge=False, validate_binding=None, account_preflight=None, dpop_nonce=None, on_dpop_nonce=None):
         if (method != 'GET' and not (method == 'POST' and mcp_body is not None) and not (method == 'DELETE' and mcp_cleanup)) or authorize_url is None:
             raise ValueError('An explicitly authorized GET is required')
         try:
@@ -289,7 +289,7 @@ class SignedOutSession:
             if not coverage and self._coverage_sid != self.sid:
                 raise ProtocolError('Task coverage must be checked for this session', code='coverage_required')
             try:
-                return await self._request_locked(method, url, authorize_url, recover, mcp_body, mcp_headers, mcp_cleanup, mcp_on_headers, tokens, capture_challenge=capture_challenge, validate_binding=validate_binding)
+                return await self._request_locked(method, url, authorize_url, recover, mcp_body, mcp_headers, mcp_cleanup, mcp_on_headers, tokens, capture_challenge=capture_challenge, validate_binding=validate_binding, account_preflight=account_preflight, dpop_nonce=dpop_nonce, on_dpop_nonce=on_dpop_nonce)
             except _AddressLookupFailed as exc:
                 if not coverage:
                     raise
@@ -301,7 +301,7 @@ class SignedOutSession:
                     raise ProtocolError('Task coverage unavailable', code='coverage_unavailable') from exc
                 raise
 
-    async def _request_locked(self, method, url, authorize_url, recover, mcp_body=None, mcp_headers=None, mcp_cleanup=False, mcp_on_headers=None, tokens=None, *, body=None, capture_challenge=False, validate_binding=None):
+    async def _request_locked(self, method, url, authorize_url, recover, mcp_body=None, mcp_headers=None, mcp_cleanup=False, mcp_on_headers=None, tokens=None, *, body=None, capture_challenge=False, validate_binding=None, account_preflight=None, dpop_nonce=None, on_dpop_nonce=None):
         await _assert_safe_url(url)
         await _authorize_url(url, authorize_url)
         host = urlsplit(url).hostname.lower().rstrip('.')
@@ -316,6 +316,8 @@ class SignedOutSession:
             raise RetryLater(float('inf') if remaining is None else remaining)
         if time.time() >= self.delegation.expires - 30:
             self.delegation = self.signer.delegate(self.client_id)
+        if account_preflight is not None:
+            await account_preflight()
         if validate_binding is not None:
             validate_binding()
         headers = {'Accept-Encoding': 'identity', 'Poppy-Version': '1.0',
@@ -327,7 +329,7 @@ class SignedOutSession:
         if tokens:
             headers['Authorization'] = tokens.token_type + ' ' + tokens.access_token
             if tokens.token_type.lower() == 'dpop':
-                headers['DPoP'] = tokens.dpop(method, url)
+                headers['DPoP'] = tokens.dpop(method, url, dpop_nonce)
         response_started = False
         async def fetch():
             nonlocal response_started
@@ -336,11 +338,13 @@ class SignedOutSession:
             async with self.http.stream(method, url, headers=headers, json=body if body is not None else mcp_body,
                                         follow_redirects=False, timeout=20) as response:
                 response_started = True
-                if (tokens and tokens.token_type.lower() == 'dpop' and response.status_code == 401
-                        and 'use_dpop_nonce' in response.headers.get('www-authenticate', '').lower()):
+                if tokens and tokens.token_type.lower() == 'dpop':
                     nonce = response.headers.get('dpop-nonce', '')
-                    if nonce and len(nonce) <= 1024:
-                        return nonce
+                    if re.fullmatch(r'[\x21-\x7e]{1,1024}', nonce):
+                        if on_dpop_nonce is not None:
+                            on_dpop_nonce(nonce)
+                        if response.status_code == 401 and 'use_dpop_nonce' in response.headers.get('www-authenticate', '').lower():
+                            return nonce
                 if mcp_on_headers is not None and response.status_code == 200:
                     mcp_on_headers(response.headers)
                 if response.status_code == 429:
@@ -405,7 +409,7 @@ class SignedOutSession:
                             except (ValueError, UnicodeDecodeError) as exc:
                                 raise ProtocolError('Invalid MCP event') from exc
                             if isinstance(message, dict) and message.get('id') == mcp_body.get('id') and ('result' in message or 'error' in message):
-                                return SessionResponse(response.status_code, message, dict(response.headers))
+                                return SessionResponse(response.status_code, message, None if tokens else dict(response.headers))
                     if start:
                         del content[:start]
                         scan -= start
@@ -416,9 +420,9 @@ class SignedOutSession:
                 if body is not None and response.status_code == 204 and method == 'POST':
                     return SessionResponse(response.status_code, None)
                 if mcp_cleanup and response.status_code in (200, 204, 405):
-                    return SessionResponse(response.status_code, None, dict(response.headers))
+                    return SessionResponse(response.status_code, None, None if tokens else dict(response.headers))
                 if response.status_code == 202 and mcp_body is not None and 'id' not in mcp_body:
-                    return SessionResponse(response.status_code, None, dict(response.headers))
+                    return SessionResponse(response.status_code, None, None if tokens else dict(response.headers))
                 if capture_challenge and response.status_code in (401, 403):
                     return SessionResponse(response.status_code, None, dict(response.headers))
                 error = required_scope = metadata_url = None
@@ -450,6 +454,10 @@ class SignedOutSession:
         try:
             result = await asyncio.wait_for(fetch(), timeout=20)
             if isinstance(result, str):
+                if mcp_body is not None and mcp_body.get('method') == 'tools/call':
+                    raise ProtocolError('DPoP nonce required; tool call was not retried', status_code=401, code='invalid_token')
+                if account_preflight is not None:
+                    await account_preflight()
                 if validate_binding is not None:
                     validate_binding()
                 headers['DPoP'] = tokens.dpop(method, url, result)

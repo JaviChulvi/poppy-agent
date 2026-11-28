@@ -444,6 +444,98 @@ async def run(action, domain, scopes, *, operation=None, api_index=0, port=None,
                 if association_failed:
                     status = 'Previous credential cleanup remains pending; run cleanup.' if cleanup_failed else 'No credential cleanup remains pending.'
                     raise DirectConsoleError('The new grant was saved, but no continuation receipt was authorized. ' + status + ' Obtain a fresh continuation if possible.')
+            elif action == 'mcp-read':
+                from poppy_agent.mcp import MCPClient
+                from .mcp import _bound_tools
+                required = _scopes(scopes)
+                if not required:
+                    raise ValueError('Explicit scopes are required')
+                token = _unpack(stored)
+                if (stored.get('refresh_status') != 'ready' or not required <= token.grant_scopes
+                        or stored.get('domain', '').lower().rstrip('.') != domain.lower().rstrip('.')
+                        or token.client_id != client_id or token.user_id != await pairwise_user_id(company.identifier)):
+                    raise ValueError('A matching ready grant covering these scopes is required')
+                if isinstance(api_index, bool) or not isinstance(api_index, int) or not 0 <= api_index < 20:
+                    raise ValueError('Invalid MCP API index')
+                _, _, pairwise, api_authorize = _identity(domain, destinations_env='POPPY_API_DESTINATIONS')
+                async with SignedOutSession(domain, client_id=client_id, pairwise_user_id=pairwise,
+                                            signer=signer, authorize_destination=api_authorize) as session:
+                    if session.company.identifier != stored['issuer']:
+                        raise ValueError('Company issuer changed')
+                    coverage = await session.task_coverage()
+                    apis = [a for a in session.company.document.get('apis', []) if isinstance(a, dict) and a.get('type') == 'mcp']
+                    if api_index >= len(apis):
+                        raise ValueError('MCP API not advertised')
+                    endpoint = apis[api_index]['url']
+                    allowed = [name for name in _bound_tools(session.domain, endpoint) if isinstance(name, str) and name]
+                    print('Locally allowed tools:', json.dumps(allowed, ensure_ascii=True))
+                    if not allowed:
+                        print('No tools are locally bound to this endpoint; no account token was refreshed.')
+                        return
+                    selected_tool = input('Exact locally bound tool name (empty to stop): ')
+                    if not selected_tool:
+                        return
+                    if selected_tool not in allowed:
+                        raise ValueError('Tool is not locally bound')
+                    def approve_tool(url, name, arguments):
+                        if url != endpoint or name != selected_tool or name not in _bound_tools(session.domain, url):
+                            return False
+                        print('Exact tool call:', json.dumps({'endpoint': url, 'tool': name, 'arguments': arguments}, ensure_ascii=True))
+                        return input('Send this read-only tool call? Type SEND: ') == 'SEND'
+                    mcp = MCPClient(session, endpoint, authorize_tool=approve_tool)
+                    resource = await mcp.account_resource()
+                    print('Review company, task coverage, endpoint, resource and scopes:', json.dumps(
+                        {'company': company.organization, 'coverage': coverage, 'endpoint': endpoint,
+                         'resource': resource, 'scopes': sorted(required)}, ensure_ascii=True))
+                    if input('Approve token refresh and this account-bound MCP session (connect, list, selected call after separate approval, and terminate) for this endpoint and scopes? Type READ: ') != 'READ':
+                        print('Read cancelled')
+                        return
+                    token.bind_user(session.user_id)
+                    stored['refresh_status'] = 'unknown'
+                    _write(root, path, stored)
+                    refreshed = False
+                    issued_at = time.time()
+                    try:
+                        token = await flow.refresh(token, scopes=sorted(required), resource=resource)
+                        refreshed = True
+                    finally:
+                        saved = _pack(token, domain, issued_at=issued_at if refreshed else None)
+                        if not refreshed:
+                            saved['access_expires_at'] = stored.get('access_expires_at')
+                        _write(root, path, _keep_cleanup(saved, stored))
+                    if token.scopes != required:
+                        raise ValueError('Refreshed token scopes changed; no account request was sent')
+                    def approve_account(method, url, approved_scopes):
+                        return method in ('POST', 'DELETE') and url == endpoint and approved_scopes == required
+                    await mcp.attach_account(token, required_scopes=required, authorize_account=approve_account)
+                    try:
+                        await mcp.connect()
+                        cursor = None
+                        seen_cursors = set()
+                        selected = None
+                        for _ in range(10):
+                            page = await mcp.list_tools(cursor=cursor)
+                            selected = next((tool for tool in page['tools'] if tool['name'] == selected_tool), None)
+                            if selected:
+                                break
+                            cursor = page.get('next_cursor')
+                            if not cursor:
+                                break
+                            if cursor in seen_cursors:
+                                raise ValueError('MCP tool pagination repeated a cursor')
+                            seen_cursors.add(cursor)
+                        if selected is None:
+                            raise ValueError('Locally bound tool not found in the first 10 pages')
+                        print('Selected MCP tool:', json.dumps(selected, ensure_ascii=True))
+                        arguments = json.loads(input('Tool arguments as a JSON object: '))
+                        result = await mcp.call_tool(selected_tool, arguments)
+                        print('MCP result:', json.dumps(result, ensure_ascii=True))
+                    finally:
+                        try:
+                            await mcp.close()
+                        finally:
+                            await mcp.release_local()
+                            await mcp.detach_account()
             elif action == 'read':
                 _, _, pairwise, api_authorize = _identity(domain, destinations_env='POPPY_API_DESTINATIONS')
                 async with SignedOutSession(domain, client_id=client_id, pairwise_user_id=pairwise,
@@ -974,7 +1066,7 @@ def _show_feedback_alternative(result):
 
 def main():
     parser = argparse.ArgumentParser(description='Manage Poppy sign-in from a private operator terminal')
-    parser.add_argument('action', choices=('sign-in', 'direct-sign-in', 'status', 'refresh', 'disconnect', 'forget', 'read', 'cleanup', 'feedback', 'continue-conversation', 'direct-conversation'))
+    parser.add_argument('action', choices=('sign-in', 'direct-sign-in', 'status', 'refresh', 'disconnect', 'forget', 'read', 'mcp-read', 'cleanup', 'feedback', 'continue-conversation', 'direct-conversation'))
     parser.add_argument('domain')
     parser.add_argument('--scope', action='append', default=[])
     parser.add_argument('--operation')
