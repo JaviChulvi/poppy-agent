@@ -891,3 +891,232 @@ def test_continuation_guidance_uses_verified_grants(capsys, grants, disabled, ex
     assert expected in output and absent not in output
     if not disabled and grants:
         assert '--replace --scope orders:read' in output
+
+
+@pytest.mark.parametrize('state', ['unbound', 'not_ready', 'pending', 'closed'])
+def test_private_follow_up_requires_prior_completed_bound_read(monkeypatch, tmp_path, state):
+    from contextlib import contextmanager
+    import poppy_hermes.continuation as receipts
+    import poppy_agent.conversation as sdk
+
+    monkeypatch.setenv('POPPY_STATE_DIR', str(tmp_path))
+    monkeypatch.setenv('POPPY_USER_ID', 'user')
+    monkeypatch.setenv('POPPY_CLIENT_ID', 'client')
+    monkeypatch.setattr(auth, '_identity', lambda *a, **kw: ('client', None, None, None))
+    receipt = SimpleNamespace(data={'checkpoint': {'account_key': None}, 'authorization': {
+        'scope': 'orders:read', 'task': 'find order', 'event_id': 'event', 'error': 'insufficient_scope'}})
+    if state != 'unbound': receipt.data['checkpoint']['account_key'] = 'bound'
+    if state != 'not_ready': receipt.data['follow_up_ready'] = True
+    if state == 'pending': receipt.data['follow_up_pending'] = {'id': 'previous'}
+    if state == 'closed': receipt.data['closed_observed'] = True
+    receipt.update = lambda value: pytest.fail('unavailable continuation must not change')
+    receipt.consume = lambda: pytest.fail('unbound continuation must not be consumed')
+    @contextmanager
+    def claim(*args):
+        yield receipt
+    monkeypatch.setattr(receipts, 'claim', claim)
+    class Conversation:
+        def __init__(self, *args, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): pass
+        def resume_checkpoint(self, checkpoint): pass
+        async def task_coverage(self): return {}
+        async def account_resource(self): return 'https://example.com/conversations'
+        endpoint = 'https://example.com/conversations'
+        conversation_id = 'cid'
+        company = SimpleNamespace(organization={'domain': 'example.com'}, document={})
+    monkeypatch.setattr(sdk, 'SignedOutConversation', Conversation)
+    monkeypatch.setattr('builtins.input', lambda _: pytest.fail('must not ask for a draft'))
+    with pytest.raises(ValueError):
+        asyncio.run(auth.run('continue-conversation', 'example.com', [], reference='reference', send_follow_up=True))
+
+
+@pytest.mark.parametrize('mode', ['success', 'decline', 'uncertain', 'original', 'rejected'])
+def test_private_follow_up_reviews_and_pins_exact_agent_request(monkeypatch, tmp_path, capsys, mode):
+    from contextlib import contextmanager
+    from copy import deepcopy
+    import io
+    import sys
+    import poppy_agent.conversation as sdk
+    import poppy_hermes.continuation as receipts
+
+    monkeypatch.setattr(sys, 'stdin', io.StringIO('find order\n' if mode == 'original' else 'Please check the order again.\nThank you.\n'))
+    monkeypatch.setenv('POPPY_STATE_DIR', str(tmp_path))
+    monkeypatch.setenv('POPPY_USER_ID', 'user')
+    monkeypatch.setenv('POPPY_CLIENT_ID', 'client')
+    monkeypatch.setattr(os, 'isatty', lambda _: True)
+    monkeypatch.setattr(auth, '_identity', lambda *a, **kw: ('client', None, None, None))
+    receipt = SimpleNamespace(data={'checkpoint': {'account_key': 'bound', 'cursor': 'cur'},
+        'follow_up_ready': True, 'authorization': {'scope': 'orders:read', 'task': 'find order',
+        'event_id': 'event', 'error': 'insufficient_scope'}})
+    updates, sent = [], []
+    def update(value):
+        receipt.data = deepcopy(value)
+        updates.append(deepcopy(value))
+    receipt.update = update
+    receipt.consume = lambda: pytest.fail('open conversation must remain available')
+    @contextmanager
+    def claim(*args): yield receipt
+    monkeypatch.setattr(receipts, 'claim', claim)
+    class Conversation:
+        endpoint, conversation_id, sid, cursor = 'https://example.com/conversations', 'cid', 'sid', 'cur'
+        issuer, user_id = 'issuer', 'pairwise'
+        company = SimpleNamespace(organization={'domain': 'example.com', 'name': 'Example'},
+                                  identifier='issuer', protocol_version='1.0', document={}, issuer_metadata={})
+        def __init__(self, *args, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): pass
+        def resume_checkpoint(self, checkpoint): pass
+        async def task_coverage(self): return {'excluded_tasks': []}
+        async def account_resource(self): return self.endpoint
+        def approve_task_coverage(self, callback, *, task): assert callback({})
+        async def attach_account(self, token, *, account_key, required_scopes, authorize_account):
+            assert account_key == 'bound' and required_scopes == {'orders:read'}
+            self.authorize = authorize_account
+        async def send(self, text, *, wait=10, message_id=None):
+            assert text == 'Please check the order again.\nThank you.\n' and wait == 10 and message_id
+            body = {'id': message_id, 'message': {'author': {'type': 'agent'}, 'text': text, 'as_of_cursor': 'cur'}}
+            url = self.endpoint + '/cid/messages?wait=10&cursor=cur'
+            assert self.authorize('POST', url, body)
+            assert not self.authorize('GET', url, body)
+            assert not self.authorize('POST', url, {**body, 'id': 'other'})
+            assert not self.authorize('POST', url + '&extra=1', body)
+            assert not self.authorize('POST', url.replace('example.com', 'other.example'), body)
+            self.sid = 'other'
+            assert not self.authorize('POST', url, body)
+            self.sid = 'sid'
+            assert receipt.data.get('follow_up_pending')
+            sent.append(body)
+            if mode == 'uncertain': raise sdk.OutcomeUnknown(message_id)
+            if mode == 'rejected': raise sdk.ProtocolError('closed', status_code=409, code='conversation_closed')
+            return SimpleNamespace(working=False, has_more=False, closed=False, events=[],
+                                   model_dump=lambda **kw: {'events': [], 'working': False})
+        def acknowledge_events(self): pass
+        def export_checkpoint(self): return {'account_key': 'bound', 'cursor': 'next'}
+    monkeypatch.setattr(sdk, 'SignedOutConversation', Conversation)
+    class Flow:
+        def __init__(self, *args, **kwargs): pass
+        async def refresh(self, token, *, scopes, resource):
+            return Tokens('private-access', 'Bearer', 'private-refresh', frozenset(scopes), None,
+                          issuer='issuer', client_id='client', user_id='pairwise', resource=resource)
+        async def aclose(self): pass
+    monkeypatch.setattr(auth, 'DeviceSignIn', Flow)
+    root, path = auth._state('example.com')
+    token = Tokens('old-access', 'Bearer', 'old-refresh', frozenset({'orders:read'}), None,
+                   issuer='issuer', client_id='client', user_id='pairwise')
+    stored = auth._pack(token, 'example.com')
+    stored['grant_instance'] = 'bound'
+    auth._write(root, path, stored)
+    def answer(prompt):
+        return ('NO' if mode == 'decline' else 'SEND') if 'SEND' in prompt else ('find order' if mode == 'original' else 'Please check the order again.')
+    monkeypatch.setattr('builtins.input', answer)
+    if mode == 'original':
+        with pytest.raises(ValueError, match='Invalid follow-up'):
+            asyncio.run(auth.run('continue-conversation', 'example.com', [], reference='reference', send_follow_up=True))
+    elif mode == 'rejected':
+        with pytest.raises(sdk.ProtocolError):
+            asyncio.run(auth.run('continue-conversation', 'example.com', [], reference='reference', send_follow_up=True))
+    elif mode == 'uncertain':
+        with pytest.raises(sdk.OutcomeUnknown):
+            asyncio.run(auth.run('continue-conversation', 'example.com', [], reference='reference', send_follow_up=True))
+    else:
+        asyncio.run(auth.run('continue-conversation', 'example.com', [], reference='reference', send_follow_up=True))
+    if mode in ('decline', 'original'):
+        assert not sent and not updates
+    else:
+        assert len(sent) == 1
+        if mode == 'uncertain':
+            assert receipt.data.get('follow_up_pending')
+            with pytest.raises(ValueError):
+                asyncio.run(auth.run('continue-conversation', 'example.com', [], reference='reference', send_follow_up=True))
+            assert len(sent) == 1
+        elif mode == 'rejected':
+            assert not receipt.data.get('follow_up_pending') and not receipt.data['follow_up_ready']
+        else: assert not receipt.data.get('follow_up_pending') and receipt.data['checkpoint']['cursor'] == 'next'
+    output = capsys.readouterr().out
+    assert 'private-access' not in output and 'private-refresh' not in output
+
+
+@pytest.mark.parametrize('partial', ['has_more', 'working'])
+def test_private_read_drains_closed_conversation_before_consuming_reference(monkeypatch, tmp_path, partial):
+    run, receipt, consumed = _private_read_fixture(monkeypatch, tmp_path, [
+        {'closed': True, 'has_more': partial == 'has_more', 'working': partial == 'working', 'events': []},
+        {'closed': True, 'has_more': False, 'working': False, 'events': []},
+    ])
+    run()
+    assert not consumed and receipt.data['closed_observed'] and not receipt.data['follow_up_ready']
+    run()
+    assert consumed == [True] and not receipt.data['follow_up_ready']
+
+
+@pytest.mark.parametrize('event,confirmed', [
+    ({'type': 'message', 'message': {'id': 'msg', 'role': 'user', 'author': {'type': 'agent'}}}, True),
+    ({'type': 'message', 'message': {'id': 'other', 'role': 'user', 'author': {'type': 'agent'}}}, False),
+    ({'type': 'message', 'message': {'id': 'msg', 'role': 'assistant', 'author': {'type': 'agent'}}}, False),
+    ({'type': 'message', 'message': {'id': 'msg', 'role': 'user', 'author': {'type': 'human'}}}, False),
+])
+def test_private_read_reconciles_only_matching_agent_message(monkeypatch, tmp_path, event, confirmed):
+    run, receipt, consumed = _private_read_fixture(monkeypatch, tmp_path, [
+        {'closed': False, 'has_more': False, 'working': False, 'events': [event]},
+    ])
+    receipt.data['follow_up_pending'] = {'id': 'msg'}
+    run()
+    assert ('follow_up_pending' not in receipt.data) is confirmed
+    assert not consumed
+
+
+def _private_read_fixture(monkeypatch, tmp_path, pages):
+    from contextlib import contextmanager
+    from copy import deepcopy
+    import poppy_agent.conversation as sdk
+    import poppy_hermes.continuation as receipts
+
+    monkeypatch.setenv('POPPY_STATE_DIR', str(tmp_path))
+    monkeypatch.setenv('POPPY_USER_ID', 'user')
+    monkeypatch.setenv('POPPY_CLIENT_ID', 'client')
+    monkeypatch.setattr(auth, '_identity', lambda *a, **kw: ('client', None, None, None))
+    receipt = SimpleNamespace(data={'checkpoint': {'account_key': 'bound', 'cursor': 'cur'},
+        'authorization': {'scope': 'orders:read', 'task': 'find order', 'event_id': 'event',
+                          'error': 'insufficient_scope'}})
+    consumed = []
+    receipt.update = lambda data: setattr(receipt, 'data', deepcopy(data))
+    receipt.consume = lambda: consumed.append(True)
+    @contextmanager
+    def claim(*args): yield receipt
+    monkeypatch.setattr(receipts, 'claim', claim)
+    class Conversation:
+        endpoint, conversation_id, sid, cursor = 'https://example.com/conversations', 'cid', 'sid', 'cur'
+        issuer, user_id = 'issuer', 'pairwise'
+        company = SimpleNamespace(organization={'domain': 'example.com'}, document={})
+        def __init__(self, *args, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): pass
+        def resume_checkpoint(self, checkpoint): self.cursor = checkpoint['cursor']
+        async def task_coverage(self): return {}
+        async def account_resource(self): return self.endpoint
+        def approve_task_coverage(self, callback, *, task): assert callback({})
+        async def attach_account(self, token, *, account_key, required_scopes, authorize_account):
+            assert authorize_account('GET', self.endpoint + '/cid/events?wait=10&cursor=' + self.cursor, None)
+        async def read_events(self, **kwargs):
+            assert kwargs == {'wait': 10, 'allow_cursor_replay': False}
+            page = pages.pop(0)
+            self.cursor += 'x'
+            return SimpleNamespace(**page, model_dump=lambda **kwargs: page)
+        def acknowledge_events(self): pass
+        def export_checkpoint(self): return {'account_key': 'bound', 'cursor': self.cursor}
+    monkeypatch.setattr(sdk, 'SignedOutConversation', Conversation)
+    class Flow:
+        def __init__(self, *args, **kwargs): pass
+        async def refresh(self, token, *, scopes, resource):
+            return Tokens('access', 'Bearer', 'refresh', frozenset(scopes), None,
+                          issuer='issuer', client_id='client', user_id='pairwise', resource=resource)
+        async def aclose(self): pass
+    monkeypatch.setattr(auth, 'DeviceSignIn', Flow)
+    root, path = auth._state('example.com')
+    token = Tokens('access', 'Bearer', 'refresh', frozenset({'orders:read'}), None,
+                   issuer='issuer', client_id='client', user_id='pairwise')
+    stored = auth._pack(token, 'example.com')
+    stored['grant_instance'] = 'bound'
+    auth._write(root, path, stored)
+    monkeypatch.setattr('builtins.input', lambda _: 'READ')
+    return lambda: asyncio.run(auth.run('continue-conversation', 'example.com', [], reference='reference')), receipt, consumed

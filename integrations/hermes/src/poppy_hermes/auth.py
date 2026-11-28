@@ -255,7 +255,9 @@ async def _disconnect_selected(root, domains):
             await flow.aclose()
 
 
-async def run(action, domain, scopes, *, operation=None, api_index=0, port=None, same_account=(), replace=False, reference=None, complete=False):
+async def run(action, domain, scopes, *, operation=None, api_index=0, port=None, same_account=(), replace=False, reference=None, complete=False, send_follow_up=False):
+    if send_follow_up and (action != 'continue-conversation' or complete):
+        raise ValueError('Follow-up requires a conversation continuation')
     if replace and (action not in ('sign-in', 'direct-sign-in') or same_account):
         raise ValueError('Replacement requires a sign-in action')
     if replace:
@@ -273,7 +275,7 @@ async def run(action, domain, scopes, *, operation=None, api_index=0, port=None,
         await run_direct(domain, reference)
         return
     if action == 'continue-conversation':
-        await _continue_conversation(root, path, domain, reference, complete)
+        await _continue_conversation(root, path, domain, reference, complete, send_follow_up)
         return
     if action == 'feedback':
         await _feedback(root, domain)
@@ -500,19 +502,19 @@ def _show_sign_in_guidance(company, domain, scopes, *, replace=False):
     return shown
 
 
-async def _continue_conversation(root, path, domain, reference, complete):
+async def _continue_conversation(root, path, domain, reference, complete, send_follow_up=False):
     lock_fd = os.open(root / '.oauth.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         info = os.fstat(lock_fd)
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
             raise ValueError('Credential lock is not private')
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        await _continue_locked(root, path, domain, reference, complete, lock_fd)
+        await _continue_locked(root, path, domain, reference, complete, lock_fd, send_follow_up)
     finally:
         os.close(lock_fd)
 
 
-async def _continue_locked(root, path, domain, reference, complete, lock_fd):
+async def _continue_locked(root, path, domain, reference, complete, lock_fd, send_follow_up=False):
     from poppy_agent.conversation import ProtocolError, SignedOutConversation
     from .continuation import claim
 
@@ -534,6 +536,13 @@ async def _continue_locked(root, path, domain, reference, complete, lock_fd):
                 print('Local reference deleted; the company conversation was not closed.')
             return
         data = receipt.data
+        if send_follow_up and data.get('follow_up_pending'):
+            raise DirectConsoleError('A previous follow-up is unresolved. Do not resend; continue with a private read to check for its message.')
+        if send_follow_up and (not data.get('follow_up_ready') or data.get('closed_observed')
+                               or not data['checkpoint'].get('account_key')):
+            raise DirectConsoleError('Follow-up requires a completed, open account read. Continue with a private read first.')
+        if send_follow_up and (not os.isatty(0) or not os.isatty(1)):
+            raise ValueError('Follow-up requires a private interactive terminal')
         authorization = data['authorization']
         required = _scopes(authorization['scope'].split())
         client_id, signer, pairwise, conversation_authorize = _identity(domain)
@@ -595,19 +604,44 @@ async def _continue_locked(root, path, domain, reference, complete, lock_fd):
                     print('The existing grant lacks required scopes.')
                     _show_sign_in_guidance(conversation.company, domain, required, replace=True)
                 return
+            message_id = draft = payload = None
+            if send_follow_up:
+                from urllib.parse import urlencode
+                from .direct import _words
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                print('Paste a NEW, unchanged message drafted by your personal agent. You will review and approve it before it is sent.')
+                draft = _words()
+                receipt = recheck()
+                if (not draft or draft.rstrip('\n') == authorization.get('task') or len(draft) > 10000
+                        or any((ord(c) < 32 and c not in '\n\t') or ord(c) == 127 for c in draft)):
+                    raise ValueError('Invalid follow-up message')
+                message_id = secrets.token_urlsafe(24)
+                message = {'author': {'type': 'agent'}, 'text': draft}
+                if conversation.cursor:
+                    message['as_of_cursor'] = conversation.cursor
+                payload = {'id': message_id, 'message': message}
+                query = {'wait': 10}
+                if conversation.cursor:
+                    query['cursor'] = conversation.cursor
+                target = conversation.endpoint.rstrip('/') + '/' + conversation.conversation_id + '/messages'
+                details.update(method='POST', destination=target + '?' + urlencode(query), payload=payload)
             rendered = json.dumps(details, ensure_ascii=True)
             if len(rendered) > 30000:
                 raise ValueError('Continuation review is too large')
             print('Review the company, original task, exclusions, account scopes and destination:', rendered)
-            print('This reads the existing conversation without resending the original message. '
-                  'The first signed-in request may bind it to the selected merchant account.')
+            if send_follow_up:
+                print('Confirm that your personal agent drafted this unchanged message. It will be sent as agent-authored to the existing account conversation.')
+            else:
+                print('This reads the existing conversation without resending the original message. '
+                      'The first signed-in request may bind it to the selected merchant account.')
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
-            if input('Approve these scopes and this private account read? Type READ: ') != 'READ':
+            prompt = 'Approve this exact account message? Type SEND: ' if send_follow_up else 'Approve these scopes and this private account read? Type READ: '
+            if input(prompt) != ('SEND' if send_follow_up else 'READ'):
                 print('Continuation cancelled; no account request was sent.')
                 return
             receipt = recheck()
             data = receipt.data
-            conversation.approve_task_coverage(lambda _: True, task=authorization.get('task'))
+            conversation.approve_task_coverage(lambda _: True, task=draft if send_follow_up else authorization.get('task'))
             stored = _read(path)
             if (not stored or stored.get('refresh_status') != 'ready'
                     or stored.get('grant_instance') != selected_grant
@@ -619,6 +653,9 @@ async def _continue_locked(root, path, domain, reference, complete, lock_fd):
             if not required <= token.grant_scopes:
                 raise ValueError('Account grant scopes changed during review')
             grant = selected_grant
+            if data.get('follow_up_ready'):
+                data['follow_up_ready'] = False
+                receipt.update(data)
             flow = DeviceSignIn(conversation.company, client_id, signer, authorize_destination=auth_authorize)
             try:
                 stored['refresh_status'] = 'unknown'
@@ -639,9 +676,13 @@ async def _continue_locked(root, path, domain, reference, complete, lock_fd):
                 receipt.update(data)
                 reviewed_sid = conversation.sid
                 reviewed_cursor = conversation.cursor
+                approved_target = details['destination']
                 def approve(method, url, body):
                     from urllib.parse import parse_qsl, urlsplit
-                    requested, expected = urlsplit(url), urlsplit(target)
+                    requested, expected = urlsplit(url), urlsplit(approved_target)
+                    if send_follow_up:
+                        return (method == 'POST' and requested == expected and body == payload
+                                and conversation.sid == reviewed_sid and conversation.cursor == reviewed_cursor)
                     query = [('wait', '10')]
                     if reviewed_cursor:
                         query.append(('cursor', reviewed_cursor))
@@ -651,10 +692,23 @@ async def _continue_locked(root, path, domain, reference, complete, lock_fd):
                             and conversation.sid == reviewed_sid)
                 await conversation.attach_account(token, account_key=grant, required_scopes=required,
                                                   authorize_account=approve)
+                if send_follow_up:
+                    data['follow_up_pending'] = {'id': message_id}
+                    data['follow_up_ready'] = False
+                    receipt.update(data)
                 try:
-                    page = await conversation.read_events(wait=10, allow_cursor_replay=False)
-                except ProtocolError as exc:
-                    if exc.code == 'cursor_expired':
+                    page = (await conversation.send(draft, wait=10, message_id=message_id) if send_follow_up
+                            else await conversation.read_events(wait=10, allow_cursor_replay=False))
+                except BaseException as exc:
+                    if send_follow_up:
+                        from poppy_agent.conversation import _POST_REJECTIONS
+                        if isinstance(exc, ProtocolError) and (exc.status_code, exc.code) in _POST_REJECTIONS:
+                            data.pop('follow_up_pending', None)
+                            receipt.update(data)
+                            print('The company refused the follow-up. Continue with a private read before trying another message.', flush=True)
+                        else:
+                            print('The follow-up outcome was not confirmed. Do not resend; continue with a private read to check for its message.', flush=True)
+                    elif isinstance(exc, ProtocolError) and exc.code == 'cursor_expired':
                         print('The company no longer accepts this cursor. No earlier history was fetched; new review is required.')
                     raise
                 output = json.dumps(page.model_dump(mode='json', exclude_none=True), ensure_ascii=True)
@@ -674,8 +728,23 @@ async def _continue_locked(root, path, domain, reference, complete, lock_fd):
                                              'error': event['error'], 'event_id': event['id']}
                 conversation.acknowledge_events()
                 data['checkpoint'] = conversation.export_checkpoint()
-                receipt.update(data)
+                pending = data.get('follow_up_pending') or {}
+                confirmed = any(event.get('type') == 'message'
+                                and isinstance(event.get('message'), dict)
+                                and event['message'].get('id') == pending.get('id')
+                                and event['message'].get('role') == 'user'
+                                and event['message'].get('author', {}).get('type') == 'agent'
+                                for event in getattr(page, 'events', []))
+                if send_follow_up or confirmed:
+                    data.pop('follow_up_pending', None)
                 if getattr(page, 'closed', False):
+                    data['closed_observed'] = True
+                elif not getattr(page, 'has_more', False):
+                    data.pop('closed_observed', None)
+                data['follow_up_ready'] = not (requests or data.get('closed_observed')
+                                                or getattr(page, 'working', False) or getattr(page, 'has_more', False))
+                receipt.update(data)
+                if getattr(page, 'closed', False) and not (getattr(page, 'working', False) or getattr(page, 'has_more', False)):
                     receipt.consume()
                     print('The company reports this conversation closed.')
                 elif requests:
@@ -684,6 +753,8 @@ async def _continue_locked(root, path, domain, reference, complete, lock_fd):
                     print('The company reply is incomplete; repeat with the same reference to continue reading.')
                 else:
                     print('The reference remains available for another private read until it expires.')
+                    if data['follow_up_ready'] and not data.get('follow_up_pending'):
+                        print('To review an agent-authored follow-up, repeat with --send-follow-up.')
             finally:
                 await flow.aclose()
 
@@ -814,11 +885,12 @@ def main():
     parser.add_argument('--replace', action='store_true', help='replace an existing grant after confirming the same account')
     parser.add_argument('--reference', help='private continuation reference')
     parser.add_argument('--complete', action='store_true', help='delete the local continuation reference after confirmation')
+    parser.add_argument('--send-follow-up', action='store_true', help='review and send an agent-authored account follow-up')
     args = parser.parse_args()
     if not os.isatty(0) or not os.isatty(1):
         parser.error('Use a private interactive terminal')
     try:
-        asyncio.run(run(args.action, args.domain, args.scope, operation=args.operation, api_index=args.api_index, port=args.port, same_account=args.same_account, replace=args.replace, reference=args.reference, complete=args.complete))
+        asyncio.run(run(args.action, args.domain, args.scope, operation=args.operation, api_index=args.api_index, port=args.port, same_account=args.same_account, replace=args.replace, reference=args.reference, complete=args.complete, send_follow_up=args.send_follow_up))
     except DirectConsoleError as exc:
         parser.exit(1, f'{exc}\n')
     except Exception as exc:

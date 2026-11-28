@@ -425,7 +425,7 @@ class Host:
                         pass
                     return {"success": True, "reference": reference,
                             "command": "poppy-hermes-auth continue-conversation " + conversation.domain + " --reference " + reference,
-                            "message": "The conversation is parked. The operator must review access in a private terminal; no account access has been granted."}
+                            "message": "The conversation is parked. Give the user this command to review access and read the company reply privately. If they ask for a new follow-up, draft it in chat for them to approve in the terminal with --send-follow-up. Keep private replies and credentials in the terminal."}
                 if action == "send" and getattr(conversation, "pending_authorization", None):
                     if text == conversation.pending_authorization.get("task"):
                         return {"success": False, "error": "message_already_accepted", "session": handle,

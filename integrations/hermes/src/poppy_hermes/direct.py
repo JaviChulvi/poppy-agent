@@ -18,7 +18,7 @@ def _show(label, value):
 
 
 def _words():
-    print('Enter your exact message, then press Ctrl-D on a new line to send. The final newline is part of your message.', flush=True)
+    print('Enter your exact message, then press Ctrl-D to finish entering it. Any final newline is part of your message.', flush=True)
     text = sys.stdin.read(30001)
     if not text or len(text) > 30000:
         raise ValueError('Message must contain between 1 and 30000 characters')
