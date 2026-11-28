@@ -53,11 +53,9 @@ class MCPHost(APIHost):
                     return {'success': False, 'error': 'unknown_session'}
                 current, client = self.sessions[session]
                 if action == 'discard':
+                    await client.close()
+                    await current.__aexit__(None, None, None)
                     del self.sessions[session]
-                    try:
-                        await client.close()
-                    finally:
-                        await current.__aexit__(None, None, None)
                     return {'success': True}
                 if action == 'proceed_without_coverage':
                     current.continue_without_task_coverage()

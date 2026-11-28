@@ -55,7 +55,7 @@ class SignedOutSession:
         """Send an explicitly approved GET, without following redirects or sending access tokens."""
         return await self._request(method, url, params=params, authorize_url=authorize_url, coverage=False)
 
-    async def _request(self, method, url, *, params=None, authorize_url=None, coverage=False, recover=True, mcp_body=None, mcp_headers=None, mcp_cleanup=False):
+    async def _request(self, method, url, *, params=None, authorize_url=None, coverage=False, recover=True, mcp_body=None, mcp_headers=None, mcp_cleanup=False, mcp_on_headers=None):
         if (method != 'GET' and not (method == 'POST' and mcp_body is not None) and not (method == 'DELETE' and mcp_cleanup)) or authorize_url is None:
             raise ValueError('An explicitly authorized GET is required')
         try:
@@ -68,7 +68,7 @@ class SignedOutSession:
             if not coverage and self._coverage_sid != self.sid:
                 raise ProtocolError('Task coverage must be checked for this session', code='coverage_required')
             try:
-                return await self._request_locked(method, url, authorize_url, recover, mcp_body, mcp_headers, mcp_cleanup)
+                return await self._request_locked(method, url, authorize_url, recover, mcp_body, mcp_headers, mcp_cleanup, mcp_on_headers)
             except _AddressLookupFailed as exc:
                 if not coverage:
                     raise
@@ -80,7 +80,7 @@ class SignedOutSession:
                     raise ProtocolError('Task coverage unavailable', code='coverage_unavailable') from exc
                 raise
 
-    async def _request_locked(self, method, url, authorize_url, recover, mcp_body, mcp_headers, mcp_cleanup):
+    async def _request_locked(self, method, url, authorize_url, recover, mcp_body, mcp_headers, mcp_cleanup, mcp_on_headers):
         await _assert_safe_url(url)
         await _authorize_url(url, authorize_url)
         host = urlsplit(url).hostname.lower().rstrip('.')
@@ -106,6 +106,8 @@ class SignedOutSession:
             async with self.http.stream(method, url, headers=headers, json=mcp_body,
                                         follow_redirects=False, timeout=20) as response:
                 response_started = True
+                if mcp_on_headers is not None and response.status_code == 200:
+                    mcp_on_headers(response.headers)
                 if response.status_code == 429:
                     delay = _retry_delay(response.headers.get('retry-after', ''))
                     delay = 60 if delay is None else delay
@@ -119,6 +121,8 @@ class SignedOutSession:
                 total = scan = last_yield = 0
                 event_data = []
                 lines_processed = 0
+                first_line = True
+                skip_lf = False
                 async for chunk in response.aiter_bytes():
                     total += len(chunk)
                     if total > 1024 * 1024:
@@ -131,14 +135,26 @@ class SignedOutSession:
                         continue
                     start = 0
                     while True:
-                        end = content.find(b'\n', scan)
+                        if skip_lf:
+                            if start == len(content):
+                                scan = start
+                                break
+                            if content[start] == 10:
+                                start += 1
+                            scan = start
+                            skip_lf = False
+                        lf = content.find(b'\n', scan)
+                        cr = content.find(b'\r', scan)
+                        end = min((x for x in (lf, cr) if x >= 0), default=-1)
                         if end < 0:
                             scan = len(content)
                             break
                         line = bytes(content[start:end])
-                        if line.endswith(b'\r'):
-                            line = line[:-1]
+                        skip_lf = content[end] == 13
                         start = scan = end + 1
+                        if first_line:
+                            line = line.removeprefix(b'\xef\xbb\xbf')
+                            first_line = False
                         lines_processed += 1
                         if lines_processed % 256 == 0:
                             await asyncio.sleep(0)

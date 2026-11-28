@@ -34,7 +34,8 @@ class MCPClient:
         if self.mcp_session:
             headers['Mcp-Session-Id'] = self.mcp_session
         result = await self.session._request('POST', self.endpoint, authorize_url=lambda url: url == self.endpoint,
-                                             mcp_body=body, mcp_headers=headers)
+                                             mcp_body=body, mcp_headers=headers,
+                                             mcp_on_headers=self._capture_session if method == 'initialize' else None)
         if notification:
             if result.status_code != 202:
                 raise ProtocolError('MCP notification failed', status_code=result.status_code)
@@ -52,21 +53,25 @@ class MCPClient:
             raise ProtocolError('Invalid MCP result')
         return data['result'], result.headers
 
+    def _capture_session(self, headers):
+        session_id = headers.get('mcp-session-id')
+        if session_id is not None and (not isinstance(session_id, str) or len(session_id) > 256 or not re.fullmatch(r'[\x21-\x7e]+', session_id)):
+            raise ProtocolError('Invalid MCP session ID')
+        if session_id is not None:
+            self.version, self.mcp_session = '2025-11-25', session_id
+
     async def connect(self):
         """Negotiate MCP 2025-11-25 or 2025-06-18 and start its transport session."""
         async with self._lock:
             if self.version is not None:
                 raise ValueError('MCP client is already connected')
-            result, headers = await self._exchange('initialize', {
-                'protocolVersion': '2025-11-25', 'capabilities': {},
-                'clientInfo': {'name': 'poppy-agent', 'version': '0.1'}})
-            version = result.get('protocolVersion')
-            session_id = headers.get('mcp-session-id')
-            if session_id is not None and (not isinstance(session_id, str) or len(session_id) > 256 or not re.fullmatch(r'[\x21-\x7e]+', session_id)):
-                raise ProtocolError('Invalid MCP session ID')
-            self.version = version if version in ('2025-11-25', '2025-06-18') else '2025-11-25'
-            self.mcp_session = session_id
             try:
+                result, headers = await self._exchange('initialize', {
+                    'protocolVersion': '2025-11-25', 'capabilities': {},
+                    'clientInfo': {'name': 'poppy-agent', 'version': '0.1'}})
+                self._capture_session(headers)
+                version = result.get('protocolVersion')
+                self.version = version if version in ('2025-11-25', '2025-06-18') else '2025-11-25'
                 if version not in ('2025-11-25', '2025-06-18'):
                     raise ProtocolError('Unsupported MCP version', code='unsupported_mcp_version')
                 if not isinstance(result.get('capabilities'), dict) or 'tools' not in result['capabilities']:

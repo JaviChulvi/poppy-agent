@@ -217,3 +217,57 @@ def test_concurrent_close_waits_for_failed_connect_cleanup():
         await closing
         assert session.deletes == 1 and client.mcp_session is None
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('separator', [b'\r', b'\n', b'\r\n'])
+def test_sse_bom_and_line_endings_split_across_chunks(monkeypatch, separator):
+    company = SimpleNamespace(protocol_version='1.0', organization={'domain': 'example.com'}, source_url='https://example.com/.well-known/poppy.json', identifier='https://example.com', document={})
+    async def discover(_): return company
+    async def safe(_): pass
+    monkeypatch.setattr(module, 'discover_async', discover)
+    monkeypatch.setattr(module, '_assert_safe_url', safe)
+    monkeypatch.setattr(module, '_rate_limited', lambda *args: 0)
+    class SingleBytes(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            data = b'\xef\xbb\xbfdata: {"jsonrpc":"2.0","id":"id","result":{}}' + separator * 2
+            for byte in data:
+                yield bytes([byte])
+    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, stream=SingleBytes(), headers={'content-type': 'text/event-stream'}))))
+    async def run():
+        async with SignedOutSession('example.com', client_id='https://agent.example/client', pairwise_user_id='user', signer=Signer(ec.generate_private_key(ec.SECP256R1()), 'key')) as s:
+            await s.task_coverage()
+            reply = await s._request('POST', 'https://example.com/mcp', authorize_url=lambda _: True, mcp_body={'id': 'id'})
+            assert reply.data['result'] == {}
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('failure', ['malformed', 'timeout', 'cancelled'])
+def test_initialize_failure_after_headers_closes_remote_session(monkeypatch, failure):
+    company = SimpleNamespace(protocol_version='1.0', organization={'domain': 'example.com'}, source_url='https://example.com/.well-known/poppy.json', identifier='https://example.com', document={'apis': [{'type': 'mcp', 'url': 'https://example.com/mcp'}]})
+    async def discover(_): return company
+    async def safe(_): pass
+    monkeypatch.setattr(module, 'discover_async', discover)
+    monkeypatch.setattr(module, '_assert_safe_url', safe)
+    monkeypatch.setattr(module, '_rate_limited', lambda *args: 0)
+    seen = []
+    class Broken(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            if failure == 'timeout': raise httpx.ReadTimeout('timeout')
+            if failure == 'cancelled': raise asyncio.CancelledError()
+            yield b'not json'
+    def handler(req):
+        seen.append(req)
+        if req.method == 'DELETE':
+            assert req.headers['mcp-session-id'] == 'remote-id'
+            return httpx.Response(204)
+        return httpx.Response(200, stream=Broken(), headers={'content-type': 'application/json', 'mcp-session-id': 'remote-id'})
+    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    async def run():
+        async with SignedOutSession('example.com', client_id='https://agent.example/client', pairwise_user_id='user', signer=Signer(ec.generate_private_key(ec.SECP256R1()), 'key')) as s:
+            await s.task_coverage()
+            client = MCPClient(s, 'https://example.com/mcp', authorize_tool=lambda *args: False)
+            with pytest.raises(asyncio.CancelledError if failure == 'cancelled' else ProtocolError):
+                await client.connect()
+            assert [req.method for req in seen] == ['POST', 'DELETE']
+            assert client.mcp_session is None
+    asyncio.run(run())

@@ -32,3 +32,23 @@ def test_host_exposes_coverage_and_requires_operator_binding(monkeypatch):
     monkeypatch.setenv('POPPY_MCP_READ_ONLY', json.dumps({'example.com': {endpoint: ['business_info']}}))
     assert host.call('call', session=handle, name='business_info', arguments={})['result']['content'][0]['text'] == 'info'
     assert host.call('discard', session=handle)['success']
+
+
+def test_discard_keeps_session_after_failed_remote_close(monkeypatch):
+    import poppy_hermes.mcp as module
+    from poppy_agent.conversation import ProtocolError
+    host = module.MCPHost()
+    class Session:
+        closed = False
+        async def __aexit__(self, *args): self.closed = True
+    class Client:
+        attempts = 0
+        async def close(self):
+            self.attempts += 1
+            if self.attempts == 1: raise ProtocolError('temporary failure')
+    current, client = Session(), Client()
+    host.sessions['handle'] = (current, client)
+    assert not host.call('discard', session='handle')['success']
+    assert 'handle' in host.sessions and not current.closed
+    assert host.call('discard', session='handle')['success']
+    assert 'handle' not in host.sessions and current.closed and client.attempts == 2
