@@ -25,6 +25,8 @@ _POST_REJECTIONS = {
     (403, "extension_required"), (404, "conversation_not_found"),
     (409, "conversation_closed"), (409, "direct_conversation_open"),
     (409, "request_id_conflict"), (409, "version_mismatch"),
+    (400, "account_preflight_failed"), (400, "account_required"),
+    (401, "invalid_token"), (401, "insufficient_scope"), (403, "insufficient_scope"),
 }
 
 
@@ -139,7 +141,10 @@ class Response:
 
 class SignedOutConversation:
     """One in-memory Session. The host supplies a published identity and pairwise ID."""
-    def __init__(self, domain, *, client_id, pairwise_user_id, signer, tenant_id="poppy-agent", authorize_destination=None):
+    def __init__(self, domain, *, client_id, pairwise_user_id, signer, tenant_id="poppy-agent", authorize_destination=None, allow_signed_in_only=False):
+        self.allow_signed_in_only = allow_signed_in_only is True
+        self._account_tokens = self._account_key = self._authorize_account = None
+        self._account_scopes = frozenset()
         self.domain, self.client_id = domain, client_id
         self.pairwise_user_id, self.signer = pairwise_user_id, signer
         self.authorize_destination = authorize_destination
@@ -186,8 +191,9 @@ class SignedOutConversation:
                 raise ValueError("Company discovery redirected to a different domain")
             await _authorize_url(company.source_url, self.authorize_destination)
         protocol = next((p for p in document.get("agent", {}).get("protocols", []) if p.get("type") == "poppy"), None)
-        if not protocol or protocol.get("access") == "signed_in":
-            raise UnsupportedConversation("Company does not advertise a signed-out Poppy conversation")
+        if not protocol or (protocol.get("access") == "signed_in" and not self.allow_signed_in_only):
+            raise UnsupportedConversation("Company does not advertise a supported Poppy conversation")
+        self._signed_in_only = protocol.get("access") == "signed_in"
         endpoint = protocol["endpoint"]
         target = urlsplit(endpoint)
         if target.scheme != "https" or not target.hostname or target.port not in (None, 443) or target.username or target.password or target.query or target.fragment:
@@ -202,7 +208,34 @@ class SignedOutConversation:
         self.company_host = company_host
 
     async def __aexit__(self, *_):
+        self._account_tokens = None
         await self.http.aclose()
+
+    async def attach_account(self, tokens, *, account_key, required_scopes, authorize_account):
+        """Attach host-verified account credentials without changing the current Session."""
+        from .oauth import Tokens
+        async with self._lock:
+            if (not isinstance(tokens, Tokens) or tokens.issuer != self.issuer or tokens.client_id != self.client_id
+                    or not tokens.user_id or tokens.user_id != self.user_id or tokens.refresh_status != "ready"
+                    or not isinstance(tokens.access_token, str) or not tokens.access_token
+                    or not isinstance(tokens.token_type, str) or tokens.token_type.lower() not in ("bearer", "dpop")
+                    or (tokens.token_type.lower() == "dpop" and tokens.dpop_key is None)):
+                raise ValueError("Credentials do not match this user and company")
+            if (not isinstance(account_key, str) or not account_key or not callable(authorize_account)
+                    or not isinstance(required_scopes, (set, frozenset, list, tuple))
+                    or any(not isinstance(scope, str) or not scope for scope in required_scopes)
+                    or not set(required_scopes) <= tokens.scopes):
+                raise ValueError("Account authorization or scopes are invalid")
+            if self._account_key is not None and self._account_key != account_key:
+                raise ValueError("Use a new Session for a different account")
+            self._account_key, self._account_tokens = account_key, tokens
+            self._account_scopes, self._authorize_account = frozenset(required_scopes), authorize_account
+
+    async def detach_account(self):
+        """Stop sending the access token; this does not revoke any refresh token."""
+        async with self._lock:
+            self._account_tokens = self._authorize_account = None
+            self._account_scopes = frozenset()
 
     @property
     def coverage(self):
@@ -296,6 +329,13 @@ class SignedOutConversation:
         return await self._request_once(method, path, params=params, body=body)
 
     async def _request_once(self, method, path, *, params, body=None):
+        tokens = self._account_tokens
+        if tokens is not None:
+            async with tokens._refresh_lock:
+                return await self._request_once_inner(method, path, params=params, body=body, tokens=tokens)
+        return await self._request_once_inner(method, path, params=params, body=body, tokens=None)
+
+    async def _request_once_inner(self, method, path, *, params, body, tokens):
         from . import _assert_safe_url
         delay = self._retry_after - time.monotonic()
         if delay > 0:
@@ -304,31 +344,82 @@ class SignedOutConversation:
         await _assert_safe_url(url)
         if time.time() >= self.delegation.expires - 30:
             self.delegation = self.signer.delegate(self.client_id)
-        headers = {"Accept-Encoding": "identity", "Poppy-Version": self.version,
-                   "Poppy-Session": self.delegation.session(self.client_id, self.issuer, self.sid, self.user_id, method, url)}
-        async with self.http.stream(method, url, params=params, json=body, headers=headers, follow_redirects=False, timeout=20) as response:
-            status = response.status_code
-            if status == 429:
-                retry_after = response.headers.get("retry-after", "")
-                try:
-                    if re.fullmatch(r"[0-9]+", retry_after):
-                        delay = int(retry_after) if len(retry_after) <= 10 else math.inf
-                    else:
-                        when = parsedate_to_datetime(retry_after)
-                        delay = max(0, (when - datetime.now(timezone.utc)).total_seconds())
-                    self._retry_after = max(self._retry_after, time.monotonic() + delay)
-                except (TypeError, ValueError, OverflowError):
-                    pass
-            if response.headers.get("content-encoding", "identity").lower().strip() != "identity":
-                raise ProtocolError("Compressed conversation response is not supported", status_code=status if status >= 400 else None)
-            async def read_body():
+        if tokens is None and self._signed_in_only:
+            raise ProtocolError("Account credentials required", status_code=400, code="account_required")
+        if tokens is not None:
+            try:
+                from .oauth import _resource_for_server
+                if (tokens.refresh_status != "ready" or tokens.issuer != self.issuer or tokens.client_id != self.client_id
+                        or tokens.user_id != self.user_id or not self._account_scopes <= tokens.scopes):
+                    raise ValueError
+                resource = await _resource_for_server(self.endpoint, self.company_host, self.issuer)
+                if tokens.resource != resource:
+                    raise ValueError
+                target = str(httpx.URL(url, params=params))
+                approved = await asyncio.to_thread(self._authorize_account, method, target,
+                                                   json.loads(json.dumps(body)) if body is not None else None)
+                if approved is not True:
+                    raise ValueError
+            except Exception:
+                raise ProtocolError("Account request was not authorized", status_code=400, code="account_preflight_failed") from None
+        def request_headers(nonce=None):
+            result = {"Accept-Encoding": "identity", "Poppy-Version": self.version,
+                      "Poppy-Session": self.delegation.session(self.client_id, self.issuer, self.sid, self.user_id,
+                                                               method, url, tokens.access_token if tokens else None)}
+            if tokens:
+                result["Authorization"] = tokens.token_type + " " + tokens.access_token
+                if tokens.token_type.lower() == "dpop":
+                    result["DPoP"] = tokens.dpop(method, url, nonce)
+            return result
+
+        async def fetch(nonce=None):
+            async with self.http.stream(method, url, params=params, json=body, headers=request_headers(nonce), follow_redirects=False, timeout=20) as response:
+                status = response.status_code
+                challenge = response.headers.get("www-authenticate", "")[:2048]
+                if tokens and tokens.token_type.lower() == "dpop" and status == 401 and "use_dpop_nonce" in challenge.lower():
+                    requested_nonce = response.headers.get("dpop-nonce", "")
+                    if requested_nonce and len(requested_nonce) <= 1024:
+                        return status, b"", challenge, requested_nonce
+                if status == 429:
+                    retry_after = response.headers.get("retry-after", "")
+                    try:
+                        if re.fullmatch(r"[0-9]+", retry_after):
+                            delay = int(retry_after) if len(retry_after) <= 10 else math.inf
+                        else:
+                            when = parsedate_to_datetime(retry_after)
+                            delay = max(0, (when - datetime.now(timezone.utc)).total_seconds())
+                        self._retry_after = max(self._retry_after, time.monotonic() + delay)
+                    except (TypeError, ValueError, OverflowError):
+                        pass
+                if response.headers.get("content-encoding", "identity").lower().strip() != "identity":
+                    raise ProtocolError("Compressed conversation response is not supported", status_code=status if status >= 400 else None)
                 content = bytearray()
                 async for chunk in response.aiter_bytes():
                     content.extend(chunk)
                     if len(content) > 1024 * 1024:
                         raise ProtocolError("Conversation response too large")
-                return content
-            content = await asyncio.wait_for(read_body(), timeout=20)
+                return status, content, challenge, None
+        status, content, challenge, nonce = await asyncio.wait_for(fetch(), timeout=20)
+        if nonce is not None:
+            status, content, challenge, nonce = await asyncio.wait_for(fetch(nonce), timeout=20)
+            if nonce is not None:
+                raise ProtocolError("DPoP nonce rejected", status_code=401, code="invalid_token")
+        if (tokens or self._account_key is not None) and status in (401, 403):
+            match = re.search(r'\berror\s*=\s*"(invalid_token|insufficient_scope)"', challenge)
+            code = match.group(1) if match else ("insufficient_scope" if status == 401 else "protocol_error")
+            exc = ProtocolError("Company requires account authorization", status_code=status, code=code)
+            scopes = re.search(r'\bscope\s*=\s*"([\x21\x23-\x5b\x5d-\x7e ]{1,512})"', challenge)
+            exc.required_scope = scopes.group(1) if scopes else None
+            exc.resource_metadata = None
+            metadata = re.search(r'\bresource_metadata\s*=\s*"([^"\s]{1,1024})"', challenge)
+            if metadata:
+                try:
+                    parsed = urlsplit(metadata.group(1))
+                    if parsed.scheme == "https" and parsed.hostname and parsed.username is None and parsed.password is None and parsed.port in (None, 443) and not parsed.fragment:
+                        exc.resource_metadata = metadata.group(1)
+                except ValueError:
+                    pass
+            raise exc
         try:
             data = json.loads(content)
         except (ValueError, UnicodeDecodeError) as exc:
