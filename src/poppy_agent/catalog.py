@@ -195,170 +195,180 @@ async def search_catalog(domain, query, *, platform_profile_url, client_id, pair
             raise ValueError("Pairwise user ID is required")
         delegation = signer.delegate(client_id)
         sid = secrets.token_urlsafe(24)
-        mcp_session = None
-
-        origin = f"{urlsplit(url).scheme}://{urlsplit(url).netloc}"
-
-        async def call_once(message):
-            nonlocal mcp_session
-            remaining = _rate_limited(origin)
-            if remaining is None or remaining > 0:
-                raise RetryLater(math.inf if remaining is None else remaining)
-            body_bytes = _json(message)
-            digest = base64.b64encode(hashlib.sha256(body_bytes).digest()).decode("ascii")
-            headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
-                       "Content-Digest": f"sha-256=:{digest}:", "Request-Id": str(uuid.uuid4()),
-                       "UCP-Agent": f'profile="{platform_profile_url}"', "Poppy-Version": poppy_version,
-                       "Poppy-Extensions": '"ucp";v="1"',
-                       "Poppy-Session": delegation.session(client_id, company.identifier, sid, user_id, "POST", url),
-                       "Accept-Encoding": "identity"}
-            if mcp_session:
-                headers["Mcp-Session-Id"] = mcp_session
-            if message.get("method") != "initialize":
-                headers["MCP-Protocol-Version"] = "2025-03-26"
-            async with client.stream("POST", url, content=body_bytes, headers=headers, follow_redirects=False, timeout=20) as response:
-                if message.get("method") == "initialize" and response.status_code == 200:
-                    session_id = response.headers.get("mcp-session-id")
-                    if session_id is not None and (len(session_id) > 256 or not re.fullmatch(r"[\x21-\x7e]+", session_id)):
-                        raise ProtocolError("Invalid MCP session ID")
-                    mcp_session = session_id
-                if response.status_code == 429:
-                    delay = _retry_delay(response.headers.get("retry-after", ""))
-                    remaining = _rate_limited(origin, math.inf if delay is None else delay)
-                    raise RetryLater(math.inf if remaining is None else remaining)
-                if response.status_code not in (200, 202, 400):
-                    raise ProtocolError("Catalog request rejected", status_code=response.status_code)
-                if response.headers.get("content-encoding", "identity").lower() != "identity":
-                    raise ProtocolError("Compressed catalog response is not supported")
-                async def read_body():
-                    data = bytearray()
-                    total = scan = last_yield = lines_processed = 0
-                    first_line, skip_lf = True, False
-                    event_data = []
-                    event_stream = response.headers.get("content-type", "").split(";")[0].strip().lower() == "text/event-stream"
-                    request_id = message.get("id")
-                    async for chunk in response.aiter_bytes():
-                        total += len(chunk)
-                        if total > 1024 * 1024:
-                            raise ProtocolError("Catalog response too large")
-                        data.extend(chunk)
-                        if event_stream and total - last_yield >= 65536:
-                            last_yield = total
-                            await asyncio.sleep(0)
-                        if not event_stream or request_id is None:
-                            continue
-                        start = 0
-                        while True:
-                            if skip_lf:
-                                if start == len(data):
-                                    scan = start
-                                    break
-                                if data[start] == 10:
-                                    start += 1
-                                scan, skip_lf = start, False
-                            match = _SSE_LINE_END.search(data, scan)
-                            if match is None:
-                                scan = len(data)
-                                break
-                            end = match.start()
-                            line = bytes(data[start:end])
-                            skip_lf = data[end] == 13
-                            start = scan = end + 1
-                            if first_line:
-                                line, first_line = line.removeprefix(b"\xef\xbb\xbf"), False
-                            lines_processed += 1
-                            if lines_processed % 256 == 0:
-                                await asyncio.sleep(0)
-                            if line.startswith(b"data:"):
-                                value = line[5:]
-                                event_data.append(value[1:] if value.startswith(b" ") else value)
-                            elif not line:
-                                payload = b"\n".join(event_data)
-                                event_data.clear()
-                                if payload:
-                                    parsed = parse(payload)
-                                    if isinstance(parsed, dict) and parsed.get("id") == request_id:
-                                        return payload
-                        if start:
-                            del data[:start]
-                            scan -= start
-                    if event_stream and request_id is not None:
-                        raise ProtocolError("MCP response stream ended without a result")
-                    return bytes(data)
-                data = await asyncio.wait_for(read_body(), timeout=20)
-                return response.status_code, response.headers, data
-
-        def parse(data):
-            def pairs(items):
-                result = {}
-                for key, value in items:
-                    if key in result:
-                        raise ValueError("duplicate key")
-                    result[key] = value
-                return result
-            return json.loads(data, object_pairs_hook=pairs, parse_constant=lambda _: (_ for _ in ()).throw(ValueError("invalid number")))
-
-        async def call(message):
-            nonlocal sid
-            for attempt in range(2):
-                status, headers, data = await call_once(message)
-                if status != 400:
-                    return status, headers, data
-                try:
-                    error = parse(data).get("error", {})
-                    code = error if isinstance(error, str) else error.get("data", {}).get("code") if isinstance(error, dict) and isinstance(error.get("data"), dict) else None
-                except (ValueError, AttributeError):
-                    code = None
-                if code != "session_ended" or attempt:
-                    raise ProtocolError("Catalog request rejected", status_code=status, code=code or "protocol_error")
-                sid = secrets.token_urlsafe(24)
-            raise ProtocolError("Catalog request rejected")
-
-        try:
-            status, headers, data = await call({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
-                "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "poppy-agent", "version": "0.1"}}})
-            initialized = parse(data)
-            if status != 200 or not isinstance(initialized, dict) or initialized.get("jsonrpc") != "2.0" or initialized.get("id") != 1 or not isinstance(initialized.get("result"), dict) or initialized["result"].get("protocolVersion") != "2025-03-26":
-                raise ProtocolError("Unsupported MCP initialization")
-            status, _, _ = await call({"jsonrpc": "2.0", "method": "notifications/initialized"})
-            if status not in (200, 202):
-                raise ProtocolError("MCP initialization notification failed")
-            status, _, data = await call({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
-                "name": "search_catalog", "arguments": {"meta": {"ucp-agent": {"profile": platform_profile_url}}, "catalog": body}}})
-            rpc = parse(data)
-            if status != 200 or not isinstance(rpc, dict) or rpc.get("jsonrpc") != "2.0" or rpc.get("id") != 2 or not isinstance(rpc.get("result"), dict) or rpc["result"].get("isError"):
-                raise ProtocolError("Catalog search failed")
-            result = rpc["result"].get("structuredContent")
-            Draft202012Validator({"$ref": EXTENSION_SCHEMA + "#/$defs/dev.ucp.shopping.catalog.search/$defs/search_response"}, registry=registry).validate(result)
-        except (httpx.HTTPError, ValueError, ValidationError, asyncio.TimeoutError) as exc:
-            raise ProtocolError("Invalid catalog response") from exc
-        finally:
-            if mcp_session:
-                prior_error = sys.exc_info()[1]
-                try:
-                    remaining = _rate_limited(origin)
-                    if remaining is None or remaining > 0:
-                        raise RetryLater(math.inf if remaining is None else remaining)
-                    await _assert_safe_url(url)
-                    headers = {"Mcp-Session-Id": mcp_session, "MCP-Protocol-Version": "2025-03-26",
-                               "Poppy-Version": poppy_version, "Poppy-Extensions": '"ucp";v="1"',
-                               "Poppy-Session": delegation.session(client_id, company.identifier, sid, user_id, "DELETE", url),
-                               "Accept-Encoding": "identity"}
-                    async with client.stream("DELETE", url, headers=headers, follow_redirects=False, timeout=20) as response:
-                        if response.status_code == 429:
-                            delay = _retry_delay(response.headers.get("retry-after", ""))
-                            remaining = _rate_limited(origin, math.inf if delay is None else delay)
-                            raise RetryLater(math.inf if remaining is None else remaining)
-                        elif response.status_code not in (200, 204, 405):
-                            raise ProtocolError("MCP session termination failed", status_code=response.status_code)
-                except Exception as exc:
-                    if prior_error is None:
-                        if isinstance(exc, RetryLater):
-                            raise
-                        raise ProtocolError("MCP session termination failed") from exc
-                    if hasattr(prior_error, "add_note"):
-                        prior_error.add_note("MCP session termination failed")
+        result = await _mcp_call(client, url=url, poppy_version=poppy_version, delegation=delegation,
+            client_id=client_id, company=company, sid=sid, user_id=user_id,
+            platform_profile_url=platform_profile_url, tool="search_catalog",
+            arguments={"meta": {"ucp-agent": {"profile": platform_profile_url}}, "catalog": body},
+            validate=lambda value: Draft202012Validator({"$ref": EXTENSION_SCHEMA + "#/$defs/dev.ucp.shopping.catalog.search/$defs/search_response"}, registry=registry).validate(value))
         active = result.get("ucp", {})
         if not isinstance(active, dict) or active.get("version") != VERSION or not isinstance(active.get("capabilities"), dict) or set(active["capabilities"]) != {CAPABILITY, EXTENSION} or len(_entry(result, CAPABILITY)) != 1 or not isinstance(active["capabilities"].get(EXTENSION), list) or len(active["capabilities"][EXTENSION]) != 1 or not isinstance(active["capabilities"][EXTENSION][0], dict) or active["capabilities"][EXTENSION][0].get("version") != VERSION:
             raise ProtocolError("Catalog capability was not negotiated")
         return result
+
+
+async def _mcp_call(client, *, url, poppy_version, delegation, client_id, company, sid, user_id,
+                    platform_profile_url, tool, arguments, validate, retry_session=True):
+    mcp_session = None
+
+    origin = f"{urlsplit(url).scheme}://{urlsplit(url).netloc}"
+
+    async def call_once(message):
+        nonlocal mcp_session
+        remaining = _rate_limited(origin)
+        if remaining is None or remaining > 0:
+            raise RetryLater(math.inf if remaining is None else remaining)
+        body_bytes = _json(message)
+        digest = base64.b64encode(hashlib.sha256(body_bytes).digest()).decode("ascii")
+        headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
+                   "Content-Digest": f"sha-256=:{digest}:", "Request-Id": str(uuid.uuid4()),
+                   "UCP-Agent": f'profile="{platform_profile_url}"', "Poppy-Version": poppy_version,
+                   "Poppy-Extensions": '"ucp";v="1"',
+                   "Poppy-Session": delegation.session(client_id, company.identifier, sid, user_id, "POST", url),
+                   "Accept-Encoding": "identity"}
+        if mcp_session:
+            headers["Mcp-Session-Id"] = mcp_session
+        if message.get("method") != "initialize":
+            headers["MCP-Protocol-Version"] = "2025-03-26"
+        async with client.stream("POST", url, content=body_bytes, headers=headers, follow_redirects=False, timeout=20) as response:
+            if message.get("method") == "initialize" and response.status_code == 200:
+                session_id = response.headers.get("mcp-session-id")
+                if session_id is not None and (len(session_id) > 256 or not re.fullmatch(r"[\x21-\x7e]+", session_id)):
+                    raise ProtocolError("Invalid MCP session ID")
+                mcp_session = session_id
+            if response.status_code == 429:
+                delay = _retry_delay(response.headers.get("retry-after", ""))
+                remaining = _rate_limited(origin, math.inf if delay is None else delay)
+                raise RetryLater(math.inf if remaining is None else remaining)
+            if response.status_code not in (200, 202, 400):
+                raise ProtocolError("Catalog request rejected", status_code=response.status_code)
+            if response.headers.get("content-encoding", "identity").lower() != "identity":
+                raise ProtocolError("Compressed catalog response is not supported")
+            async def read_body():
+                data = bytearray()
+                total = scan = last_yield = lines_processed = 0
+                first_line, skip_lf = True, False
+                event_data = []
+                event_stream = response.headers.get("content-type", "").split(";")[0].strip().lower() == "text/event-stream"
+                request_id = message.get("id")
+                async for chunk in response.aiter_bytes():
+                    total += len(chunk)
+                    if total > 1024 * 1024:
+                        raise ProtocolError("Catalog response too large")
+                    data.extend(chunk)
+                    if event_stream and total - last_yield >= 65536:
+                        last_yield = total
+                        await asyncio.sleep(0)
+                    if not event_stream or request_id is None:
+                        continue
+                    start = 0
+                    while True:
+                        if skip_lf:
+                            if start == len(data):
+                                scan = start
+                                break
+                            if data[start] == 10:
+                                start += 1
+                            scan, skip_lf = start, False
+                        match = _SSE_LINE_END.search(data, scan)
+                        if match is None:
+                            scan = len(data)
+                            break
+                        end = match.start()
+                        line = bytes(data[start:end])
+                        skip_lf = data[end] == 13
+                        start = scan = end + 1
+                        if first_line:
+                            line, first_line = line.removeprefix(b"\xef\xbb\xbf"), False
+                        lines_processed += 1
+                        if lines_processed % 256 == 0:
+                            await asyncio.sleep(0)
+                        if line.startswith(b"data:"):
+                            value = line[5:]
+                            event_data.append(value[1:] if value.startswith(b" ") else value)
+                        elif not line:
+                            payload = b"\n".join(event_data)
+                            event_data.clear()
+                            if payload:
+                                parsed = parse(payload)
+                                if isinstance(parsed, dict) and parsed.get("id") == request_id:
+                                    return payload
+                    if start:
+                        del data[:start]
+                        scan -= start
+                if event_stream and request_id is not None:
+                    raise ProtocolError("MCP response stream ended without a result")
+                return bytes(data)
+            data = await asyncio.wait_for(read_body(), timeout=20)
+            return response.status_code, response.headers, data
+
+    def parse(data):
+        def pairs(items):
+            result = {}
+            for key, value in items:
+                if key in result:
+                    raise ValueError("duplicate key")
+                result[key] = value
+            return result
+        return json.loads(data, object_pairs_hook=pairs, parse_constant=lambda _: (_ for _ in ()).throw(ValueError("invalid number")))
+
+    async def call(message):
+        nonlocal sid
+        for attempt in range(2):
+            status, headers, data = await call_once(message)
+            if status != 400:
+                return status, headers, data
+            try:
+                error = parse(data).get("error", {})
+                code = error if isinstance(error, str) else error.get("data", {}).get("code") if isinstance(error, dict) and isinstance(error.get("data"), dict) else None
+            except (ValueError, AttributeError):
+                code = None
+            if code != "session_ended" or attempt or not retry_session:
+                raise ProtocolError("Catalog request rejected", status_code=status, code=code or "protocol_error")
+            sid = secrets.token_urlsafe(24)
+        raise ProtocolError("Catalog request rejected")
+
+    try:
+        status, headers, data = await call({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "poppy-agent", "version": "0.1"}}})
+        initialized = parse(data)
+        if status != 200 or not isinstance(initialized, dict) or initialized.get("jsonrpc") != "2.0" or initialized.get("id") != 1 or not isinstance(initialized.get("result"), dict) or initialized["result"].get("protocolVersion") != "2025-03-26":
+            raise ProtocolError("Unsupported MCP initialization")
+        status, _, _ = await call({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        if status not in (200, 202):
+            raise ProtocolError("MCP initialization notification failed")
+        status, _, data = await call({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+            "name": tool, "arguments": arguments}})
+        rpc = parse(data)
+        if status != 200 or not isinstance(rpc, dict) or rpc.get("jsonrpc") != "2.0" or rpc.get("id") != 2 or not isinstance(rpc.get("result"), dict) or rpc["result"].get("isError"):
+            raise ProtocolError("Catalog search failed")
+        result = rpc["result"].get("structuredContent")
+        validate(result)
+    except (httpx.HTTPError, ValueError, ValidationError, asyncio.TimeoutError) as exc:
+        raise ProtocolError("Invalid catalog response") from exc
+    finally:
+        if mcp_session:
+            prior_error = sys.exc_info()[1]
+            try:
+                remaining = _rate_limited(origin)
+                if remaining is None or remaining > 0:
+                    raise RetryLater(math.inf if remaining is None else remaining)
+                await _assert_safe_url(url)
+                headers = {"Mcp-Session-Id": mcp_session, "MCP-Protocol-Version": "2025-03-26",
+                           "Poppy-Version": poppy_version, "Poppy-Extensions": '"ucp";v="1"',
+                           "Poppy-Session": delegation.session(client_id, company.identifier, sid, user_id, "DELETE", url),
+                           "Accept-Encoding": "identity"}
+                async with client.stream("DELETE", url, headers=headers, follow_redirects=False, timeout=20) as response:
+                    if response.status_code == 429:
+                        delay = _retry_delay(response.headers.get("retry-after", ""))
+                        remaining = _rate_limited(origin, math.inf if delay is None else delay)
+                        raise RetryLater(math.inf if remaining is None else remaining)
+                    elif response.status_code not in (200, 204, 405):
+                        raise ProtocolError("MCP session termination failed", status_code=response.status_code)
+            except Exception as exc:
+                if prior_error is None:
+                    if isinstance(exc, RetryLater):
+                        raise
+                    raise ProtocolError("MCP session termination failed") from exc
+                if hasattr(prior_error, "add_note"):
+                    prior_error.add_note("MCP session termination failed")
+    return result
