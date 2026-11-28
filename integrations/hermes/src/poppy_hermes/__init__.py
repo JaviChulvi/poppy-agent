@@ -9,6 +9,23 @@ from .host import catalog, converse, identity_configured
 from poppy_agent import DiscoveryError, discover
 
 
+def _task_route_status(result):
+    if not result.protocol_version.startswith('1.'):
+        return 'unsupported_protocol'
+    if 'tasks' not in result.document:
+        return 'coverage_not_advertised'
+    tasks = result.document['tasks']
+    endpoint = tasks.get('endpoint') if isinstance(tasks, dict) else None
+    try:
+        url = urlsplit(endpoint) if isinstance(endpoint, str) and not any(ord(c) < 33 or ord(c) == 127 for c in endpoint) else None
+        if (url and url.scheme == 'https' and url.hostname and url.username is None and url.password is None
+                and url.port in (None, 443) and not url.fragment):
+            return 'available'
+    except ValueError:
+        pass
+    return 'invalid_tasks_endpoint'
+
+
 def _conversation_supported(result):
     agent = result.interfaces.get("agent")
     protocols = agent.get("protocols", []) if isinstance(agent, dict) else []
@@ -78,16 +95,9 @@ def register(ctx):
                                "extensions": extensions,
                                "poppy_conversation_supported": _conversation_supported(result),
                                "sign_in": _sign_in_capabilities(result)}
-            tasks = result.document.get("tasks")
-            endpoint = tasks.get("endpoint") if isinstance(tasks, dict) else None
-            try:
-                url = urlsplit(endpoint) if isinstance(endpoint, str) and not any(ord(c) < 33 or ord(c) == 127 for c in endpoint) else None
-                if (result.protocol_version.startswith("1.") and url and url.scheme == "https" and url.hostname
-                        and url.username is None and url.password is None and url.port in (None, 443) and not url.fragment):
-                    payload["task_coverage"] = {"advertised": True, "next_action": {"tool": "poppy_api", "action": "prepare_skills", "domain": params.get("domain")},
-                                                "message": "Skill titles and availability are unknown until task coverage is retrieved. Preparation requires the operator's single-user identity."}
-            except ValueError:
-                pass
+            if _task_route_status(result) == 'available':
+                payload["task_coverage"] = {"advertised": True, "next_action": {"tool": "poppy_api", "action": "prepare_skills", "domain": params.get("domain")},
+                                            "message": "Skill titles and availability are unknown until task coverage is retrieved. Preparation requires the operator's single-user identity."}
             return json.dumps(payload, ensure_ascii=True)
         except DiscoveryError as exc:
             code = exc.code if isinstance(exc.code, str) and re.fullmatch(r"[a-z0-9_]{1,64}", exc.code) else "discovery_failed"

@@ -8,6 +8,193 @@ from poppy_agent.oauth import Tokens, OAuthError
 from poppy_hermes import auth
 
 
+@pytest.mark.parametrize('action', ['sign-in', 'direct-sign-in'])
+def test_replace_preserves_new_grant_and_retries_cleanup(monkeypatch, tmp_path, capsys, action):
+    monkeypatch.setenv('POPPY_STATE_DIR', str(tmp_path))
+    monkeypatch.setenv('POPPY_USER_ID', 'user')
+    monkeypatch.setenv('POPPY_CLIENT_ID', 'client')
+    async def pairwise(issuer): return 'pairwise'
+    monkeypatch.setattr(auth, '_identity', lambda *a, **kw: ('client', None, pairwise, None))
+    async def discover(domain): return SimpleNamespace(identifier='issuer')
+    monkeypatch.setattr(auth, 'discover_async', discover)
+    root, path = auth._state('example.com')
+    old = Tokens('old-access', 'Bearer', 'old-secret', frozenset({'old', 'keep'}), None,
+                 issuer='issuer', client_id='client', user_id='pairwise')
+    before = auth._pack(old, 'example.com')
+    auth._write(root, path, before)
+    calls = []
+    class Flow:
+        def __init__(self, company, client_id, *args, **kwargs):
+            self.company, self.client_id, self.poll_after = company, client_id, 0
+        async def start(self, scopes):
+            assert scopes == ['keep', 'new']
+            return {'organization': 'Example', 'domain': 'example.com', 'verification_uri': 'https://example.com', 'user_code': 'CODE'}
+        async def poll(self):
+            return Tokens('new-access', 'Bearer', 'new-secret', frozenset({'keep'}), None, issuer='issuer', client_id='client')
+        async def revoke(self, tokens):
+            calls.append(tokens.refresh_token)
+            assert auth._read(path)['refresh_token'] == 'new-secret'
+            tokens.refresh_status = 'unknown'
+            if len(calls) == 1: raise OAuthError('network_error')
+            tokens.refresh_status = 'revoked'
+        async def aclose(self): pass
+    async def direct(*args, **kwargs):
+        return Tokens('new-access', 'Bearer', 'new-secret', frozenset({'keep'}), None, issuer='issuer', client_id='client'), 1
+    monkeypatch.setattr(auth, 'DeviceSignIn', Flow)
+    monkeypatch.setattr(auth, '_direct_sign_in', direct)
+    monkeypatch.setattr('builtins.input', lambda _: 'SAME ACCOUNT')
+    with pytest.raises(auth._CleanupFailed):
+        asyncio.run(auth.run(action, 'example.com', ['keep', 'new'], port=1234, replace=True))
+    saved = auth._read(path)
+    assert saved['grant_scopes'] == ['keep'] and saved['cleanup_pending']['refresh_status'] == 'unknown'
+    assert saved['cleanup_pending']['refresh_token'] == 'old-secret'
+    with pytest.raises(ValueError):
+        asyncio.run(auth.run(action, 'example.com', ['keep'], port=1234, replace=True))
+    asyncio.run(auth.run('cleanup', 'example.com', []))
+    assert 'cleanup_pending' not in auth._read(path) and calls == ['old-secret', 'old-secret']
+    output = capsys.readouterr().out
+    assert 'Scopes not requested: old' in output and 'Granted scopes: keep' in output
+    assert 'Replacement is saved locally' in output and 'old-secret' not in output and 'new-secret' not in output
+
+
+def test_cleanup_never_revokes_current_token_after_rotation(monkeypatch, tmp_path):
+    monkeypatch.setenv('POPPY_STATE_DIR', str(tmp_path))
+    monkeypatch.setenv('POPPY_USER_ID', 'user')
+    monkeypatch.setenv('POPPY_CLIENT_ID', 'client')
+    async def pairwise(issuer): return 'pairwise'
+    monkeypatch.setattr(auth, '_identity', lambda *a, **kw: ('client', None, pairwise, None))
+    async def discover(domain): return SimpleNamespace(identifier='issuer')
+    monkeypatch.setattr(auth, 'discover_async', discover)
+    class Flow:
+        def __init__(self, company, client_id, *a, **kw): self.company, self.client_id = company, client_id
+        async def revoke(self, token): pytest.fail('must never revoke the active refresh token')
+        async def aclose(self): pass
+    monkeypatch.setattr(auth, 'DeviceSignIn', Flow)
+    root, path = auth._state('example.com')
+    token = Tokens('access', 'Bearer', 'same', frozenset({'read'}), None, issuer='issuer', client_id='client', user_id='pairwise')
+    saved = auth._pack(token, 'example.com')
+    saved['cleanup_pending'] = auth._pack(token, 'example.com')
+    auth._write(root, path, saved)
+    asyncio.run(auth.run('cleanup', 'example.com', []))
+    assert 'cleanup_pending' not in auth._read(path)
+
+
+def test_replacement_with_same_refresh_token_never_revokes(monkeypatch, tmp_path):
+    monkeypatch.setenv('POPPY_STATE_DIR', str(tmp_path))
+    monkeypatch.setenv('POPPY_USER_ID', 'user')
+    monkeypatch.setenv('POPPY_CLIENT_ID', 'client')
+    async def pairwise(issuer): return 'pairwise'
+    monkeypatch.setattr(auth, '_identity', lambda *a, **kw: ('client', None, pairwise, None))
+    async def discover(domain): return SimpleNamespace(identifier='issuer')
+    monkeypatch.setattr(auth, 'discover_async', discover)
+    monkeypatch.setattr('builtins.input', lambda _: 'SAME ACCOUNT')
+    class Flow:
+        def __init__(self, *a, **kw): pass
+        async def revoke(self, token): pytest.fail('identical token must not be revoked')
+        async def aclose(self): pass
+    async def direct(*a, **kw):
+        return Tokens('new', 'Bearer', 'same', frozenset({'new'}), None, issuer='issuer', client_id='client'), 1
+    monkeypatch.setattr(auth, 'DeviceSignIn', Flow)
+    monkeypatch.setattr(auth, '_direct_sign_in', direct)
+    root, path = auth._state('example.com')
+    token = Tokens('old', 'Bearer', 'same', frozenset({'old'}), None, issuer='issuer', client_id='client', user_id='pairwise')
+    auth._write(root, path, auth._pack(token, 'example.com'))
+    asyncio.run(auth.run('direct-sign-in', 'example.com', ['new'], port=1234, replace=True))
+    assert auth._read(path)['grant_scopes'] == ['new'] and 'cleanup_pending' not in auth._read(path)
+
+
+@pytest.mark.parametrize('grouped', [False, True])
+def test_disconnect_attempts_active_after_old_cleanup_fails(monkeypatch, tmp_path, grouped):
+    monkeypatch.setenv('POPPY_STATE_DIR', str(tmp_path))
+    monkeypatch.setenv('POPPY_USER_ID', 'user')
+    monkeypatch.setenv('POPPY_CLIENT_ID', 'client')
+    async def pairwise(issuer): return 'pairwise'
+    monkeypatch.setattr(auth, '_identity', lambda *a, **kw: ('client', None, pairwise, None))
+    async def discover(domain): return SimpleNamespace(identifier='https://issuer.example', issuer_metadata={
+        'issuer': 'https://issuer.example', 'revocation_endpoint': 'https://issuer.example/revoke'})
+    async def safe(url): pass
+    monkeypatch.setattr(auth, 'discover_async', discover)
+    monkeypatch.setattr(auth, '_assert_safe_url', safe)
+    calls = []
+    class Flow:
+        def __init__(self, company, client_id, *a, **kw): self.company, self.client_id = company, client_id
+        async def revoke(self, token):
+            calls.append(token.refresh_token)
+            if token.refresh_token == 'old':
+                token.refresh_status = 'unknown'
+                raise OAuthError('network_error')
+            token.refresh_status = 'revoked'
+        async def aclose(self): pass
+    monkeypatch.setattr(auth, 'DeviceSignIn', Flow)
+    root, path = auth._state('example.com')
+    def pack(value):
+        return auth._pack(Tokens('access', 'Bearer', value, frozenset({'read'}), None,
+                                 issuer='https://issuer.example', client_id='client', user_id='pairwise'), 'example.com')
+    data = pack('active')
+    data['cleanup_pending'] = pack('old')
+    auth._write(root, path, data)
+    if grouped:
+        _, other = auth._state('other.example')
+        data2 = pack('other')
+        data2['domain'] = 'other.example'
+        auth._write(root, other, data2)
+    with pytest.raises(ValueError):
+        asyncio.run(auth.run('disconnect', 'example.com', [], same_account=['other.example'] if grouped else ()))
+    saved = auth._read(path)
+    assert saved['refresh_status'] == 'revoked' and saved['cleanup_pending']['refresh_token'] == 'old'
+    assert calls[:2] == ['old', 'active']
+    assert ('other' in calls) == grouped
+
+
+def test_replace_decline_does_not_change_existing_credential(monkeypatch, tmp_path):
+    monkeypatch.setenv('POPPY_STATE_DIR', str(tmp_path))
+    monkeypatch.setenv('POPPY_USER_ID', 'user')
+    monkeypatch.setenv('POPPY_CLIENT_ID', 'client')
+    async def pairwise(issuer): return 'pairwise'
+    monkeypatch.setattr(auth, '_identity', lambda *a, **kw: ('client', None, pairwise, None))
+    async def discover(domain): return SimpleNamespace(identifier='issuer')
+    monkeypatch.setattr(auth, 'discover_async', discover)
+    monkeypatch.setattr('builtins.input', lambda _: 'NO')
+    root, path = auth._state('example.com')
+    token = Tokens('access', 'Bearer', 'refresh', frozenset({'read'}), None, issuer='issuer', client_id='client', user_id='pairwise')
+    before = auth._pack(token, 'example.com')
+    auth._write(root, path, before)
+    asyncio.run(auth.run('sign-in', 'example.com', ['new'], replace=True))
+    assert auth._read(path) == before
+
+
+def test_refresh_preserves_pending_cleanup_on_success_and_failure(monkeypatch, tmp_path):
+    monkeypatch.setenv('POPPY_STATE_DIR', str(tmp_path))
+    monkeypatch.setenv('POPPY_USER_ID', 'user')
+    monkeypatch.setenv('POPPY_CLIENT_ID', 'client')
+    monkeypatch.setattr(auth, '_identity', lambda *a, **kw: ('client', None, None, None))
+    async def discover(domain): return SimpleNamespace(identifier='issuer')
+    monkeypatch.setattr(auth, 'discover_async', discover)
+    class Flow:
+        fail = False
+        def __init__(self, *a, **kw): pass
+        async def refresh(self, token):
+            if self.fail:
+                raise OAuthError('invalid_grant')
+            return Tokens('new', 'Bearer', 'rotated', token.scopes, None, issuer='issuer', client_id='client', user_id='pairwise')
+        async def aclose(self): pass
+    monkeypatch.setattr(auth, 'DeviceSignIn', Flow)
+    root, path = auth._state('example.com')
+    token = Tokens('access', 'Bearer', 'current', frozenset({'read'}), None, issuer='issuer', client_id='client', user_id='pairwise')
+    before = auth._pack(token, 'example.com')
+    before['cleanup_pending'] = auth._pack(token, 'example.com')
+    before['cleanup_pending']['refresh_token'] = 'old'
+    auth._write(root, path, before)
+    asyncio.run(auth.run('refresh', 'example.com', []))
+    assert auth._read(path)['cleanup_pending'] == before['cleanup_pending']
+    Flow.fail = True
+    with pytest.raises(OAuthError): asyncio.run(auth.run('refresh', 'example.com', []))
+    saved = auth._read(path)
+    assert saved['refresh_token'] == 'rotated' and saved['cleanup_pending'] == before['cleanup_pending']
+
+
+
+
 def test_selected_disconnect_preflight_partial_failure_and_retry(monkeypatch, tmp_path, capsys):
     monkeypatch.setenv('POPPY_STATE_DIR', str(tmp_path))
     monkeypatch.setenv('POPPY_USER_ID', 'local-user')
@@ -263,12 +450,14 @@ def test_read_requires_operator_consent_and_refreshes_legacy_token(monkeypatch, 
     legacy = auth._pack(token, 'example.com')
     legacy.pop('access_expires_at')
     legacy.pop('resource')
+    legacy['cleanup_pending'] = {'refresh_token': 'pending-secret'}
     auth._write(root, path, legacy)
     answers = iter(['{"id":"page"}', 'READ', 'SEND'])
     monkeypatch.setattr('builtins.input', lambda _: next(answers))
     asyncio.run(auth.run('read', 'example.com', [], operation='activity'))
     saved = auth._read(path)
     assert saved['refresh_token'] == 'rotated-secret' and saved['resource'] == 'https://api.example/service'
+    assert saved['cleanup_pending'] == {'refresh_token': 'pending-secret'}
     assert saved['access_expires_at'] is not None and saved['user_id'] == 'pairwise-user'
     assert seen == [('refresh', required_scopes or None, 'https://api.example/service'), ('read', 'activity', {'id': 'page'}, 'https://api.example/service')]
     output = capsys.readouterr().out
@@ -308,3 +497,37 @@ def test_read_cancellation_does_not_refresh_or_send(monkeypatch, tmp_path):
     monkeypatch.setattr('builtins.input', lambda _: next(answers))
     asyncio.run(auth.run('read', 'example.com', [], operation='activity'))
     assert auth._read(path) == before
+
+
+def test_read_missing_scope_guides_replacement_without_refresh(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv('POPPY_STATE_DIR', str(tmp_path))
+    monkeypatch.setenv('POPPY_USER_ID', 'user')
+    monkeypatch.setenv('POPPY_CLIENT_ID', 'client')
+    monkeypatch.setattr(auth, '_identity', lambda *a, **kw: ('client', None, None, None))
+    async def discover(domain): return SimpleNamespace(identifier='issuer')
+    monkeypatch.setattr(auth, 'discover_async', discover)
+    class Flow:
+        def __init__(self, *args, **kwargs): pass
+        async def refresh(self, *a, **kw): pytest.fail('no refresh')
+        async def aclose(self): pass
+    class Session:
+        def __init__(self, *a, **kw): self.company = SimpleNamespace(identifier='issuer')
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): pass
+        async def task_coverage(self): return {}
+    class API:
+        @classmethod
+        async def load(cls, *a, **kw): return cls()
+        def account_operations(self): return [{'operation_id': 'activity', 'scope_options': [['pages:read']]}]
+        async def signed_in_get(self, *a, **kw): pytest.fail('no read')
+    monkeypatch.setattr(auth, 'DeviceSignIn', Flow)
+    monkeypatch.setattr(auth, 'SignedOutSession', Session)
+    monkeypatch.setattr(auth, 'ReadOnlyAPI', API)
+    root, path = auth._state('example.com')
+    token = Tokens('secret', 'Bearer', 'refresh', frozenset({'basic'}), None, issuer='issuer', client_id='client')
+    before = auth._pack(token, 'example.com')
+    auth._write(root, path, before)
+    with pytest.raises(ValueError): asyncio.run(auth.run('read', 'example.com', [], operation='activity'))
+    assert auth._read(path) == before
+    output = capsys.readouterr().out
+    assert 'basic' in output and 'pages:read' in output and '--replace' in output and 'secret' not in output

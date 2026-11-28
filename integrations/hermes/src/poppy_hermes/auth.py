@@ -13,7 +13,7 @@ from pathlib import Path
 
 from cryptography.hazmat.primitives import serialization
 from poppy_agent import discover_async, _assert_safe_url, _authorize_url, _fetch, _safe_client
-from poppy_agent.oauth import DeviceSignIn, DirectSignIn, OAuthError, Tokens, _url
+from poppy_agent.oauth import DeviceSignIn, DirectSignIn, OAuthError, Tokens, _url, _scopes
 from poppy_agent.openapi import ReadOnlyAPI
 from poppy_agent.session import SignedOutSession
 from .host import _identity
@@ -91,7 +91,7 @@ def _unpack(data):
                   user_id=data.get('user_id'))
 
 
-async def _direct_sign_in(company, client_id, signer, pairwise, authorize, root, path, domain, scopes, port):
+async def _direct_sign_in(company, client_id, signer, pairwise, authorize, root, path, domain, scopes, port, *, persist=True):
     if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
         raise ValueError('An explicit loopback port is required')
     async with _safe_client() as http:
@@ -121,12 +121,53 @@ async def _direct_sign_in(company, client_id, signer, pairwise, authorize, root,
         print('Open this local URL in your own browser:', listener.launch_url, flush=True)
         tokens, issued_at = await asyncio.wait_for(listener.callback, timeout=min(180, details['expires_in'] or 180))
         tokens.bind_user(await pairwise(company.identifier))
-        _write(root, path, _pack(tokens, domain, issued_at=issued_at))
-        print('Connected')
+        if persist:
+            _write(root, path, _pack(tokens, domain, issued_at=issued_at))
+            print('Connected')
+        return tokens, issued_at
     finally:
         await listener.close()
         if flow is not None:
             await flow.aclose()
+
+
+def _keep_cleanup(saved, previous):
+    if previous and previous.get('cleanup_pending') is not None:
+        saved['cleanup_pending'] = previous['cleanup_pending']
+    return saved
+
+
+class _CleanupFailed(Exception):
+    pass
+
+
+async def _cleanup(root, path, stored, flow, domain, pairwise):
+    old = stored.get('cleanup_pending')
+    if old is None:
+        raise ValueError('No pending cleanup')
+    if (old.get('issuer') != flow.company.identifier or old.get('client_id') != flow.client_id
+            or old.get('domain', '').lower().rstrip('.') != domain.lower().rstrip('.')
+            or old.get('user_id') != await pairwise(flow.company.identifier)):
+        raise ValueError('Cleanup credential identity mismatch')
+    if stored.get('refresh_token') and old.get('refresh_token') == stored['refresh_token']:
+        stored.pop('cleanup_pending')
+        _write(root, path, stored)
+        print('Previous credential matches the current token; no revocation was sent')
+        return
+    token = _unpack(old)
+    old['refresh_status'] = 'unknown'
+    _write(root, path, stored)
+    try:
+        await flow.revoke(token)
+    except Exception as exc:
+        raise _CleanupFailed() from exc
+    finally:
+        if token.refresh_status == 'revoked':
+            stored.pop('cleanup_pending')
+        else:
+            stored['cleanup_pending'] = _pack(token, old['domain'])
+        _write(root, path, stored)
+    print('Previous credential revocation accepted; account-wide revocation is not confirmed')
 
 
 async def _disconnect_selected(root, domains):
@@ -155,6 +196,12 @@ async def _disconnect_selected(root, domains):
                 raise ValueError('Selected issuer metadata does not match')
             if selected_authorize is not None:
                 await _authorize_url(endpoint, selected_authorize)
+            pending = stored.get('cleanup_pending')
+            if pending is not None:
+                if (not isinstance(pending, dict) or pending.get('issuer') != issuer or pending.get('client_id') != client_id
+                        or pending.get('domain', '').lower().rstrip('.') != domain or pending.get('user_id') != await selected_pairwise(issuer)):
+                    raise ValueError('Cleanup credential identity mismatch')
+                _unpack(pending)
             if stored.get('refresh_status') == 'revoked':
                 if stored.get('issuer', issuer) != issuer:
                     raise ValueError('Selected credential issuer changed')
@@ -168,10 +215,16 @@ async def _disconnect_selected(root, domains):
                 raise ValueError('Selected credential cannot be revoked')
             selected.append((domain, path, stored, tokens))
 
-        if any(tokens is not None for _, _, _, tokens in selected):
+        if any(tokens is not None or stored.get('cleanup_pending') is not None for _, _, stored, tokens in selected):
             flow = DeviceSignIn(anchor, client_id, signer, authorize_destination=authorize)
         failed = False
         for domain, path, stored, tokens in selected:
+            if stored.get('cleanup_pending') is not None:
+                try:
+                    await _cleanup(root, path, stored, flow, domain, pairwise)
+                except _CleanupFailed:
+                    failed = True
+                    print(_display(domain) + ': previous credential cleanup failed; attempting current credential')
             if tokens is None:
                 print(_display(domain) + ': already revoked locally')
                 continue
@@ -186,7 +239,7 @@ async def _disconnect_selected(root, domains):
                 saved = {'refresh_status': 'revoked', 'issuer': issuer} if tokens.refresh_status == 'revoked' else _pack(tokens, domain)
                 if tokens.refresh_status != 'revoked':
                     saved['access_expires_at'] = stored.get('access_expires_at')
-                _write(root, path, saved)
+                _write(root, path, _keep_cleanup(saved, stored))
             if tokens.refresh_status == 'revoked':
                 print(_display(domain) + ': revocation accepted')
         print('Only selected credentials were processed; account-wide revocation is not confirmed.')
@@ -197,7 +250,11 @@ async def _disconnect_selected(root, domains):
             await flow.aclose()
 
 
-async def run(action, domain, scopes, *, operation=None, api_index=0, port=None, same_account=()):
+async def run(action, domain, scopes, *, operation=None, api_index=0, port=None, same_account=(), replace=False):
+    if replace and (action not in ('sign-in', 'direct-sign-in') or same_account):
+        raise ValueError('Replacement requires a sign-in action')
+    if replace:
+        desired = _scopes(scopes)
     if same_account:
         if action != 'disconnect':
             raise ValueError('Same-account selection requires disconnect')
@@ -218,11 +275,13 @@ async def run(action, domain, scopes, *, operation=None, api_index=0, port=None,
         stored = _read(path)
         if action == 'status':
             print('Not connected' if stored is None else 'Credential status: ' + _display(stored['refresh_status']))
+            if stored and stored.get('cleanup_pending') is not None:
+                print('Previous credential cleanup pending')
             return
         if action == 'forget':
             if stored is None:
                 raise ValueError('No credential for this user and company')
-            if input('Delete local credential without confirming remote revocation? Type FORGET: ') != 'FORGET':
+            if input('Delete local credential and any pending cleanup without confirming remote revocation? Type FORGET: ') != 'FORGET':
                 print('Local credential retained')
                 return
             path.unlink()
@@ -233,38 +292,77 @@ async def run(action, domain, scopes, *, operation=None, api_index=0, port=None,
                 os.close(directory)
             print('Local credential deleted; remote revocation was not confirmed')
             return
-        if action in ('sign-in', 'direct-sign-in') and stored is not None and stored['refresh_status'] != 'revoked':
+        if action in ('sign-in', 'direct-sign-in') and stored is not None and stored.get('cleanup_pending') is not None:
+            raise ValueError('Clean up the previous credential first')
+        if replace and (stored is None or stored.get('refresh_status') != 'ready'):
+            raise ValueError('A ready credential is required for replacement')
+        if not replace and action in ('sign-in', 'direct-sign-in') and stored is not None and stored['refresh_status'] != 'revoked':
+            print('A credential is already connected. To request a different full set of scopes, use sign-in --replace with explicit --scope values.')
             raise ValueError('A credential already exists; disconnect it first')
-        if action not in ('sign-in', 'direct-sign-in') and (stored is None or stored['refresh_status'] == 'revoked'):
+        if action not in ('sign-in', 'direct-sign-in', 'cleanup') and (stored is None or (stored['refresh_status'] == 'revoked' and not (action == 'disconnect' and stored.get('cleanup_pending') is not None))):
             raise ValueError('No credential for this user and company')
+        if action == 'cleanup' and (stored is None or stored.get('cleanup_pending') is None):
+            raise ValueError('No pending cleanup')
         client_id, signer, pairwise_user_id, authorize = _identity(domain, destinations_env='POPPY_AUTH_DESTINATIONS')
         company = await discover_async(domain)
         if stored is not None and stored['refresh_status'] != 'revoked' and stored['issuer'] != company.identifier:
             raise ValueError('Company issuer changed; existing credential retained')
-        if action == 'direct-sign-in':
-            await _direct_sign_in(company, client_id, signer, pairwise_user_id, authorize, root, path, domain, scopes, port)
-            return
+        if replace:
+            if (stored.get('domain', '').lower().rstrip('.') != domain.lower().rstrip('.') or stored.get('client_id') != client_id
+                    or stored.get('issuer') != company.identifier or stored.get('user_id') != await pairwise_user_id(company.identifier)):
+                raise ValueError('Existing credential identity does not match')
+            old = _unpack(stored)
+            if not isinstance(old.refresh_token, str) or not old.refresh_token:
+                raise ValueError('Existing credential has no refresh token')
+            print('Current granted scopes:', ', '.join(_display(scope) for scope in sorted(old.grant_scopes)))
+            print('Desired full scopes:', ', '.join(_display(scope) for scope in sorted(desired)))
+            print('Scopes not requested:', ', '.join(_display(scope) for scope in sorted(old.grant_scopes - desired)) or '(none)')
+            print('After saving the new grant, the previous token will be revoked; the issuer may revoke related tokens too.')
+            if input('Confirm sign-in to the same merchant account. Type SAME ACCOUNT: ') != 'SAME ACCOUNT':
+                print('Replacement cancelled; existing credential retained')
+                return
         flow = DeviceSignIn(company, client_id, signer, authorize_destination=authorize)
         try:
-            if action == 'sign-in':
-                details = await flow.start(scopes)
-                print('Company:', _display(details['organization']), '(' + _display(details['domain']) + ')')
-                print('Open:', _display(details['verification_uri']))
-                print('Code:', _display(details['user_code']), flush=True)
-                while True:
-                    await asyncio.sleep(flow.poll_after)
-                    try:
-                        issued_at = time.time()
-                        tokens = await flow.poll()
-                        break
-                    except OAuthError as exc:
-                        if exc.code not in ('authorization_pending', 'slow_down', 'poll_too_early', 'retry_later'):
-                            raise
-                        if exc.retry_after:
-                            await asyncio.sleep(exc.retry_after)
+            if action == 'cleanup':
+                await _cleanup(root, path, stored, flow, domain, pairwise_user_id)
+            elif action in ('sign-in', 'direct-sign-in'):
+                if action == 'direct-sign-in':
+                    result = await _direct_sign_in(company, client_id, signer, pairwise_user_id, authorize, root, path, domain, scopes, port, persist=False)
+                    if result is None:
+                        return
+                    tokens, issued_at = result
+                else:
+                    details = await flow.start(scopes)
+                    print('Company:', _display(details['organization']), '(' + _display(details['domain']) + ')')
+                    print('Open:', _display(details['verification_uri']))
+                    print('Code:', _display(details['user_code']), flush=True)
+                    while True:
+                        await asyncio.sleep(flow.poll_after)
+                        try:
+                            issued_at = time.time()
+                            tokens = await flow.poll()
+                            break
+                        except OAuthError as exc:
+                            if exc.code not in ('authorization_pending', 'slow_down', 'poll_too_early', 'retry_later'):
+                                raise
+                            if exc.retry_after:
+                                await asyncio.sleep(exc.retry_after)
                 tokens.bind_user(await pairwise_user_id(company.identifier))
-                _write(root, path, _pack(tokens, domain, issued_at=issued_at))
-                print('Connected')
+                if tokens.issuer != company.identifier or tokens.client_id != client_id:
+                    raise ValueError('New credential identity mismatch')
+                saved = _pack(tokens, domain, issued_at=issued_at)
+                if replace and tokens.refresh_token != old.refresh_token:
+                    saved['cleanup_pending'] = stored
+                _write(root, path, saved)
+                print('Replacement saved' if replace else 'Connected')
+                if replace:
+                    print('Granted scopes:', ', '.join(_display(scope) for scope in sorted(tokens.grant_scopes)))
+                    if saved.get('cleanup_pending') is not None:
+                        try:
+                            await _cleanup(root, path, saved, flow, domain, pairwise_user_id)
+                        except Exception:
+                            print('Replacement is saved locally; previous credential cleanup remains pending. Run cleanup for this domain. The issuer may have affected the new grant.')
+                            raise
             elif action == 'read':
                 _, _, pairwise, api_authorize = _identity(domain, destinations_env='POPPY_API_DESTINATIONS')
                 async with SignedOutSession(domain, client_id=client_id, pairwise_user_id=pairwise,
@@ -279,6 +377,10 @@ async def run(action, domain, scopes, *, operation=None, api_index=0, port=None,
                     token = _unpack(stored)
                     selected_scopes = next((option for option in selected['scope_options'] if set(option) <= token.grant_scopes), None)
                     if selected_scopes is None:
+                        print('Current granted scopes:', ', '.join(_display(scope) for scope in sorted(token.grant_scopes)))
+                        if selected['scope_options']:
+                            print('One required scope alternative:', ', '.join(_display(scope) for scope in selected['scope_options'][0][:20]))
+                        print('To request a different full set, use sign-in --replace with explicit --scope values; no account read was sent.')
                         raise ValueError('Account grant does not cover this operation')
                     resource = await api.resource_for(operation, authorize_destination=api_authorize)
                     details = json.dumps({'company': company.organization, 'coverage': coverage, 'operation': selected,
@@ -302,7 +404,7 @@ async def run(action, domain, scopes, *, operation=None, api_index=0, port=None,
                         saved = _pack(token, domain, issued_at=issued_at if refreshed else None)
                         if not refreshed:
                             saved['access_expires_at'] = stored.get('access_expires_at')
-                        _write(root, path, saved)
+                        _write(root, path, _keep_cleanup(saved, stored))
                     def approve(url):
                         if len(url) > 4000:
                             return False
@@ -317,6 +419,24 @@ async def run(action, domain, scopes, *, operation=None, api_index=0, port=None,
                         print('Required scope:', _display(response.required_scope))
                     print(json.dumps(response.data, ensure_ascii=True))
             else:
+                cleanup_failed = False
+                if action == 'disconnect' and stored.get('cleanup_pending') is not None:
+                    pending = stored['cleanup_pending']
+                    if (pending.get('issuer') != company.identifier or pending.get('client_id') != client_id
+                            or pending.get('domain', '').lower().rstrip('.') != domain.lower().rstrip('.')
+                            or pending.get('user_id') != await pairwise_user_id(company.identifier)):
+                        raise ValueError('Cleanup credential identity mismatch')
+                    _unpack(pending)
+                    try:
+                        await _cleanup(root, path, stored, flow, domain, pairwise_user_id)
+                    except _CleanupFailed:
+                        cleanup_failed = True
+                        print('Previous credential cleanup failed; attempting current credential')
+                    if stored['refresh_status'] == 'revoked':
+                        print(_display(domain) + ': current credential was already revoked locally')
+                        if cleanup_failed:
+                            raise ValueError('Previous credential cleanup failed')
+                        return
                 tokens = _unpack(stored)
                 stored['refresh_status'] = 'unknown'
                 _write(root, path, stored)
@@ -333,8 +453,10 @@ async def run(action, domain, scopes, *, operation=None, api_index=0, port=None,
                              else _pack(tokens, domain, issued_at=issued_at if refreshed else None))
                     if not refreshed and tokens.refresh_status != 'revoked':
                         saved['access_expires_at'] = stored.get('access_expires_at')
-                    _write(root, path, saved)
+                    _write(root, path, _keep_cleanup(saved, stored))
                 print('Refreshed' if action == 'refresh' else _display(domain) + ': revocation accepted for this credential; account-wide revocation is not confirmed')
+                if cleanup_failed:
+                    raise ValueError('Previous credential cleanup failed')
         finally:
             await flow.aclose()
     finally:
@@ -343,18 +465,19 @@ async def run(action, domain, scopes, *, operation=None, api_index=0, port=None,
 
 def main():
     parser = argparse.ArgumentParser(description='Manage Poppy sign-in from a private operator terminal')
-    parser.add_argument('action', choices=('sign-in', 'direct-sign-in', 'status', 'refresh', 'disconnect', 'forget', 'read'))
+    parser.add_argument('action', choices=('sign-in', 'direct-sign-in', 'status', 'refresh', 'disconnect', 'forget', 'read', 'cleanup'))
     parser.add_argument('domain')
     parser.add_argument('--scope', action='append', default=[])
     parser.add_argument('--operation')
     parser.add_argument('--api-index', type=int, default=0)
     parser.add_argument('--port', type=int)
     parser.add_argument('--same-account', action='append', default=[], metavar='DOMAIN', help='also disconnect this explicitly selected same-account domain')
+    parser.add_argument('--replace', action='store_true', help='replace an existing grant after confirming the same account')
     args = parser.parse_args()
     if not os.isatty(0) or not os.isatty(1):
         parser.error('Use a private interactive terminal')
     try:
-        asyncio.run(run(args.action, args.domain, args.scope, operation=args.operation, api_index=args.api_index, port=args.port, same_account=args.same_account))
+        asyncio.run(run(args.action, args.domain, args.scope, operation=args.operation, api_index=args.api_index, port=args.port, same_account=args.same_account, replace=args.replace))
     except Exception as exc:
         print('Sign-in operation failed:', exc.code if isinstance(exc, OAuthError) else 'configuration or state error')
         raise SystemExit(1)

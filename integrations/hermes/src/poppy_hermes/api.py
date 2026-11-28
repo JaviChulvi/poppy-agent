@@ -55,10 +55,31 @@ class APIHost:
                     if not isinstance(domain, str) or isinstance(api_index, bool) or not isinstance(api_index, int) or not 0 <= api_index < 20 or len(self.sessions) >= 32:
                         return {"success": False, "error": "invalid_input_or_session_limit"}
                     if not identity_configured():
+                        if action == 'prepare_skills':
+                            from poppy_agent import discover_async
+                            from . import _task_route_status
+                            try:
+                                company = await discover_async(domain)
+                            except Exception:
+                                return {'success': False, 'error': 'discovery_failed', 'message': 'Could not discover the company; task guidance availability is unknown.'}
+                            status = _task_route_status(company)
+                            if status != 'available':
+                                messages = {'unsupported_protocol': 'Task guidance preparation supports Poppy 1.x only.',
+                                            'coverage_not_advertised': 'This company does not advertise a task coverage endpoint; published guides were not checked.',
+                                            'invalid_tasks_endpoint': 'The advertised task coverage endpoint is invalid; published guides were not checked.'}
+                                return {'success': False, 'error': status, 'message': messages[status]}
                         return identity_error()
                     client_id, signer, pairwise, authorize = _identity(domain, destinations_env="POPPY_API_DESTINATIONS")
                     current = SignedOutSession(domain, client_id=client_id, pairwise_user_id=pairwise, signer=signer, authorize_destination=authorize)
-                    await current.__aenter__()
+                    try:
+                        await current.__aenter__()
+                    except ValueError:
+                        company = getattr(current, 'company', None)
+                        version = getattr(company, 'protocol_version', None)
+                        if action == 'prepare_skills' and isinstance(version, str) and not version.startswith('1.'):
+                            current = None
+                            return {'success': False, 'error': 'unsupported_protocol', 'message': 'Task guidance preparation supports Poppy 1.x only.'}
+                        raise
                     try:
                         coverage = await current.task_coverage()
                         coverage_state = "available" if coverage is not None else "not_advertised"
