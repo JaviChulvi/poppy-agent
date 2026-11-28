@@ -236,7 +236,7 @@ class SignedOutConversation:
         """Attach host-verified account credentials without changing the current Session."""
         from .oauth import Tokens
         async with self._lock:
-            if self._read_only:
+            if self._read_only and self._account_key is None:
                 raise ValueError("Checkpoint permits reads only")
             if self._direct_parent is not None and self._account_key is None:
                 raise ValueError("Direct conversation is bound to a signed-out parent")
@@ -277,11 +277,9 @@ class SignedOutConversation:
         return self._export_checkpoint(allow_accepted_close=False)
 
     def export_read_checkpoint(self):
-        """Export a delivered signed-out cursor after close for strict read-only resumption."""
+        """Export a delivered cursor after close for strict read-only resumption."""
         if not self._close_accepted:
             raise ValueError("Close has not been accepted")
-        if self._account_key is not None or self._account_tokens is not None:
-            raise ValueError("Read-only checkpoint requires a signed-out conversation")
         return self._export_checkpoint(allow_accepted_close=True)
 
     def _export_checkpoint(self, *, allow_accepted_close):
@@ -334,8 +332,6 @@ class SignedOutConversation:
         except Exception as exc:
             raise ValueError("Conversation checkpoint version is incompatible") from exc
         account, cid, cursor = checkpoint['account_key'], checkpoint['conversation_id'], checkpoint['cursor']
-        if checkpoint['version'] == 2 and account is not None:
-            raise ValueError("Read-only checkpoint requires a signed-out conversation")
         if ((account is not None and (not isinstance(account, str) or not account or len(account) > 1024))
                 or not isinstance(cid, str) or not _ID.fullmatch(cid)
                 or (cursor is not None and (not isinstance(cursor, str) or not _ID.fullmatch(cursor)))):

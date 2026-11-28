@@ -1971,15 +1971,9 @@ def test_accepted_close_read_checkpoint_requires_delivered_cursor(monkeypatch):
             await c.read_events(wait=0, allow_cursor_replay=False)
             with pytest.raises(ValueError, match='checkpoint'): c.export_read_checkpoint()
             c.acknowledge_events()
-            c._account_key = 'account'
-            with pytest.raises(ValueError, match='signed-out'): c.export_read_checkpoint()
-            c._account_key = None
             checkpoint = c.export_read_checkpoint()
             assert checkpoint['cursor'] == 'c2' and checkpoint['version'] == 2
             with pytest.raises(ValueError, match='checkpoint'): c.export_checkpoint()
-        async with _conversation(key) as invalid:
-            with pytest.raises(ValueError, match='signed-out'):
-                invalid.resume_checkpoint({**checkpoint, 'account_key': 'account'})
         async with _conversation(key) as resumed:
             resumed.resume_checkpoint(checkpoint)
             assert resumed.cursor == 'c2'
@@ -2037,5 +2031,43 @@ def test_account_bound_direct_child_requires_matching_account_for_start_and_resu
             await resumed.attach_account(tokens(key), account_key='account-a', required_scopes={'read'}, authorize_account=approve)
             await resumed.close()
         assert len(requests) == 3
+        assert all(request.headers.get('authorization') == 'Bearer private-access' for request in requests)
+    asyncio.run(run())
+
+
+def test_account_read_checkpoint_drains_with_matching_authorized_token(monkeypatch):
+    requests = []
+    async def handler(request):
+        requests.append(request)
+        if request.url.path.endswith('/close'):
+            return httpx.Response(202, json={'conversation_id': 'cnv'})
+        return httpx.Response(200 if request.method == 'GET' else 201, json=_page(cursor='c2' if request.method == 'GET' else 'c1'))
+    async def metadata(*args, **kwargs): return None, None
+    _install_company(monkeypatch, handler)
+    monkeypatch.setattr(openapi_module, '_fetch', metadata)
+    key = ec.generate_private_key(ec.SECP256R1())
+    approve = lambda *_: True
+    async def run():
+        async with conversation(key) as original:
+            await original.attach_account(tokens(key), account_key='account-a', required_scopes={'read'}, authorize_account=approve)
+            await original.send('hello', wait=0)
+            original.acknowledge_events()
+            await original.close()
+            checkpoint = original.export_read_checkpoint()
+            assert checkpoint['version'] == 2 and checkpoint['account_key'] == 'account-a'
+        async with conversation(key) as resumed:
+            resumed.resume_checkpoint(checkpoint)
+            with pytest.raises(ProtocolError, match='credentials required'):
+                await resumed.read_events(wait=0, allow_cursor_replay=False)
+            with pytest.raises(ValueError, match='different account'):
+                await resumed.attach_account(tokens(key), account_key='account-b', required_scopes={'read'}, authorize_account=approve)
+            await resumed.attach_account(tokens(key), account_key='account-a', required_scopes={'read'}, authorize_account=approve)
+            for operation in (lambda: resumed.send('no'), lambda: resumed.close(), lambda: resumed.request_handoff(), lambda: resumed.detach_account(), lambda: resumed.read_events(wait=0)):
+                with pytest.raises(ValueError): await operation()
+            await resumed.read_events(wait=0, allow_cursor_replay=False)
+            resumed.acknowledge_events()
+            assert resumed.export_read_checkpoint()['account_key'] == 'account-a'
+        assert len(requests) == 3
+        assert requests[-1].method == 'GET' and requests[-1].url.params['cursor'] == 'c1'
         assert all(request.headers.get('authorization') == 'Bearer private-access' for request in requests)
     asyncio.run(run())
