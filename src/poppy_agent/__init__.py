@@ -22,12 +22,13 @@ import httpx
 class DiscoveryError(Exception):
     """A safe error from discovery; ``code`` is suitable for programmatic use."""
 
-    def __init__(self, code: str, message: str, *, status_code: int | None = None, retry_after: int | None = None):
+    def __init__(self, code: str, message: str, *, status_code: int | None = None, retry_after: int | None = None, rate_limit_url: str | None = None):
         super().__init__(message)
         self.code = code
         self.message = message
         self.status_code = status_code
         self.retry_after = retry_after
+        self.rate_limit_url = rate_limit_url
 
 
 _rate_limits: dict[str, float] = {}
@@ -117,14 +118,66 @@ class _PublicBackend(httpcore.AsyncNetworkBackend):
         self.backend = httpcore.AnyIOBackend()
 
     async def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
-        addresses = await _resolve_addresses(host)
+        deadline = time.monotonic() + timeout if timeout is not None else None
+        try:
+            addresses = await asyncio.wait_for(_resolve_addresses(host), timeout=timeout)
+        except asyncio.TimeoutError as exc:
+            raise httpcore.ConnectTimeout() from exc
+        pending = set()
+        tasks = set()
+        winner = None
+        succeeded = False
         last_error = None
-        for address in addresses:
+        next_address = iter(addresses)
+        delay = min(0.25, timeout / 2) if timeout is not None else 0.25
+        try:
+            while True:
+                remaining = max(0, deadline - time.monotonic()) if deadline is not None else None
+                if remaining == 0:
+                    raise httpcore.ConnectTimeout()
+                address = next(next_address, None)
+                if address is not None:
+                    task = asyncio.create_task(self.backend.connect_tcp(
+                        address, port, remaining, local_address, socket_options))
+                    pending.add(task)
+                    tasks.add(task)
+                if not pending:
+                    raise last_error
+                wait = min(delay, remaining) if address is not None and remaining is not None else delay if address is not None else remaining
+                done, pending = await asyncio.wait(pending, timeout=wait, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    try:
+                        stream = task.result()
+                    except (httpcore.ConnectError, httpcore.ConnectTimeout) as exc:
+                        last_error = exc
+                    else:
+                        if winner is None:
+                            winner = stream
+                if winner is not None:
+                    succeeded = True
+                    return winner
+        finally:
+            for task in pending:
+                task.cancel()
+            async def cleanup():
+                results = await asyncio.gather(*tasks, return_exceptions=True)
+                streams = [result for result in results if not isinstance(result, BaseException)
+                           and (not succeeded or result is not winner)]
+                errors = await asyncio.gather(*(stream.aclose() for stream in streams), return_exceptions=True)
+                for error in errors:
+                    if isinstance(error, BaseException):
+                        raise error
+
+            cleanup_task = asyncio.create_task(cleanup())
             try:
-                return await self.backend.connect_tcp(address, port, timeout, local_address, socket_options)
-            except httpcore.ConnectError as exc:
-                last_error = exc
-        raise last_error
+                await asyncio.shield(cleanup_task)
+            except BaseException:
+                try:
+                    await cleanup_task
+                finally:
+                    if succeeded:
+                        await winner.aclose()
+                raise
 
     async def connect_unix_socket(self, *args, **kwargs):
         raise DiscoveryError("invalid_url", "Unix sockets are not supported")
@@ -148,7 +201,7 @@ async def _fetch(client, url, authorize_url, *, redirects=False, optional=False)
             raise DiscoveryError("invalid_url", "Expected a public HTTPS URL") from exc
         remaining = _rate_limited(url)
         if remaining is None or remaining > 0:
-            raise DiscoveryError("http_error", "Metadata request failed", status_code=429, retry_after=remaining)
+            raise DiscoveryError("http_error", "Metadata request failed", status_code=429, retry_after=remaining, rate_limit_url=url)
         try:
             await asyncio.wait_for(_assert_safe_url(url), timeout=15)
         except asyncio.TimeoutError as exc:
@@ -169,12 +222,12 @@ async def _fetch_response(client, url, *, redirects, optional):
     try:
         remaining = _rate_limited(url)
         if remaining is None or remaining > 0:
-            raise DiscoveryError("http_error", "Metadata request failed", status_code=429, retry_after=remaining)
-        async with client.stream("GET", url, headers={"Accept-Encoding": "identity"}) as response:
+            raise DiscoveryError("http_error", "Metadata request failed", status_code=429, retry_after=remaining, rate_limit_url=url)
+        async with client.stream("GET", url, headers={"Accept-Encoding": "identity", "Cache-Control": "no-cache"}) as response:
             if response.status_code == 429:
                 delay = _retry_delay(response.headers.get('retry-after', ''))
                 remaining = _rate_limited(url, delay) if delay is not None else None
-                raise DiscoveryError("http_error", "Metadata request failed", status_code=429, retry_after=remaining)
+                raise DiscoveryError("http_error", "Metadata request failed", status_code=429, retry_after=remaining, rate_limit_url=url)
             if response.is_redirect:
                 if not redirects or not response.headers.get("location"):
                     raise DiscoveryError("invalid_redirect", "Unexpected redirect")
@@ -211,7 +264,12 @@ async def _fetch_response(client, url, *, redirects, optional):
 def _version(value):
     if not isinstance(value, str) or not re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", value):
         raise DiscoveryError("invalid_document", "Invalid protocol version")
-    return tuple(map(int, value.split(".")))
+    if any(len(part) > 4300 for part in value.split(".")):
+        raise DiscoveryError("invalid_document", "Invalid protocol version")
+    try:
+        return tuple(map(int, value.split(".")))
+    except ValueError as exc:
+        raise DiscoveryError("invalid_document", "Invalid protocol version") from exc
 
 
 def _validate_document(document, host):

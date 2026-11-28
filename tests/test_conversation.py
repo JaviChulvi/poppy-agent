@@ -746,3 +746,109 @@ def test_session_recovery_unknown_close_preserves_id(monkeypatch):
             await conversation.close(request_id='close_1')
     asyncio.run(exercise())
     assert closes == [b'{"id":"close_1"}'] * 3
+
+@pytest.mark.parametrize('operation', ['create', 'send', 'read', 'close'])
+def test_version_recovery_rediscover_and_retry_once(monkeypatch, operation):
+    import base64
+    import poppy_agent
+    requests = []
+    async def handler(request):
+        claims = request.headers['poppy-session'].split('.')[1]
+        sid = json.loads(base64.urlsafe_b64decode(claims + '=' * (-len(claims) % 4)))['sid']
+        requests.append((request.method, request.url.path, request.content, sid))
+        if len(requests) == (1 if operation == 'create' else 2):
+            return httpx.Response(400, json={'error': 'version_unsupported'})
+        return httpx.Response(200 if request.method == 'GET' else (201 if request.url.path == '/conversations' else 202), json=_page())
+    _install_company(monkeypatch, handler)
+    original = poppy_agent.discover_async
+    discoveries = []
+    async def discover(domain):
+        company = await original(domain)
+        discoveries.append(domain)
+        company.protocol_version = '1.1' if len(discoveries) == 1 else '1.0'
+        return company
+    monkeypatch.setattr(poppy_agent, 'discover_async', discover)
+    async def exercise():
+        async with _conversation(ec.generate_private_key(ec.SECP256R1())) as conversation:
+            if operation != 'create':
+                await conversation.send('start', wait=0)
+            if operation == 'read':
+                await conversation.read_events(wait=0)
+            elif operation == 'close':
+                await conversation.close(request_id='close_1')
+            else:
+                await conversation.send('hello', wait=0, message_id='fixed')
+    asyncio.run(exercise())
+    assert len(discoveries) == 2
+    before, after = requests[-2:]
+    assert before[:3] == after[:3]
+    assert before[3] != after[3]
+
+
+def test_version_recovery_stops_if_version_unchanged(monkeypatch):
+    from poppy_agent.conversation import ProtocolError
+    requests = []
+    async def handler(request):
+        requests.append(request)
+        return httpx.Response(400, json={'error': 'version_unsupported'})
+    _install_company(monkeypatch, handler)
+    async def exercise():
+        async with _conversation(ec.generate_private_key(ec.SECP256R1())) as conversation:
+            with pytest.raises(ProtocolError, match='Company rejected') as exc:
+                await conversation.send('hello', wait=0)
+            assert exc.value.code == 'version_unsupported'
+            assert conversation.uncertain_message_id is None
+    asyncio.run(exercise())
+    assert len(requests) == 1
+
+
+def test_version_recovery_does_not_send_to_untrusted_endpoint(monkeypatch):
+    import poppy_agent
+    from poppy_agent.conversation import ProtocolError
+    requests = []
+    async def handler(request):
+        requests.append(request)
+        return httpx.Response(400, json={'error': 'version_unsupported'})
+    _install_company(monkeypatch, handler)
+    original = poppy_agent.discover_async
+    async def discover(domain):
+        company = await original(domain)
+        if requests:
+            company.protocol_version = '1.1'
+            company.document['agent']['protocols'][0]['endpoint'] = 'https://other.example/conversations'
+        return company
+    monkeypatch.setattr(poppy_agent, 'discover_async', discover)
+    async def exercise():
+        async with _conversation(ec.generate_private_key(ec.SECP256R1())) as conversation:
+            with pytest.raises(ProtocolError) as exc:
+                await conversation.send('private', wait=0)
+            assert exc.value.code == 'version_unsupported'
+            assert conversation.uncertain_message_id is None
+    asyncio.run(exercise())
+    assert len(requests) == 1
+
+
+def test_version_recovery_retry_unknown_preserves_message_id(monkeypatch):
+    import poppy_agent
+    from poppy_agent.conversation import OutcomeUnknown
+    requests = []
+    async def handler(request):
+        requests.append(request.content)
+        if len(requests) == 1:
+            return httpx.Response(400, json={'error': 'version_unsupported'})
+        raise httpx.ReadTimeout('lost response', request=request)
+    _install_company(monkeypatch, handler)
+    original = poppy_agent.discover_async
+    async def discover(domain):
+        company = await original(domain)
+        if requests:
+            company.protocol_version = '1.1'
+        return company
+    monkeypatch.setattr(poppy_agent, 'discover_async', discover)
+    async def exercise():
+        async with _conversation(ec.generate_private_key(ec.SECP256R1())) as conversation:
+            with pytest.raises(OutcomeUnknown):
+                await conversation.send('hello', wait=0, message_id='fixed')
+            assert conversation.uncertain_message_id == 'fixed'
+    asyncio.run(exercise())
+    assert len(requests) == 2 and requests[0] == requests[1]

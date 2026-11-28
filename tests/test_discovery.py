@@ -50,6 +50,7 @@ def test_http_errors_expose_status_code(monkeypatch, status):
     assert error.value.code == "http_error"
     assert error.value.status_code == status
     assert error.value.retry_after is None
+    assert error.value.rate_limit_url is None
 
 
 def test_invalid_and_private_domains():
@@ -117,6 +118,7 @@ def test_429_untrusted_retry_after_is_safe(monkeypatch, header, expected):
             discover('example.com')
         assert error.value.status_code == 429
         assert error.value.retry_after == expected
+        assert error.value.rate_limit_url == "https://example.com/.well-known/poppy.json"
     assert len(seen) == (1 if header.isdigit() and header != '0' else 2)
 
 
@@ -429,3 +431,195 @@ def test_authorization_delay_is_outside_network_timeout(monkeypatch):
         time.sleep(0.05)
         return True
     assert discover("example.com", authorize_url=authorize).protocol_version == "1.0"
+
+
+def test_transport_tries_next_address_within_timeout(monkeypatch):
+    import httpcore
+    from poppy_agent import _PublicBackend
+
+    async def run():
+        monkeypatch.setattr('poppy_agent._resolve_addresses', lambda host: asyncio.sleep(0, result=['2001:4860:4860::8888', '8.8.8.8']))
+        backend = _PublicBackend()
+        calls = []
+        async def connect(host, port, timeout, local_address, socket_options):
+            calls.append((host, timeout))
+            if len(calls) == 1:
+                await asyncio.sleep(timeout)
+                raise httpcore.ConnectTimeout()
+            return 'connected'
+        monkeypatch.setattr(backend.backend, 'connect_tcp', connect)
+        assert await backend.connect_tcp('example.com', 443, 0.1) == 'connected'
+        assert [call[0] for call in calls] == ['2001:4860:4860::8888', '8.8.8.8']
+        assert 0 < calls[1][1] <= 0.1
+    asyncio.run(run())
+
+
+def test_transport_all_fail_and_cancellation(monkeypatch):
+    import httpcore
+    from poppy_agent import _PublicBackend
+
+    async def run():
+        monkeypatch.setattr('poppy_agent._resolve_addresses', lambda host: asyncio.sleep(0, result=['8.8.8.8', '1.1.1.1']))
+        backend = _PublicBackend()
+        calls = []
+        async def fail(host, *args):
+            calls.append(host)
+            raise httpcore.ConnectTimeout()
+        monkeypatch.setattr(backend.backend, 'connect_tcp', fail)
+        with pytest.raises(httpcore.ConnectTimeout):
+            await backend.connect_tcp('example.com', 443, 1)
+        assert len(calls) == 2
+        async def cancel(host, *args):
+            raise asyncio.CancelledError()
+        monkeypatch.setattr(backend.backend, 'connect_tcp', cancel)
+        with pytest.raises(asyncio.CancelledError):
+            await backend.connect_tcp('example.com', 443, 1)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('field', ['document', 'map'])
+def test_oversized_version_is_safe_error(monkeypatch, field):
+    huge = '1' * 5000 + '.0'
+    document = {'protocol_version': huge if field == 'document' else '1.0',
+                'organization': {'name': 'Example', 'domain': 'example.com'}, 'web': {}}
+    if field == 'map':
+        document['supported_versions'] = {huge: 'https://example.com/version'}
+    monkeypatch.setattr('poppy_agent._safe_client', client_for(lambda request: httpx.Response(200, json=document)))
+    with pytest.raises(DiscoveryError) as error:
+        discover('example.com')
+    assert error.value.code == 'invalid_document'
+
+
+def test_rate_limit_url_after_redirect(monkeypatch):
+    monkeypatch.setattr('poppy_agent._rate_limits', {})
+    def handler(request):
+        if request.url.host == 'example.com':
+            return httpx.Response(302, headers={'location': 'https://other.example/.well-known/poppy.json'})
+        return httpx.Response(429, headers={'Retry-After': '60'})
+    monkeypatch.setattr('poppy_agent._safe_client', client_for(handler))
+    for _ in range(2):
+        with pytest.raises(DiscoveryError) as error:
+            discover('example.com')
+        assert error.value.rate_limit_url == 'https://other.example/.well-known/poppy.json'
+        assert error.value.rate_limit_url not in str(error.value)
+
+
+def test_many_addresses_allow_realistic_first_connection(monkeypatch):
+    import httpcore
+    from poppy_agent import _PublicBackend
+
+    async def run():
+        monkeypatch.setattr('poppy_agent._resolve_addresses', lambda host: asyncio.sleep(0, result=[f'8.8.8.{i}' for i in range(1, 21)]))
+        backend = _PublicBackend()
+        async def connect(host, port, timeout, local_address, socket_options):
+            if timeout < 1:
+                raise httpcore.ConnectTimeout()
+            return 'connected'
+        monkeypatch.setattr(backend.backend, 'connect_tcp', connect)
+        assert await backend.connect_tcp('example.com', 443, 10) == 'connected'
+    asyncio.run(run())
+
+
+def test_transport_keeps_slow_viable_address_and_cleans_up(monkeypatch):
+    import httpcore
+    from poppy_agent import _PublicBackend
+
+    async def run():
+        monkeypatch.setattr('poppy_agent._resolve_addresses', lambda host: asyncio.sleep(0, result=['8.8.8.8', '1.1.1.1']))
+        backend = _PublicBackend()
+        class Stream:
+            closed = False
+            async def aclose(self):
+                self.closed = True
+        stream = Stream()
+        calls = []
+        async def connect(host, port, timeout, local_address, socket_options):
+            calls.append((host, timeout, local_address, socket_options))
+            if host == '8.8.8.8':
+                await asyncio.sleep(0.06)
+                return stream
+            raise httpcore.ConnectError()
+        monkeypatch.setattr(backend.backend, 'connect_tcp', connect)
+        assert await backend.connect_tcp('example.com', 443, 0.1, 'local', ['option']) is stream
+        assert not stream.closed
+        assert len(calls) == 2 and calls[0][2:] == ('local', ['option'])
+
+        cancelled = asyncio.Event()
+        async def race(host, *args):
+            if host == '8.8.8.8':
+                try:
+                    await asyncio.sleep(10)
+                finally:
+                    cancelled.set()
+            return stream
+        monkeypatch.setattr(backend.backend, 'connect_tcp', race)
+        assert await backend.connect_tcp('example.com', 443, 1) is stream
+        assert cancelled.is_set() and not stream.closed
+
+        release = asyncio.Event()
+        streams = [Stream(), Stream()]
+        async def simultaneous(host, *args):
+            await release.wait()
+            return streams[host == '1.1.1.1']
+        monkeypatch.setattr(backend.backend, 'connect_tcp', simultaneous)
+        task = asyncio.create_task(backend.connect_tcp('example.com', 443, 1))
+        await asyncio.sleep(0.3)
+        release.set()
+        result = await task
+        assert sum(item.closed for item in streams) == 1
+        assert not result.closed
+
+        class FailingStream(Stream):
+            async def aclose(self):
+                self.closed = True
+                raise RuntimeError('close failed')
+        streams = [FailingStream(), FailingStream()]
+        release.clear()
+        task = asyncio.create_task(backend.connect_tcp('example.com', 443, 1))
+        await asyncio.sleep(0.3)
+        release.set()
+        with pytest.raises(RuntimeError, match='close failed'):
+            await task
+        assert all(item.closed for item in streams)
+
+        cancelled.clear()
+        monkeypatch.setattr(backend.backend, 'connect_tcp', race)
+        task = asyncio.create_task(backend.connect_tcp('example.com', 443, 1))
+        await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert cancelled.is_set()
+
+        cleanup_started = asyncio.Event()
+        finish_cleanup = asyncio.Event()
+        async def slow_cleanup(host, *args):
+            if host == '8.8.8.8':
+                try:
+                    await asyncio.sleep(10)
+                finally:
+                    cleanup_started.set()
+                    await finish_cleanup.wait()
+            return stream
+        monkeypatch.setattr(backend.backend, 'connect_tcp', slow_cleanup)
+        task = asyncio.create_task(backend.connect_tcp('example.com', 443, 1))
+        await cleanup_started.wait()
+        task.cancel()
+        finish_cleanup.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert stream.closed
+    asyncio.run(run())
+
+
+def test_discovery_revalidates_cached_metadata(monkeypatch):
+    seen = []
+    def handler(request):
+        seen.append(request.headers.get("cache-control"))
+        if request.url.path.endswith("oauth-protected-resource"):
+            return httpx.Response(404)
+        return httpx.Response(200, json={"protocol_version": "1.0",
+            "organization": {"name": "Example", "domain": "example.com"}, "web": {}})
+    monkeypatch.setattr("poppy_agent._safe_client", client_for(handler))
+    discover("example.com")
+    assert seen == ["no-cache", "no-cache"]
