@@ -31,6 +31,10 @@ class DiscoveryError(Exception):
         self.rate_limit_url = rate_limit_url
 
 
+class _AddressLookupFailed(DiscoveryError):
+    """The resolver did not return address records."""
+
+
 _rate_limits: dict[str, float] = {}
 _rate_lock = threading.Lock()
 _rate_checks = 0
@@ -88,7 +92,9 @@ async def _resolve_addresses(host: str) -> list[str]:
         if not addresses or any(not ipaddress.ip_address(address).is_global for address in addresses):
             raise DiscoveryError("unsafe_address", "URL resolves to a non-public address")
         return addresses
-    except (OSError, ValueError) as exc:
+    except OSError as exc:
+        raise _AddressLookupFailed("unsafe_address", "Could not resolve a public address") from exc
+    except ValueError as exc:
         raise DiscoveryError("unsafe_address", "Could not resolve a public address") from exc
 
 
