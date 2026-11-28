@@ -276,7 +276,7 @@ class SignedOutSession:
             except (httpx.HTTPError, asyncio.TimeoutError) as exc:
                 raise ProtocolError('Page request failed', code='page_request_failed') from exc
 
-    async def _request(self, method, url, *, params=None, authorize_url=None, coverage=False, recover=True, mcp_body=None, mcp_headers=None, mcp_cleanup=False, mcp_on_headers=None, tokens=None, capture_challenge=False):
+    async def _request(self, method, url, *, params=None, authorize_url=None, coverage=False, recover=True, mcp_body=None, mcp_headers=None, mcp_cleanup=False, mcp_on_headers=None, tokens=None, capture_challenge=False, validate_binding=None):
         if (method != 'GET' and not (method == 'POST' and mcp_body is not None) and not (method == 'DELETE' and mcp_cleanup)) or authorize_url is None:
             raise ValueError('An explicitly authorized GET is required')
         try:
@@ -289,7 +289,7 @@ class SignedOutSession:
             if not coverage and self._coverage_sid != self.sid:
                 raise ProtocolError('Task coverage must be checked for this session', code='coverage_required')
             try:
-                return await self._request_locked(method, url, authorize_url, recover, mcp_body, mcp_headers, mcp_cleanup, mcp_on_headers, tokens, capture_challenge=capture_challenge)
+                return await self._request_locked(method, url, authorize_url, recover, mcp_body, mcp_headers, mcp_cleanup, mcp_on_headers, tokens, capture_challenge=capture_challenge, validate_binding=validate_binding)
             except _AddressLookupFailed as exc:
                 if not coverage:
                     raise
@@ -301,7 +301,7 @@ class SignedOutSession:
                     raise ProtocolError('Task coverage unavailable', code='coverage_unavailable') from exc
                 raise
 
-    async def _request_locked(self, method, url, authorize_url, recover, mcp_body=None, mcp_headers=None, mcp_cleanup=False, mcp_on_headers=None, tokens=None, *, body=None, capture_challenge=False):
+    async def _request_locked(self, method, url, authorize_url, recover, mcp_body=None, mcp_headers=None, mcp_cleanup=False, mcp_on_headers=None, tokens=None, *, body=None, capture_challenge=False, validate_binding=None):
         await _assert_safe_url(url)
         await _authorize_url(url, authorize_url)
         host = urlsplit(url).hostname.lower().rstrip('.')
@@ -316,6 +316,8 @@ class SignedOutSession:
             raise RetryLater(float('inf') if remaining is None else remaining)
         if time.time() >= self.delegation.expires - 30:
             self.delegation = self.signer.delegate(self.client_id)
+        if validate_binding is not None:
+            validate_binding()
         headers = {'Accept-Encoding': 'identity', 'Poppy-Version': '1.0',
                    'Poppy-Session': self.delegation.session(self.client_id, self.company.identifier,
                                                             self.sid, self.user_id, method, url,
@@ -329,6 +331,8 @@ class SignedOutSession:
         response_started = False
         async def fetch():
             nonlocal response_started
+            if validate_binding is not None:
+                validate_binding()
             async with self.http.stream(method, url, headers=headers, json=body if body is not None else mcp_body,
                                         follow_redirects=False, timeout=20) as response:
                 response_started = True
@@ -446,6 +450,8 @@ class SignedOutSession:
         try:
             result = await asyncio.wait_for(fetch(), timeout=20)
             if isinstance(result, str):
+                if validate_binding is not None:
+                    validate_binding()
                 headers['DPoP'] = tokens.dpop(method, url, result)
                 headers['Poppy-Session'] = self.delegation.session(self.client_id, self.company.identifier,
                                                                   self.sid, self.user_id, method, url, tokens.access_token)

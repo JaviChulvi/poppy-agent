@@ -353,10 +353,15 @@ class ReadOnlyAPI:
             resource = await self._resource_for_server(server)
             if tokens.resource != resource:
                 raise OpenAPIError('Account token is for a different resource')
-            if challenge and binding != (tokens.access_token, tokens.token_type, frozenset(tokens.scopes), frozenset(tokens.grant_scopes),
-                                         tokens.issuer, tokens.client_id, tokens.user_id, tokens.resource, tokens.refresh_status,
-                                         self.session.company.identifier, self.session.client_id, self.session.user_id, self.session.sid):
-                raise OpenAPIError('Account token changed during authorization')
+            if challenge:
+                def validate_binding():
+                    if binding != (tokens.access_token, tokens.token_type, frozenset(tokens.scopes), frozenset(tokens.grant_scopes),
+                                   tokens.issuer, tokens.client_id, tokens.user_id, tokens.resource, tokens.refresh_status,
+                                   self.session.company.identifier, self.session.client_id, self.session.user_id, self.session.sid):
+                        raise OpenAPIError('Account token changed during authorization')
+                validate_binding()
+                return await self.session._request('GET', url, params=query,
+                    authorize_url=lambda candidate: candidate == target, tokens=tokens, validate_binding=validate_binding)
             return await self.session._request('GET', url, params=query,
                                                authorize_url=lambda candidate: candidate == target, tokens=tokens)
         return await self.session.request("GET", url, params=query, authorize_url=lambda candidate: candidate == target)

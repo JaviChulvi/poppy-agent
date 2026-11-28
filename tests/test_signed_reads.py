@@ -164,6 +164,7 @@ def test_signed_read_empty_auth_challenge(monkeypatch, status, error, body):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('revoke_before_send', [False, True])
 @pytest.mark.parametrize('header,status,token_scopes,allowed', [
     ('Bearer scope="orders:read"', 401, {'orders:read'}, True),
     ('Bearer scope="orders:read"', 401, {'orders:read', 'other'}, False),
@@ -173,11 +174,13 @@ def test_signed_read_empty_auth_challenge(monkeypatch, status, error, body):
     ('Basic realm="x", Bearer scope="orders:read"', 401, {'orders:read'}, False),
     ('Bearer scope="orders:read orders:read"', 401, {'orders:read'}, False),
 ])
-def test_challenge_backed_bearer_is_bound_and_approved(monkeypatch, header, status, token_scopes, allowed):
+def test_challenge_backed_bearer_is_bound_and_approved(monkeypatch, header, status, token_scopes, allowed, revoke_before_send):
     company = SimpleNamespace(protocol_version='1.0', organization={'domain': 'example.com'},
         source_url='https://example.com/.well-known/poppy.json', identifier='https://issuer.example', document={'apis': []})
     async def discover(_): return company
-    async def safe(_): pass
+    async def safe(_):
+        if revoke_before_send and approvals:
+            token.refresh_status = 'revoked'
     requests, approvals = [], []
     def handler(req):
         requests.append(req)
@@ -210,18 +213,18 @@ def test_challenge_backed_bearer_is_bound_and_approved(monkeypatch, header, stat
             def approve(url, scopes):
                 approvals.append((url, scopes))
                 return True
-            if allowed:
+            if allowed and not revoke_before_send:
                 result = await api.challenge_signed_in_get('rewards', token, {'page': 2}, authorize_account=approve)
                 assert result.data == {'points': 5}
             else:
                 with pytest.raises(OpenAPIError):
                     await api.challenge_signed_in_get('rewards', token, {'page': 2}, authorize_account=approve)
     asyncio.run(run())
-    assert len(requests) == (2 if allowed else 1)
+    assert len(requests) == (2 if allowed and not revoke_before_send else 1)
     assert all(str(req.url) == 'https://example.com/service/rewards?page=2' for req in requests)
     assert 'authorization' not in requests[0].headers
     assert approvals == ([('https://example.com/service/rewards?page=2', frozenset({'orders:read'}))] if allowed else [])
-    if allowed:
+    if allowed and not revoke_before_send:
         assert requests[1].headers['authorization'] == 'Bearer access'
         assert claims(requests[1].headers['poppy-session'])['ath']
 
