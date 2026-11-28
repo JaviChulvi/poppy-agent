@@ -89,18 +89,27 @@ async def join_browser(session, browser):
         except BaseException as exc:
             cleanup = asyncio.create_task(browser.discard())
             cancelled = None
-            try:
-                await asyncio.shield(cleanup)
-            except asyncio.CancelledError as cancellation:
-                cancelled = cancellation
+            while True:
                 try:
-                    await cleanup
+                    await asyncio.shield(cleanup)
+                    break
+                except asyncio.CancelledError as cancellation:
+                    if cleanup.cancelled():
+                        if hasattr(exc, 'add_note'):
+                            exc.add_note('Browser context disposal failed; do not use it')
+                        break
+                    cancelled = cancellation
+                    if cleanup.done():
+                        try:
+                            cleanup.result()
+                        except BaseException:
+                            if hasattr(exc, 'add_note'):
+                                exc.add_note('Browser context disposal failed; do not use it')
+                        break
                 except BaseException:
                     if hasattr(exc, 'add_note'):
                         exc.add_note('Browser context disposal failed; do not use it')
-            except BaseException:
-                if hasattr(exc, 'add_note'):
-                    exc.add_note('Browser context disposal failed; do not use it')
+                    break
             if isinstance(exc, asyncio.CancelledError):
                 raise
             if cancelled is not None:

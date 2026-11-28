@@ -223,6 +223,9 @@ def test_cancellation_during_discard_waits_for_cleanup(monkeypatch):
             task.cancel()
             await asyncio.sleep(0)
             assert not task.done()
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
             release.set()
             with pytest.raises(asyncio.CancelledError): await task
             assert browser.discarded
