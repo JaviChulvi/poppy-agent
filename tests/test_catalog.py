@@ -31,7 +31,7 @@ def test_catalog_does_not_bypass_advertised_task_coverage(version, coverage, mon
 
 
 @pytest.mark.parametrize('version', ['0.4', '1.0', '1.0-rsa'])
-@pytest.mark.parametrize('mode', ['sse', 'sse_cr_fragmented', 'sse_large', 'prior_rate', 'invalid_init', 'init_cancelled', 'cleanup_failure', 'http_error', 'rpc_error', 'session_ended', 'session_ended_flat', 'rate_limit', 'rate_limit_date', 'rate_limit_invalid'])
+@pytest.mark.parametrize('mode', ['sse', 'sse_cr_fragmented', 'sse_large', 'prior_rate', 'invalid_init', 'init_cancelled', 'cleanup_failure', 'cleanup_rate_limit', 'http_error', 'rpc_error', 'session_ended', 'session_ended_flat', 'rate_limit', 'rate_limit_date', 'rate_limit_invalid'])
 def test_sdk_discovery_authorization_and_mcp_stream(mode, version, monkeypatch):
     import poppy_agent
     monkeypatch.setattr(poppy_agent, '_rate_limits', {})
@@ -78,6 +78,8 @@ def test_sdk_discovery_authorization_and_mcp_stream(mode, version, monkeypatch):
             return httpx.Response(200, json=platform)
         if req.method == 'DELETE':
             assert req.headers['mcp-session-id'] == 'session'
+            if mode == 'cleanup_rate_limit':
+                return httpx.Response(429, headers={'Retry-After': '60'})
             return httpx.Response(503 if mode == 'cleanup_failure' else 204)
         message = json.loads(req.content)
         if message['method'] == 'initialize' and mode.startswith('rate_limit'):
@@ -140,6 +142,11 @@ def test_sdk_discovery_authorization_and_mcp_stream(mode, version, monkeypatch):
         elif mode in ('sse', 'sse_cr_fragmented', 'sse_large', 'session_ended', 'session_ended_flat'):
             result = await catalog.search_catalog('example.com', 'shoes', **kwargs)
             assert result['products'][0]['id'] == 'shoe'
+        elif mode == 'cleanup_rate_limit':
+            from poppy_agent.conversation import RetryLater
+            with pytest.raises(RetryLater) as error:
+                await catalog.search_catalog('example.com', 'shoes', **kwargs)
+            assert error.value.retry_after > 0
         else:
             with pytest.raises(asyncio.CancelledError if mode == 'init_cancelled' else ProtocolError):
                 await catalog.search_catalog('example.com', 'shoes', **kwargs)
