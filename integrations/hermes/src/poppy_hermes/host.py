@@ -12,7 +12,13 @@ from urllib.parse import urlsplit
 
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
-from poppy_agent.conversation import CloseOutcomeUnknown, OutcomeUnknown, ProtocolError, RetryLater, Signer, SignedOutConversation
+from poppy_agent.conversation import CloseOutcomeUnknown, OutcomeUnknown, ProtocolError, RetryLater, Signer, SignedOutConversation, UnsupportedConversation
+
+
+def identity_configured():
+    return os.environ.get("POPPY_SINGLE_USER") == "1" and all(
+        os.environ.get(name) for name in ("POPPY_CLIENT_ID", "POPPY_KEY_PATH", "POPPY_KEY_ID", "POPPY_USER_ID")
+    )
 
 
 def _pairwise_user_id(path, user_id, issuer):
@@ -61,7 +67,7 @@ class Host:
         key_path = os.environ.get("POPPY_KEY_PATH")
         key_id = os.environ.get("POPPY_KEY_ID")
         user_id = os.environ.get("POPPY_USER_ID")
-        if os.environ.get("POPPY_SINGLE_USER") != "1" or not all((client_id, key_path, key_id, user_id)):
+        if not identity_configured():
             return {"success": False, "error": "identity_not_configured"}
         conversation = None
         reply_received = False
@@ -144,6 +150,9 @@ class Host:
             conversation.output_pending = False
             conversation.needs_read = payload["needs_read"]
             return payload
+        except UnsupportedConversation:
+            return {"success": False, "error": "unsupported_conversation",
+                    "message": "The company does not advertise a signed-out Poppy 1.x conversation supported by this tool. UCP Ask and MCP are not supported by this tool."}
         except CloseOutcomeUnknown:
             return {"success": False, "error": "close_outcome_unknown", "session": handle,
                     "message": "The close request may have reached the company. Do not automatically retry; read or explicitly retry close."}
