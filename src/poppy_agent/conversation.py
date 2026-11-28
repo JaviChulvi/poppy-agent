@@ -154,6 +154,9 @@ class SignedOutConversation:
         self.uncertain_send_kind = None
         self._close_accepted = False
         self.uncertain_text = self.uncertain_cursor = self.uncertain_wait = None
+        self.uncertain_endpoint = None
+        self._uncertain_path = None
+        self._uncertain_identity = None
         self._seen_events = set()
         self._pending_events = None
         self._retry_after = 0.0
@@ -181,7 +184,7 @@ class SignedOutConversation:
             await self.http.aclose()
             raise
 
-    async def _select_company(self, company):
+    async def _select_company(self, company, *, expected_endpoint=None):
         from . import _authorize_url
         document = company.document
         company_host = document["organization"]["domain"].lower().rstrip(".")
@@ -192,7 +195,6 @@ class SignedOutConversation:
         protocol = next((p for p in document.get("agent", {}).get("protocols", []) if p.get("type") == "poppy"), None)
         if not protocol or (protocol.get("access") == "signed_in" and not self.allow_signed_in_only):
             raise UnsupportedConversation("Company does not advertise a supported Poppy conversation")
-        self._signed_in_only = protocol.get("access") == "signed_in"
         endpoint = str(httpx.URL(protocol["endpoint"]))
         target = urlsplit(endpoint)
         if target.scheme != "https" or not target.hostname or target.port not in (None, 443) or target.username or target.password or target.query or target.fragment:
@@ -203,6 +205,9 @@ class SignedOutConversation:
             await _authorize_url(endpoint, self.authorize_destination)
         if not company.protocol_version.startswith("1."):
             raise UnsupportedConversation("Signed-out conversations require Poppy 1.x")
+        if expected_endpoint is not None and endpoint != expected_endpoint:
+            raise ValueError("Cannot retry on a different conversation endpoint")
+        self._signed_in_only = protocol.get("access") == "signed_in"
         self.endpoint = endpoint
         self.company_host = company_host
 
@@ -265,7 +270,7 @@ class SignedOutConversation:
                 company = await discover_async(self.domain)
                 if company.identifier != self.issuer or company.protocol_version == self.selected_version:
                     raise
-                await self._select_company(company)
+                await self._select_company(company, expected_endpoint=self.uncertain_endpoint if self.uncertain_message_id else None)
                 self.company, self.selected_version = company, company.protocol_version
             self.sid = secrets.token_urlsafe(24)
             self._coverage_sid = self._coverage_approved_sid = None
@@ -297,7 +302,9 @@ class SignedOutConversation:
                 and (self._coverage_approved_sid != self.sid or (task is not None and task != self._coverage_approved_task))):
             raise ProtocolError('Task coverage requires host review', status_code=400, code='coverage_required')
 
-    async def _request(self, method, path, *, params, body=None):
+    async def _request(self, method, path, *, params, body=None, pinned_endpoint=None, task=None):
+        if pinned_endpoint is not None and self.endpoint != pinned_endpoint:
+            raise ProtocolError("Cannot retry on a different conversation endpoint", status_code=400, code="version_unsupported")
         try:
             return await self._request_once(method, path, params=params, body=body)
         except ProtocolError as exc:
@@ -306,7 +313,8 @@ class SignedOutConversation:
                 try:
                     company = await discover_async(self.domain)
                     if company.protocol_version != self.selected_version and company.identifier == self.issuer:
-                        await self._select_company(company)
+                        expected = pinned_endpoint or (self.uncertain_endpoint if self.uncertain_message_id else None)
+                        await self._select_company(company, expected_endpoint=expected)
                     else:
                         raise exc
                 except Exception as error:
@@ -320,7 +328,7 @@ class SignedOutConversation:
         self.sid = secrets.token_urlsafe(24)
         self._coverage_sid = self._coverage_approved_sid = None
         try:
-            await self._ensure_coverage()
+            await self._ensure_coverage(task)
         except RetryLater:
             raise
         except Exception as exc:
@@ -517,6 +525,10 @@ class SignedOutConversation:
         """Send agent-authored text."""
         return await self._send(text, wait=wait, message_id=message_id, kind=("agent", None, None))
 
+    async def retry_message(self):
+        """Retry the last uncertain signed-out agent message with its original request."""
+        return await self._send(None, wait=0, message_id=None, kind=("agent", None, None), retry=True)
+
     async def send_user(self, text, *, wait=10, message_id=None):
         """Send the user's own unmodified words; callers must authenticate their source."""
         return await self._send(text, wait=wait, message_id=message_id, kind=("human", None, None))
@@ -532,7 +544,7 @@ class SignedOutConversation:
         return await self._send(text, wait=wait, message_id=request_id,
                                 kind=("human", parent_conversation_id, user_requested_event_id))
 
-    async def _send(self, text, *, wait, message_id, kind):
+    async def _send(self, text, *, wait, message_id, kind, retry=False):
         async with self._lock:
             if self.uncertain_close_id:
                 raise CloseOutcomeUnknown(self.uncertain_close_id)
@@ -540,6 +552,15 @@ class SignedOutConversation:
                 raise HandoffOutcomeUnknown(*self.uncertain_handoff)
             if self._close_accepted:
                 raise ValueError("Close was accepted; no further messages can be sent")
+            identity = (self.client_id, self.issuer, self.user_id, self._account_key, self._account_tokens is not None)
+            if retry:
+                if not self.uncertain_message_id or self.uncertain_send_kind != ("agent", None, None):
+                    raise ValueError("No uncertain agent message to retry")
+                if self._uncertain_identity is None or self._account_tokens is not None or self._uncertain_identity[-1]:
+                    raise ValueError("Only signed-out messages can be retried this way")
+                if self._uncertain_identity != identity or self.endpoint != self.uncertain_endpoint:
+                    raise ProtocolError("Cannot retry after conversation identity or endpoint changed", status_code=400, code="retry_identity_changed")
+                text, wait, message_id = self.uncertain_text, self.uncertain_wait, self.uncertain_message_id
             self._commit_events()
             if not isinstance(wait, int) or isinstance(wait, bool) or not 0 <= wait <= 10:
                 raise ValueError("wait must be between 0 and 10 seconds")
@@ -549,6 +570,8 @@ class SignedOutConversation:
                 raise ValueError("Direct conversation must be started on a new instance")
             if self.uncertain_message_id and (message_id != self.uncertain_message_id or text != self.uncertain_text or wait != self.uncertain_wait or kind != self.uncertain_send_kind):
                 raise OutcomeUnknown(self.uncertain_message_id)
+            if self.uncertain_message_id and (self._uncertain_identity != identity or self.endpoint != self.uncertain_endpoint):
+                raise ProtocolError("Cannot retry after conversation identity or endpoint changed", status_code=400, code="retry_identity_changed")
             message_id = message_id or secrets.token_urlsafe(24)
             if not isinstance(message_id, str) or not _ID.fullmatch(message_id):
                 raise ValueError("Invalid message ID")
@@ -569,24 +592,36 @@ class SignedOutConversation:
             if request_cursor:
                 params["cursor"] = request_cursor
             path = "/" + self.conversation_id + "/messages" if self.conversation_id else ""
+            if was_uncertain and path != self._uncertain_path:
+                raise ProtocolError("Cannot retry after conversation path changed", status_code=400, code="retry_identity_changed")
             await self._ensure_coverage(text)
             try:
-                response = await self._request("POST", path, params=params, body=body)
+                response = await self._request("POST", path, params=params, body=body,
+                                               pinned_endpoint=self.uncertain_endpoint if was_uncertain else None, task=text)
             except BaseException as exc:
                 if isinstance(exc, RetryLater):
                     raise
                 if isinstance(exc, ProtocolError) and (exc.status_code, exc.code) in _POST_REJECTIONS:
                     if exc.code in ("conversation_closed", "direct_conversation_open", "request_id_conflict"):
                         self.uncertain_message_id = self.uncertain_text = self.uncertain_cursor = self.uncertain_wait = None
+                        self.uncertain_endpoint = None
+                        self._uncertain_path = None
+                        self._uncertain_identity = None
                         self.uncertain_send_kind = None
                     raise
                 self.uncertain_message_id, self.uncertain_text = message_id, text
                 self.uncertain_cursor, self.uncertain_wait = request_cursor, wait
+                self.uncertain_endpoint = self.endpoint
+                self._uncertain_path = path
+                self._uncertain_identity = identity
                 self.uncertain_send_kind = kind
                 if isinstance(exc, asyncio.CancelledError):
                     raise
                 raise OutcomeUnknown(message_id) from exc
             self.uncertain_message_id = self.uncertain_text = self.uncertain_cursor = self.uncertain_wait = None
+            self.uncertain_endpoint = None
+            self._uncertain_path = None
+            self._uncertain_identity = None
             self.uncertain_send_kind = None
             self.conversation_id = response.conversation_id
             if not was_uncertain or latest_cursor == request_cursor:
