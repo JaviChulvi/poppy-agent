@@ -396,7 +396,7 @@ def test_hermes_discovery_reports_protocol_and_api_types(monkeypatch):
         organization={"name": "Example", "domain": "example.com"}, source_url="https://example.com/.well-known/poppy.json", protocol_version="0.4",
         interfaces={"agent": {"protocols": [{"type": "ucp"}]}, "apis": [{"type": "mcp"}], "web": {"disabled": True}}))
     data = json.loads(ctx.tools["poppy_discover"]["handler"]({"domain": "example.com"}))
-    assert data["interfaces"] == {"conversation_protocols": ["ucp"], "api_types": ["mcp"], "web_advertised": True, "web_disabled": True}
+    assert data["interfaces"] == {"conversation_protocols": ["ucp"], "api_types": ["mcp"], "openapi": [], "web_advertised": True, "web_disabled": True}
 
 
 def test_hermes_discovery_redacts_untrusted_error(monkeypatch):
@@ -572,7 +572,7 @@ def test_api_host_surfaces_coverage_before_dispatch_and_bounds_response(monkeypa
             return SimpleNamespace(status_code=200, data={'results': [{'name': 'x' * 1000} for _ in range(100)]})
     for key in ('POPPY_CLIENT_ID', 'POPPY_KEY_PATH', 'POPPY_KEY_ID', 'POPPY_USER_ID', 'POPPY_SINGLE_USER'):
         monkeypatch.setenv(key, '1')
-    monkeypatch.setattr(module, '_identity', lambda domain: ('id', None, 'user', None))
+    monkeypatch.setattr(module, '_identity', lambda domain, **kwargs: ('id', None, 'user', None))
     monkeypatch.setattr(module, 'SignedOutSession', Session)
     monkeypatch.setattr(module, 'ReadOnlyAPI', API)
     host = module.APIHost()
@@ -607,7 +607,7 @@ def test_api_host_explicitly_proceeds_after_unavailable_coverage(monkeypatch):
             return SimpleNamespace(status_code=200, data={'ok': True})
     for key in ('POPPY_CLIENT_ID', 'POPPY_KEY_PATH', 'POPPY_KEY_ID', 'POPPY_USER_ID', 'POPPY_SINGLE_USER'):
         monkeypatch.setenv(key, '1')
-    monkeypatch.setattr(module, '_identity', lambda domain: ('id', None, 'user', None))
+    monkeypatch.setattr(module, '_identity', lambda domain, **kwargs: ('id', None, 'user', None))
     monkeypatch.setattr(module, 'SignedOutSession', Session)
     monkeypatch.setattr(module, 'ReadOnlyAPI', API)
     host = module.APIHost()

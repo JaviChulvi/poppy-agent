@@ -33,16 +33,16 @@ class APIHost:
     def call(self, action, **params):
         return asyncio.run_coroutine_threadsafe(self._call(action, **params), self.loop).result()
 
-    async def _call(self, action, *, domain=None, session=None, operation_id=None, parameters=None):
+    async def _call(self, action, *, domain=None, session=None, operation_id=None, parameters=None, api_index=0):
         async with self.lock:
             current = None
             try:
                 if action == "prepare":
-                    if not isinstance(domain, str) or len(self.sessions) >= 32:
+                    if not isinstance(domain, str) or isinstance(api_index, bool) or not isinstance(api_index, int) or not 0 <= api_index < 20 or len(self.sessions) >= 32:
                         return {"success": False, "error": "invalid_input_or_session_limit"}
                     if os.environ.get("POPPY_SINGLE_USER") != "1" or not all(os.environ.get(k) for k in ("POPPY_CLIENT_ID", "POPPY_KEY_PATH", "POPPY_KEY_ID", "POPPY_USER_ID")):
                         return {"success": False, "error": "identity_not_configured"}
-                    client_id, signer, pairwise, authorize = _identity(domain)
+                    client_id, signer, pairwise, authorize = _identity(domain, destinations_env="POPPY_API_DESTINATIONS")
                     current = SignedOutSession(domain, client_id=client_id, pairwise_user_id=pairwise, signer=signer, authorize_destination=authorize)
                     await current.__aenter__()
                     try:
@@ -52,7 +52,7 @@ class APIHost:
                         if exc.code != "coverage_unavailable":
                             raise
                         coverage, coverage_state = None, "unavailable"
-                    api = await ReadOnlyAPI.load(current, authorize_destination=authorize)
+                    api = await ReadOnlyAPI.load(current, api_index=api_index, authorize_destination=authorize)
                     payload = {"success": True, "task_coverage": coverage, "coverage_state": coverage_state, "operations": api.operations()}
                     if len(json.dumps(payload, ensure_ascii=True)) > 30000:
                         await current.__aexit__(None, None, None)

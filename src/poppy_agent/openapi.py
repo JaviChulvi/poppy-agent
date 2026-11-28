@@ -71,25 +71,7 @@ class ReadOnlyAPI:
             operations[name] = (path, entry, operation)
         return operations
 
-    def operations(self):
-        result = []
-        for name, (path, entry, operation) in self._operations().items():
-            try:
-                if not _anonymous(operation.get("security", self.document.get("security"))):
-                    continue
-                params = _parameters(entry, operation)
-                result.append({"operation_id": name, "description": str(operation.get("summary", operation.get("description", "")))[:1000], "parameters": params})
-            except OpenAPIError:
-                continue
-        return result
-
-    async def get(self, operation_id, parameters=None, *, authorize_destination=None):
-        operation = self._operations().get(operation_id)
-        if operation is None:
-            raise OpenAPIError("Unknown GET operation")
-        path, entry, spec = operation
-        if not _anonymous(spec.get("security", self.document.get("security"))):
-            raise OpenAPIError("Operation requires authentication")
+    def _server(self, entry, spec):
         if "servers" in entry or "servers" in spec or "requestBody" in spec:
             raise OpenAPIError("Operation-specific servers and request bodies are unsupported")
         servers = self.document.get("servers", [{"url": "/"}])
@@ -102,6 +84,32 @@ class ReadOnlyAPI:
         parsed = urlsplit(server)
         if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment or parsed.port not in (None, 443) or not re.fullmatch(r"/[A-Za-z0-9_./~-]*|", parsed.path) or any(part in (".", "..") for part in parsed.path.split("/")):
             raise OpenAPIError("Invalid server URL")
+        return server
+
+    def operations(self):
+        result = []
+        for name, (path, entry, operation) in self._operations().items():
+            try:
+                if not _anonymous(operation.get("security", self.document.get("security"))):
+                    continue
+                self._server(entry, operation)
+                params = _parameters(entry, operation)
+                names = {p["name"] for p in params if p["in"] == "path"}
+                if set(re.findall(r"\{([^{}]+)\}", path)) != names or any(part in (".", "..") for part in path.split("/")) or path.startswith("//"):
+                    continue
+                result.append({"operation_id": name, "summary": str(operation.get("summary", ""))[:500], "description": str(operation.get("description", ""))[:1000], "parameters": params})
+            except OpenAPIError:
+                continue
+        return result
+
+    async def get(self, operation_id, parameters=None, *, authorize_destination=None):
+        operation = self._operations().get(operation_id)
+        if operation is None:
+            raise OpenAPIError("Unknown GET operation")
+        path, entry, spec = operation
+        if not _anonymous(spec.get("security", self.document.get("security"))):
+            raise OpenAPIError("Operation requires authentication")
+        server = self._server(entry, spec)
         values = {} if parameters is None else parameters
         if not isinstance(values, dict) or len(values) > 30:
             raise OpenAPIError("Invalid parameters")

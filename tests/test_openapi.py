@@ -88,3 +88,12 @@ def test_operation_uses_real_session_and_exact_query(monkeypatch):
     asyncio.run(run())
     assert str(requests[0].url) == 'https://example.com/jobs/job-1?page=2'
     assert requests[0].headers['Poppy-Session'] and requests[0].headers['Poppy-Version'] == '1.0'
+
+
+def test_catalog_only_lists_supported_operations():
+    doc = example()
+    doc['paths']['/servers'] = {'get': {'operationId': 'servers', 'servers': [{'url': 'https://example.com'}]}}
+    doc['paths']['/body'] = {'get': {'operationId': 'body', 'requestBody': {'required': True}}}
+    doc['paths']['/missing/{name}'] = {'get': {'operationId': 'missing'}}
+    api = ReadOnlyAPI(Session(), doc, 'https://example.com/openapi.json')
+    assert [o['operation_id'] for o in api.operations()] == ['job']

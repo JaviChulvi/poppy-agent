@@ -23,7 +23,7 @@ def _pairwise_user_id(path, user_id, issuer):
         return db.execute("SELECT value FROM pairwise_ids WHERE user_id = ? AND issuer = ?", (user_id, issuer)).fetchone()[0]
 
 
-def _identity(domain):
+def _identity(domain, *, destinations_env="POPPY_CONVERSATION_DESTINATIONS"):
     client_id = os.environ.get("POPPY_CLIENT_ID")
     key_path = os.environ.get("POPPY_KEY_PATH")
     key_id = os.environ.get("POPPY_KEY_ID")
@@ -47,7 +47,7 @@ def _identity(domain):
     async def pairwise(issuer):
         return await asyncio.to_thread(_pairwise_user_id, db, user_id, issuer)
     allowed_hosts = set()
-    for entry in os.environ.get("POPPY_CONVERSATION_DESTINATIONS", "").split(","):
+    for entry in os.environ.get(destinations_env, "").split(","):
         company, separator, destination = entry.strip().lower().partition("=")
         if separator and company.rstrip(".") == domain.lower().rstrip(".") and destination:
             allowed_hosts.add(destination.rstrip("."))
