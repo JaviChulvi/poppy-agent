@@ -75,6 +75,8 @@ def _insert(domain, value):
                     continue
                 if not isinstance(old, dict):
                     continue
+                if old.get('kind') != 'direct' and old.get('direct') is not None and not (isinstance(old['direct'], dict) and old['direct'].get('status') == 'closed_confirmed' and old['direct'].get('parent_settled') is True):
+                    continue
                 if old.get('kind') != 'direct':
                     db.execute('DELETE FROM receipts WHERE ref = ? AND data = ?', (old_ref, raw))
                 elif (old.get('status') == 'pending' and old.get('intent') is None
@@ -135,9 +137,14 @@ def save_direct(domain, parent_checkpoint, invitation):
 
 
 class _Claim:
-    def __init__(self, domain, reference, binding, data):
+    def __init__(self, domain, reference, binding, data, expires):
         self.domain, self.reference, self.binding = domain, reference, binding
         self.data, self._consumed = data, False
+        self.expires = expires
+
+    @property
+    def expired(self):
+        return self.expires <= time.time()
 
     def update(self, data):
         if self._consumed:
@@ -145,8 +152,8 @@ class _Claim:
         encoded = _encode(data)
         with _database(self.domain) as db:
             with db:
-                changed = db.execute('UPDATE receipts SET data = ? WHERE ref = ? AND binding = ? AND expires > ?',
-                                     (encoded, self.reference, self.binding, time.time())).rowcount
+                changed = db.execute('UPDATE receipts SET data = ? WHERE ref = ? AND binding = ? AND (expires > ? OR ?)',
+                                     (encoded, self.reference, self.binding, time.time(), self.data.get('direct') is not None)).rowcount
                 if changed != 1:
                     raise ValueError('Continuation receipt is invalid or expired')
         self.data = data
@@ -169,14 +176,16 @@ def claim(domain, ref):
     if not isinstance(ref, str) or not _REF.fullmatch(ref):
         raise ValueError('Invalid continuation reference')
     with _database(domain) as db:
-        row = db.execute('SELECT data FROM receipts WHERE ref = ? AND binding = ? AND expires > ?',
-                         (ref, binding, time.time())).fetchone()
+        row = db.execute('SELECT data, expires FROM receipts WHERE ref = ? AND binding = ?',
+                         (ref, binding)).fetchone()
     if row is None or len(row[0]) > _LIMIT:
         raise ValueError('Continuation receipt is invalid or expired')
     data = json.loads(row[0])
     if not isinstance(data, dict) or data.get('kind') == 'direct':
         raise ValueError('Invalid account continuation data')
-    yield _Claim(domain, ref, binding, data)
+    if row[1] <= time.time() and (data.get('direct') is None or (isinstance(data['direct'], dict) and data['direct'].get('status') == 'closed_confirmed' and data['direct'].get('parent_settled') is True)):
+        raise ValueError('Continuation receipt is invalid or expired')
+    yield _Claim(domain, ref, binding, data, row[1])
 
 
 _DIRECT_TRANSITIONS = {

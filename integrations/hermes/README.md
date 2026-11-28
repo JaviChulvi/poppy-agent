@@ -80,7 +80,9 @@ Repeat the read while the company is working or has more events. Once you have r
 poppy-hermes-auth continue-conversation example.com --reference REFERENCE --send-follow-up
 ```
 
-The company receives the follow-up as an agent-authored message in the same conversation. If delivery is uncertain, use the default command to read what the company received. Each reference is tied to the original user and, after account access, to the same local grant. References expire after 24 hours. A final closed reply releases the reference after its remaining pages have been read. To delete the local reference yourself, add `--complete` and confirm. The company conversation keeps its current state.
+To open a private direct conversation from an acknowledged, account-bound parent, run `poppy-hermes-auth continue-conversation example.com --reference REFERENCE --direct open`. Use the same command with `--direct read`, `--direct send`, or `--direct close` for each subsequent action. Each invocation reviews one child request in the private terminal. After the child closes, read the parent with the default command before sending another follow-up or opening another child. If a request outcome is uncertain, use the indicated private read rather than repeating a write.
+
+The company receives the follow-up as an agent-authored message in the same conversation. If delivery is uncertain, use the default command to read what the company received. Each reference is tied to the original user and, after account access, to the same local grant. References expire after 24 hours; an unresolved direct conversation keeps its parent receipt available for recovery. A final closed reply releases the reference after its remaining pages have been read. To delete the local reference yourself, add `--complete` and confirm. The company conversation keeps its current state.
 
 ## Reviewing a conversation request
 

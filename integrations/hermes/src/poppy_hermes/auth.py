@@ -259,7 +259,11 @@ async def _disconnect_selected(root, domains):
             await flow.aclose()
 
 
-async def run(action, domain, scopes, *, operation=None, api_index=0, port=None, same_account=(), replace=False, reference=None, complete=False, send_follow_up=False):
+async def run(action, domain, scopes, *, operation=None, api_index=0, port=None, same_account=(), replace=False, reference=None, complete=False, send_follow_up=False, direct=None):
+    if direct and (action != 'continue-conversation' or complete or send_follow_up or not reference):
+        raise ValueError('Direct action requires a continuation reference and cannot be combined with another action')
+    if direct not in (None, 'open', 'read', 'send', 'close'):
+        raise ValueError('Invalid direct action')
     if send_follow_up and (action != 'continue-conversation' or complete):
         raise ValueError('Follow-up requires a conversation continuation')
     if replace and (action not in ('sign-in', 'direct-sign-in') or same_account):
@@ -281,7 +285,7 @@ async def run(action, domain, scopes, *, operation=None, api_index=0, port=None,
         await run_direct(domain, reference)
         return
     if action == 'continue-conversation':
-        await _continue_conversation(root, path, domain, reference, complete, send_follow_up)
+        await _continue_conversation(root, path, domain, reference, complete, send_follow_up, direct)
         return
     if action == 'feedback':
         await _feedback(root, domain)
@@ -671,25 +675,29 @@ def _show_sign_in_guidance(company, domain, scopes, *, replace=False, reference=
     return shown
 
 
-async def _continue_conversation(root, path, domain, reference, complete, send_follow_up=False):
+async def _continue_conversation(root, path, domain, reference, complete, send_follow_up=False, direct=None):
     lock_fd = os.open(root / '.oauth.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         info = os.fstat(lock_fd)
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
             raise ValueError('Credential lock is not private')
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        await _continue_locked(root, path, domain, reference, complete, lock_fd, send_follow_up)
+        await _continue_locked(root, path, domain, reference, complete, lock_fd, send_follow_up, direct)
     finally:
         os.close(lock_fd)
 
 
-async def _continue_locked(root, path, domain, reference, complete, lock_fd, send_follow_up=False):
+async def _continue_locked(root, path, domain, reference, complete, lock_fd, send_follow_up=False, direct=None):
     from poppy_agent.conversation import ProtocolError, RetryLater, SignedOutConversation
     from .continuation import claim
 
     if not reference:
         raise ValueError('A continuation reference is required')
     with claim(domain, reference) as receipt:
+        if direct:
+            from .account_direct import run_account_direct
+            await run_account_direct(domain, direct, receipt, root, path, lock_fd)
+            return
         snapshot = json.dumps(receipt.data, sort_keys=True, ensure_ascii=True)
         def recheck():
             fcntl.flock(lock_fd, fcntl.LOCK_EX)
@@ -697,6 +705,10 @@ async def _continue_locked(root, path, domain, reference, complete, lock_fd, sen
                 if json.dumps(current.data, sort_keys=True, ensure_ascii=True) != snapshot:
                     raise ValueError('Continuation changed during review')
                 return current
+        child = receipt.data.get('direct')
+        child_unsettled = child is not None and (not isinstance(child, dict) or (child.get('status') != 'closed_confirmed' or child.get('parent_settled') is not True))
+        if (complete or send_follow_up) and (child_unsettled or receipt.expired):
+            raise DirectConsoleError('The direct conversation must be settled and followed by a complete parent read before this action.')
         if complete:
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
             if input('Delete this local continuation reference? Type DELETE: ') == 'DELETE':
@@ -917,6 +929,16 @@ async def _continue_locked(root, path, domain, reference, complete, lock_fd, sen
                         raise ValueError('Invalid account authorization event')
                     data['authorization'] = {**authorization, 'scope': event['scope'],
                                              'error': event['error'], 'event_id': event['id']}
+                child = data.get('direct')
+                if isinstance(child, dict):
+                    for event in getattr(page, 'events', []):
+                        if (event.get('type') == 'direct_closed' and child.get('child_id')
+                                and event.get('conversation_id') == child['child_id']
+                                and child.get('status') in ('opening', 'open', 'closing')):
+                            child['status'] = 'draining'
+                    if (child.get('status') == 'closed_confirmed' and not requests
+                            and not getattr(page, 'working', False) and not getattr(page, 'has_more', False)):
+                        child['parent_settled'] = True
                 conversation.acknowledge_events()
                 data['checkpoint'] = conversation.export_checkpoint()
                 pending = data.get('follow_up_pending') or {}
@@ -935,7 +957,8 @@ async def _continue_locked(root, path, domain, reference, complete, lock_fd, sen
                 data['follow_up_ready'] = not (requests or data.get('closed_observed')
                                                 or getattr(page, 'working', False) or getattr(page, 'has_more', False))
                 receipt.update(data)
-                if getattr(page, 'closed', False) and not (getattr(page, 'working', False) or getattr(page, 'has_more', False)):
+                if (getattr(page, 'closed', False) and not (getattr(page, 'working', False) or getattr(page, 'has_more', False))
+                        and (data.get('direct') is None or (isinstance(data['direct'], dict) and data['direct'].get('status') == 'closed_confirmed' and data['direct'].get('parent_settled') is True))):
                     receipt.consume()
                     print('The company reports this conversation closed.')
                 elif requests:
@@ -1076,12 +1099,13 @@ def main():
     parser.add_argument('--replace', action='store_true', help='replace an existing grant after confirming the same account')
     parser.add_argument('--reference', help='private continuation reference')
     parser.add_argument('--complete', action='store_true', help='delete the local continuation reference after confirmation')
+    parser.add_argument('--direct', choices=('open', 'read', 'send', 'close'), help='perform one direct child action')
     parser.add_argument('--send-follow-up', action='store_true', help='review and send an agent-authored account follow-up')
     args = parser.parse_args()
     if not os.isatty(0) or not os.isatty(1):
         parser.error('Use a private interactive terminal')
     try:
-        asyncio.run(run(args.action, args.domain, args.scope, operation=args.operation, api_index=args.api_index, port=args.port, same_account=args.same_account, replace=args.replace, reference=args.reference, complete=args.complete, send_follow_up=args.send_follow_up))
+        asyncio.run(run(args.action, args.domain, args.scope, operation=args.operation, api_index=args.api_index, port=args.port, same_account=args.same_account, replace=args.replace, reference=args.reference, complete=args.complete, send_follow_up=args.send_follow_up, direct=args.direct))
     except DirectConsoleError as exc:
         parser.exit(1, f'{exc}\n')
     except Exception as exc:
