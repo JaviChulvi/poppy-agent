@@ -271,3 +271,33 @@ def test_initialize_failure_after_headers_closes_remote_session(monkeypatch, fai
             assert [req.method for req in seen] == ['POST', 'DELETE']
             assert client.mcp_session is None
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('separator', [b'\n', b'\r'])
+def test_sse_single_large_chunk_scans_forward_once(monkeypatch, separator):
+    company = SimpleNamespace(protocol_version='1.0', organization={'domain': 'example.com'}, source_url='https://example.com/.well-known/poppy.json', identifier='https://example.com', document={})
+    async def discover(_): return company
+    async def safe(_): pass
+    monkeypatch.setattr(module, 'discover_async', discover)
+    monkeypatch.setattr(module, '_assert_safe_url', safe)
+    monkeypatch.setattr(module, '_rate_limited', lambda *args: 0)
+    compiled = module._SSE_LINE_END
+    class CountingPattern:
+        inspected = 0
+        def search(self, content, offset):
+            match = compiled.search(content, offset)
+            self.inspected += (match.start() + 1 if match else len(content)) - offset
+            return match
+    counter = CountingPattern()
+    monkeypatch.setattr(module, '_SSE_LINE_END', counter)
+    payload = (b': heartbeat' + separator) * 20000 + b'data: {"jsonrpc":"2.0","id":"id","result":{}}' + separator * 2
+    class OneChunk(httpx.AsyncByteStream):
+        async def __aiter__(self): yield payload
+    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, stream=OneChunk(), headers={'content-type': 'text/event-stream'}))))
+    async def run():
+        async with SignedOutSession('example.com', client_id='https://agent.example/client', pairwise_user_id='user', signer=Signer(ec.generate_private_key(ec.SECP256R1()), 'key')) as s:
+            await s.task_coverage()
+            result = await s._request('POST', 'https://example.com/mcp', authorize_url=lambda _: True, mcp_body={'id': 'id'})
+            assert result.data['result'] == {}
+            assert counter.inspected <= len(payload)
+    asyncio.run(run())

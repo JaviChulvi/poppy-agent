@@ -1,6 +1,7 @@
 """Signed-out sessions for explicitly authorized read-only requests."""
 import asyncio
 import json
+import re
 import secrets
 import time
 from dataclasses import dataclass
@@ -10,6 +11,9 @@ import httpx
 
 from . import _AddressLookupFailed, _assert_safe_url, _authorize_url, _rate_limited, _retry_delay, _safe_client, discover_async
 from .conversation import ProtocolError, RetryLater
+
+
+_SSE_LINE_END = re.compile(rb'[\r\n]')
 
 
 @dataclass
@@ -143,12 +147,11 @@ class SignedOutSession:
                                 start += 1
                             scan = start
                             skip_lf = False
-                        lf = content.find(b'\n', scan)
-                        cr = content.find(b'\r', scan)
-                        end = min((x for x in (lf, cr) if x >= 0), default=-1)
-                        if end < 0:
+                        match = _SSE_LINE_END.search(content, scan)
+                        if match is None:
                             scan = len(content)
                             break
+                        end = match.start()
                         line = bytes(content[start:end])
                         skip_lf = content[end] == 13
                         start = scan = end + 1
