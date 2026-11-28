@@ -531,3 +531,160 @@ def test_read_missing_scope_guides_replacement_without_refresh(monkeypatch, tmp_
     assert auth._read(path) == before
     output = capsys.readouterr().out
     assert 'basic' in output and 'pages:read' in output and '--replace' in output and 'secret' not in output
+
+
+def test_feedback_approval_reserves_reference_across_runs(monkeypatch, tmp_path, capsys):
+    from poppy_agent import FeedbackOutcomeUnknown
+    monkeypatch.setenv('POPPY_STATE_DIR', str(tmp_path))
+    monkeypatch.setenv('POPPY_USER_ID', 'operator')
+    monkeypatch.setenv('POPPY_CLIENT_ID', 'client')
+    monkeypatch.setattr(auth, '_identity', lambda *a, **kw: ('client', None, None, None))
+    calls = []
+    class Session:
+        def __init__(self, *args, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): pass
+        async def task_coverage(self): return {}
+        async def send_feedback(self, task, description, *, authorize_report):
+            calls.append((task, description))
+            assert authorize_report('https://example.com/feedback', task, description, {'excluded_tasks': []})
+            raise FeedbackOutcomeUnknown()
+    monkeypatch.setattr(auth, 'SignedOutSession', Session)
+    answers = iter(['case-1', 'generic task', 'not supported', 'SEND', 'case-1'])
+    monkeypatch.setattr('builtins.input', lambda _: next(answers))
+    with pytest.raises(FeedbackOutcomeUnknown):
+        asyncio.run(auth.run('feedback', 'example.com', []))
+    asyncio.run(auth.run('feedback', 'example.com', []))
+    output = capsys.readouterr().out
+    assert 'delivery is unknown' in output and 'already reserved' in output
+    assert len(calls) == 1
+    marker = next(tmp_path.glob('feedback-*.json'))
+    assert 'generic task' not in marker.read_text() and 'case-1' not in marker.name
+
+
+def test_feedback_decline_does_not_reserve(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv('POPPY_STATE_DIR', str(tmp_path))
+    monkeypatch.setenv('POPPY_USER_ID', 'operator')
+    monkeypatch.setenv('POPPY_CLIENT_ID', 'client')
+    monkeypatch.setattr(auth, '_identity', lambda *a, **kw: ('client', None, None, None))
+    class Session:
+        def __init__(self, *args, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): pass
+        async def task_coverage(self): return {}
+        async def send_feedback(self, task, description, *, authorize_report):
+            assert not authorize_report('https://example.com/feedback', task, description, {'excluded_tasks': []})
+            raise ValueError('declined')
+    monkeypatch.setattr(auth, 'SignedOutSession', Session)
+    answers = iter(['case-2', 'generic task', 'not supported', 'NO'])
+    monkeypatch.setattr('builtins.input', lambda _: next(answers))
+    asyncio.run(auth.run('feedback', 'example.com', []))
+    assert not list(tmp_path.glob('feedback-*.json'))
+    assert 'cancelled' in capsys.readouterr().out
+
+
+def test_feedback_429_releases_reference(monkeypatch, tmp_path, capsys):
+    from poppy_agent.conversation import RetryLater
+    monkeypatch.setenv('POPPY_STATE_DIR', str(tmp_path))
+    monkeypatch.setenv('POPPY_USER_ID', 'operator')
+    monkeypatch.setenv('POPPY_CLIENT_ID', 'client')
+    monkeypatch.setattr(auth, '_identity', lambda *a, **kw: ('client', None, None, None))
+    class Session:
+        def __init__(self, *args, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): pass
+        async def task_coverage(self): return {}
+        async def send_feedback(self, task, description, *, authorize_report):
+            assert authorize_report('https://example.com/feedback', task, description, {})
+            raise RetryLater(12)
+    monkeypatch.setattr(auth, 'SignedOutSession', Session)
+    answers = iter(['case-3', 'generic task', 'not supported', 'SEND'])
+    monkeypatch.setattr('builtins.input', lambda _: next(answers))
+    with pytest.raises(RetryLater):
+        asyncio.run(auth.run('feedback', 'example.com', []))
+    assert not list(tmp_path.glob('feedback-*.json'))
+    assert 'retry after 12' in capsys.readouterr().out
+
+
+def test_feedback_concurrent_reservation_and_no_oauth_lock(monkeypatch, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    import fcntl
+    import threading
+    monkeypatch.setenv('POPPY_STATE_DIR', str(tmp_path))
+    monkeypatch.setenv('POPPY_USER_ID', 'operator')
+    monkeypatch.setenv('POPPY_CLIENT_ID', 'client')
+    monkeypatch.setattr(auth, '_identity', lambda *a, **kw: ('client', None, None, None))
+    rendezvous = threading.Barrier(2)
+    probe_lock = threading.Lock()
+    calls = []
+    class Session:
+        def __init__(self, *args, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): pass
+        async def task_coverage(self): return {}
+        async def send_feedback(self, task, description, *, authorize_report):
+            rendezvous.wait(timeout=5)
+            if not authorize_report('https://example.com/feedback', task, description, {}):
+                raise ValueError('not approved')
+            calls.append(task)
+            return None
+    monkeypatch.setattr(auth, 'SignedOutSession', Session)
+    def answer(prompt):
+        with probe_lock:
+            fd = os.open(tmp_path / '.oauth.lock', os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(fd)
+        if prompt.startswith('Stable'): return 'same-reference'
+        if prompt.startswith('Unmet'): return 'task'
+        if prompt.startswith('Description'): return 'description'
+        return 'SEND'
+    monkeypatch.setattr('builtins.input', answer)
+    def run():
+        try: asyncio.run(auth.run('feedback', 'example.com', []))
+        except ValueError: pass
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(lambda _: run(), range(2)))
+    assert calls == ['task']
+    assert len(list(tmp_path.glob('feedback-*.json'))) == 1
+
+
+def test_feedback_real_sdk_denied_destination_then_approved(monkeypatch, tmp_path, capsys):
+    import httpx
+    import poppy_agent.session as sdk_session
+    from poppy_agent.conversation import Signer
+    monkeypatch.setenv('POPPY_STATE_DIR', str(tmp_path))
+    monkeypatch.setenv('POPPY_USER_ID', 'operator')
+    monkeypatch.setenv('POPPY_CLIENT_ID', 'client')
+    key = ec.generate_private_key(ec.SECP256R1())
+    permitted = [False]
+    async def pairwise(_): return 'user'
+    def identity(*args, **kwargs):
+        assert kwargs['destinations_env'] == 'POPPY_FEEDBACK_DESTINATIONS'
+        return 'client', Signer(key, 'key'), pairwise, lambda url: permitted[0]
+    monkeypatch.setattr(auth, '_identity', identity)
+    company = SimpleNamespace(protocol_version='1.0', organization={'domain': 'example.com'},
+        source_url='https://example.com/.well-known/poppy.json', identifier='https://example.com',
+        document={'tasks': {'endpoint': 'https://example.com/tasks'}, 'apis': []})
+    async def discover(_): return company
+    async def safe(_): pass
+    monkeypatch.setattr(sdk_session, 'discover_async', discover)
+    monkeypatch.setattr(sdk_session, '_assert_safe_url', safe)
+    monkeypatch.setattr(sdk_session, '_rate_limited', lambda *args: 0)
+    posts = []
+    def handler(req):
+        if req.method == 'GET':
+            return httpx.Response(200, json={'feedback': {'endpoint': 'https://other.example/feedback'}})
+        posts.append(req)
+        return httpx.Response(202)
+    monkeypatch.setattr(sdk_session, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    answers = iter(['case', 'task', 'description', 'case', 'task', 'description', 'SEND'])
+    monkeypatch.setattr('builtins.input', lambda _: next(answers))
+    with pytest.raises(auth.DiscoveryError):
+        asyncio.run(auth.run('feedback', 'example.com', []))
+    assert not posts and not list(tmp_path.glob('feedback-*.json'))
+    permitted[0] = True
+    asyncio.run(auth.run('feedback', 'example.com', []))
+    assert len(posts) == 1 and len(list(tmp_path.glob('feedback-*.json'))) == 1
+    assert 'accepted (202)' in capsys.readouterr().out

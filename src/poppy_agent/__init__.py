@@ -31,6 +31,14 @@ class DiscoveryError(Exception):
         self.rate_limit_url = rate_limit_url
 
 
+class FeedbackOutcomeUnknown(Exception):
+    """A feedback report may have reached the company; do not automatically resend it."""
+
+
+class FeedbackNotSent(Exception):
+    """Feedback was not dispatched, including after an approval callback ran."""
+
+
 class _AddressLookupFailed(DiscoveryError):
     """The resolver did not return address records."""
 
