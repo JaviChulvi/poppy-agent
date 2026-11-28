@@ -1677,3 +1677,194 @@ def test_retry_message_refuses_signed_in_or_user_authored_request(monkeypatch):
             with pytest.raises(OutcomeUnknown): await c.send('private', wait=0, message_id='s1')
             with pytest.raises(ValueError, match='signed-out'): await c.retry_message()
     asyncio.run(exercise())
+
+
+def test_checkpoint_resumes_fresh_session_at_delivered_cursor(monkeypatch):
+    requests = []
+    async def handler(request):
+        requests.append(request)
+        if request.method == 'POST': return httpx.Response(201, json=dict(_page(cursor='delivered'), working=True, has_more=True))
+        assert request.url.params['cursor'] == 'delivered'
+        return httpx.Response(200, json=_page(cursor='next'))
+    _install_company(monkeypatch, handler)
+    key = ec.generate_private_key(ec.SECP256R1())
+    async def run():
+        async with conversation(key) as original:
+            await original.send('hello', wait=0)
+            with pytest.raises(ValueError, match='checkpoint'): original.export_checkpoint()
+            original.acknowledge_events()
+            checkpoint, old_sid = original.export_checkpoint(), original.sid
+            assert checkpoint['cursor'] == 'delivered' and checkpoint['conversation_id'] == 'cnv'
+            assert 'hello' not in json.dumps(checkpoint) and 'private' not in json.dumps(checkpoint)
+        async with conversation(key) as resumed:
+            count = len(requests)
+            resumed.resume_checkpoint(checkpoint)
+            assert len(requests) == count and resumed.sid != old_sid
+            with pytest.raises(ValueError): resumed.resume_checkpoint(checkpoint)
+            await resumed.read_events(wait=0, allow_cursor_replay=False)
+            resumed.acknowledge_events()
+            assert resumed.export_checkpoint()['cursor'] == 'next'
+    asyncio.run(run())
+    assert [r.method for r in requests] == ['POST', 'GET']
+
+
+@pytest.mark.parametrize('field', ['domain', 'client_id', 'issuer', 'endpoint', 'user_id', 'conversation_id', 'cursor', 'account_key'])
+def test_checkpoint_rejects_invalid_owner_and_is_one_shot(monkeypatch, field):
+    async def handler(request): return httpx.Response(201, json=_page(cursor='c1'))
+    _install_company(monkeypatch, handler)
+    key = ec.generate_private_key(ec.SECP256R1())
+    async def run():
+        async with conversation(key) as original:
+            await original.send('hello', wait=0)
+            original.acknowledge_events()
+            checkpoint = original.export_checkpoint()
+        bad = dict(checkpoint)
+        bad[field] = '' if field in ('account_key', 'conversation_id', 'cursor') else 'different'
+        async with conversation(key) as resumed:
+            with pytest.raises(ValueError): resumed.resume_checkpoint(bad)
+            with pytest.raises(ValueError, match='fresh'): resumed.resume_checkpoint(checkpoint)
+    asyncio.run(run())
+
+
+def test_checkpoint_cannot_ack_discarded_page_or_implicit_delivery(monkeypatch):
+    async def handler(request):
+        return httpx.Response(201 if request.method == 'POST' else 200, json=_page(cursor='c1' if request.method == 'POST' else 'c2'))
+    _install_company(monkeypatch, handler)
+    async def run():
+        async with conversation(ec.generate_private_key(ec.SECP256R1())) as c:
+            await c.send('hello', wait=0)
+            c.acknowledge_events()
+            await c.read_events(wait=0)
+            c.discard_pending_events()
+            with pytest.raises(ValueError, match='checkpoint'): c.export_checkpoint()
+            c.cursor = 'c1'
+            with pytest.raises(ValueError, match='checkpoint'): c.export_checkpoint()
+        async with conversation(ec.generate_private_key(ec.SECP256R1())) as c:
+            await c.send('hello', wait=0)
+            await c.read_events(wait=0)
+            c.acknowledge_events()
+            with pytest.raises(ValueError, match='checkpoint'): c.export_checkpoint()
+    asyncio.run(run())
+
+
+def test_resumed_cursor_expiry_can_fail_without_replaying_history(monkeypatch):
+    requests = []
+    async def handler(request):
+        requests.append(request)
+        if request.method == 'POST': return httpx.Response(201, json=_page(cursor='c1'))
+        return httpx.Response(410, json={'error': 'cursor_expired'})
+    _install_company(monkeypatch, handler)
+    key = ec.generate_private_key(ec.SECP256R1())
+    async def run():
+        async with conversation(key) as original:
+            await original.send('hello', wait=0)
+            original.acknowledge_events()
+            checkpoint = original.export_checkpoint()
+        async with conversation(key) as resumed:
+            resumed.resume_checkpoint(checkpoint)
+            with pytest.raises(ProtocolError) as exc: await resumed.read_events(wait=0, allow_cursor_replay=False)
+            assert exc.value.code == 'cursor_expired' and resumed.cursor == 'c1'
+    asyncio.run(run())
+    assert [r.method for r in requests] == ['POST', 'GET']
+
+
+def test_resume_account_binding_resource_and_signed_read_without_replay(monkeypatch):
+    requests = []
+    async def handler(request):
+        requests.append(request)
+        if request.method == 'POST': return httpx.Response(201, json=_page(cursor='approved'))
+        assert request.headers['authorization'] == 'Bearer private-access'
+        assert request.url.params['cursor'] == 'approved'
+        return httpx.Response(200, json=_page(cursor='done'))
+    async def resource(endpoint, host, issuer):
+        assert (endpoint, host, issuer) == ('https://example.com/conversations', 'example.com', 'https://example.com')
+        return None
+    _install_company(monkeypatch, handler)
+    monkeypatch.setattr(openapi_module, '_resource_for_server', resource)
+    key = ec.generate_private_key(ec.SECP256R1())
+    async def run():
+        async with conversation(key) as original:
+            await original.send('hello', wait=0)
+            original.acknowledge_events()
+            await original.attach_account(tokens(key), account_key='account-a', required_scopes={'read'}, authorize_account=lambda *_: True)
+            checkpoint = original.export_checkpoint()
+        async with conversation(key) as resumed:
+            resumed.resume_checkpoint(checkpoint)
+            assert await resumed.account_resource() is None
+            with pytest.raises(ValueError, match='different account'):
+                await resumed.attach_account(tokens(key), account_key='account-b', required_scopes={'read'}, authorize_account=lambda *_: True)
+            await resumed.attach_account(tokens(key), account_key='account-a', required_scopes={'read'}, authorize_account=lambda *_: True)
+            await resumed.read_events(wait=0, allow_cursor_replay=False)
+    asyncio.run(run())
+    assert [r.method for r in requests] == ['POST', 'GET']
+
+
+@pytest.mark.parametrize('change', ['client_id', 'issuer', 'user_id', 'endpoint'])
+def test_resumed_owner_change_blocks_all_network(monkeypatch, change):
+    requests = []
+    async def handler(request):
+        requests.append(request)
+        return httpx.Response(201, json=_page(cursor='c1'))
+    _install_company(monkeypatch, handler)
+    key = ec.generate_private_key(ec.SECP256R1())
+    async def run():
+        async with conversation(key) as original:
+            await original.send('hello', wait=0)
+            original.acknowledge_events()
+            checkpoint = original.export_checkpoint()
+        async with conversation(key) as resumed:
+            resumed.resume_checkpoint(checkpoint)
+            setattr(resumed, change, 'different')
+            with pytest.raises(ProtocolError, match='owner or endpoint'): await resumed.read_events(wait=0)
+    asyncio.run(run())
+    assert len(requests) == 1
+
+
+def test_checkpoint_rejects_version_downgrade(monkeypatch):
+    async def handler(request): return httpx.Response(201, json=_page(cursor='c1'))
+    _install_company(monkeypatch, handler)
+    key = ec.generate_private_key(ec.SECP256R1())
+    async def run():
+        async with conversation(key) as original:
+            await original.send('hello', wait=0)
+            original.acknowledge_events()
+            checkpoint = original.export_checkpoint()
+        checkpoint['protocol_version'] = '1.1'
+        async with conversation(key) as resumed:
+            with pytest.raises(ValueError, match='version'): resumed.resume_checkpoint(checkpoint)
+    asyncio.run(run())
+
+
+def test_checkpoint_refuses_uncertain_write(monkeypatch):
+    from poppy_agent.conversation import OutcomeUnknown
+    count = 0
+    async def handler(request):
+        nonlocal count
+        count += 1
+        if count == 1: return httpx.Response(201, json=_page(cursor='c1'))
+        raise httpx.ReadTimeout('lost', request=request)
+    _install_company(monkeypatch, handler)
+    async def run():
+        async with conversation(ec.generate_private_key(ec.SECP256R1())) as c:
+            await c.send('hello', wait=0)
+            c.acknowledge_events()
+            with pytest.raises(OutcomeUnknown): await c.send('follow', wait=0)
+            with pytest.raises(ValueError, match='checkpoint'): c.export_checkpoint()
+    asyncio.run(run())
+
+
+def test_resume_rejects_previously_attached_account(monkeypatch):
+    async def handler(request): return httpx.Response(201, json=_page(cursor='c1'))
+    _install_company(monkeypatch, handler)
+    key = ec.generate_private_key(ec.SECP256R1())
+    async def run():
+        async with conversation(key) as original:
+            await original.send('hello', wait=0)
+            original.acknowledge_events()
+            checkpoint = original.export_checkpoint()
+        async with conversation(key) as resumed:
+            await resumed.attach_account(tokens(key), account_key='other', required_scopes={'read'}, authorize_account=lambda *_: True)
+            with pytest.raises(ValueError, match='fresh'): resumed.resume_checkpoint(checkpoint)
+            await resumed.detach_account()
+            with pytest.raises(ValueError, match='fresh'): resumed.resume_checkpoint(checkpoint)
+    asyncio.run(run())

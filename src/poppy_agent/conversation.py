@@ -159,6 +159,14 @@ class SignedOutConversation:
         self._uncertain_identity = None
         self._seen_events = set()
         self._pending_events = None
+        self._checkpoint_complete = False
+        self._checkpoint_delivery_gap = False
+        self._checkpoint_delivered_cursor = None
+        self._resume_endpoint = None
+        self._resume_owner = None
+        self._resume_version = None
+        self._resume_attempted = False
+        self._active = False
         self._retry_after = 0.0
 
     async def __aenter__(self):
@@ -179,6 +187,7 @@ class SignedOutConversation:
                 raise ValueError("Pairwise user ID is required")
             self.sid = secrets.token_urlsafe(24)
             self.delegation = self.signer.delegate(self.client_id)
+            self._active = True
             return self
         except BaseException:
             await self.http.aclose()
@@ -205,6 +214,10 @@ class SignedOutConversation:
             await _authorize_url(endpoint, self.authorize_destination)
         if not company.protocol_version.startswith("1."):
             raise UnsupportedConversation("Signed-out conversations require Poppy 1.x")
+        if self._resume_version is not None:
+            from . import _version
+            if _version(company.protocol_version) < self._resume_version:
+                raise ValueError("Conversation protocol version cannot be downgraded")
         if expected_endpoint is not None and endpoint != expected_endpoint:
             raise ValueError("Cannot retry on a different conversation endpoint")
         self._signed_in_only = protocol.get("access") == "signed_in"
@@ -212,6 +225,7 @@ class SignedOutConversation:
         self.company_host = company_host
 
     async def __aexit__(self, *_):
+        self._active = False
         self._account_tokens = None
         await self.http.aclose()
 
@@ -241,6 +255,86 @@ class SignedOutConversation:
             self._account_tokens = self._authorize_account = None
             self._account_scopes = frozenset()
 
+    def acknowledge_events(self):
+        """Record that the host delivered the latest event page to its intended recipient."""
+        if not self._active or self._lock.locked() or getattr(self, 'output_pending', False):
+            raise ValueError("Conversation request is in progress")
+        if self._pending_events is not None and self._pending_events[0] != self.cursor:
+            raise ValueError("Event page cursor was changed before delivery")
+        self._commit_events(acknowledged=True)
+
+    def export_checkpoint(self):
+        """Export private owner-bound state only after the host has delivered the page."""
+        if (self._lock.locked() or not self._active or not getattr(self, 'sid', None) or not isinstance(self.conversation_id, str)
+                or not _ID.fullmatch(self.conversation_id) or not self._checkpoint_complete
+                or self._pending_events is not None or getattr(self, 'output_pending', False)
+                or self._checkpoint_delivery_gap or self._checkpoint_delivered_cursor != self.cursor
+                or self.uncertain_message_id or self.uncertain_handoff or self.uncertain_close_id or self._close_accepted):
+            raise ValueError("Conversation is not ready for a checkpoint")
+        self._check_resume_owner()
+        if ((self.cursor is not None and (not isinstance(self.cursor, str) or not _ID.fullmatch(self.cursor)))
+                or (self._account_key is not None and (not isinstance(self._account_key, str) or not self._account_key or len(self._account_key) > 1024))
+                or any(not isinstance(value, str) or not value or len(value) > 2048
+                       for value in (self.domain, self.client_id, self.issuer, self.endpoint, self.user_id, self.selected_version))):
+            raise ValueError("Conversation is not ready for a checkpoint")
+        data = {'version': 1, 'domain': self.domain, 'client_id': self.client_id, 'issuer': self.issuer,
+                'endpoint': self.endpoint, 'user_id': self.user_id, 'account_key': self._account_key,
+                'conversation_id': self.conversation_id, 'cursor': self.cursor, 'protocol_version': self.selected_version}
+        if len(json.dumps(data, ensure_ascii=True)) > 8192:
+            raise ValueError("Checkpoint is too large")
+        return data
+
+    def resume_checkpoint(self, checkpoint):
+        """Restore a trusted host checkpoint in this freshly entered Session without sending requests."""
+        keys = {'version', 'domain', 'client_id', 'issuer', 'endpoint', 'user_id', 'account_key', 'conversation_id', 'cursor', 'protocol_version'}
+        if (self._lock.locked() or not self._active or not getattr(self, 'sid', None) or self._resume_attempted or self.conversation_id is not None
+                or self._account_key is not None or self._account_tokens is not None or self.uncertain_message_id
+                or self.uncertain_handoff or self.uncertain_close_id or self._pending_events is not None
+                or self._coverage_sid is not None):
+            raise ValueError("Resume requires a fresh signed-out session")
+        self._resume_attempted = True
+        if (not isinstance(checkpoint, dict) or set(checkpoint) != keys or type(checkpoint['version']) is not int
+                or checkpoint['version'] != 1 or len(json.dumps(checkpoint, ensure_ascii=True)) > 8192):
+            raise ValueError("Invalid conversation checkpoint")
+        for key in ('domain', 'client_id', 'issuer', 'endpoint', 'user_id'):
+            if not isinstance(checkpoint[key], str) or not checkpoint[key] or len(checkpoint[key]) > 2048:
+                raise ValueError("Invalid conversation checkpoint")
+        if (checkpoint['domain'] != self.domain or checkpoint['client_id'] != self.client_id
+                or checkpoint['issuer'] != self.issuer or checkpoint['endpoint'] != self.endpoint
+                or checkpoint['user_id'] != self.user_id):
+            raise ValueError("Conversation checkpoint owner does not match")
+        from . import _version
+        try:
+            original_version = _version(checkpoint['protocol_version'])
+            if original_version[0] != 1 or _version(self.selected_version) < original_version:
+                raise ValueError
+        except Exception as exc:
+            raise ValueError("Conversation checkpoint version is incompatible") from exc
+        account, cid, cursor = checkpoint['account_key'], checkpoint['conversation_id'], checkpoint['cursor']
+        if ((account is not None and (not isinstance(account, str) or not account or len(account) > 1024))
+                or not isinstance(cid, str) or not _ID.fullmatch(cid)
+                or (cursor is not None and (not isinstance(cursor, str) or not _ID.fullmatch(cursor)))):
+            raise ValueError("Invalid conversation checkpoint")
+        self._account_key, self.conversation_id, self.cursor = account, cid, cursor
+        self._resume_endpoint = self.endpoint
+        self._resume_owner = (self.client_id, self.issuer, self.user_id, self.endpoint)
+        self._resume_version = original_version
+        self._checkpoint_complete = True
+        self._checkpoint_delivered_cursor = cursor
+
+    async def account_resource(self):
+        """Resolve and verify the conversation service's OAuth resource for a host-owned token."""
+        from .oauth import _resource_for_server
+        async with self._lock:
+            if not self._active:
+                raise ValueError("Conversation session is not active")
+            self._check_resume_owner()
+            return await _resource_for_server(self.endpoint, self.company_host, self.issuer)
+
+    def _check_resume_owner(self):
+        if self._resume_owner is not None and self._resume_owner != (self.client_id, self.issuer, self.user_id, self.endpoint):
+            raise ProtocolError("Conversation owner or endpoint changed", code="resume_identity_changed")
+
     @property
     def coverage(self):
         return self._coverage_data if self._coverage_sid == self.sid else None
@@ -251,6 +345,7 @@ class SignedOutConversation:
             return await self._load_coverage()
 
     async def _load_coverage(self):
+        self._check_resume_owner()
         from .session import SignedOutSession, _validate_task_coverage
         tasks = self.company.document.get('tasks')
         self._coverage_approved_sid = None
@@ -270,7 +365,7 @@ class SignedOutConversation:
                 company = await discover_async(self.domain)
                 if company.identifier != self.issuer or company.protocol_version == self.selected_version:
                     raise
-                await self._select_company(company, expected_endpoint=self.uncertain_endpoint if self.uncertain_message_id else None)
+                await self._select_company(company, expected_endpoint=self.uncertain_endpoint if self.uncertain_message_id else self._resume_endpoint)
                 self.company, self.selected_version = company, company.protocol_version
             self.sid = secrets.token_urlsafe(24)
             self._coverage_sid = self._coverage_approved_sid = None
@@ -303,6 +398,7 @@ class SignedOutConversation:
             raise ProtocolError('Task coverage requires host review', status_code=400, code='coverage_required')
 
     async def _request(self, method, path, *, params, body=None, pinned_endpoint=None, task=None):
+        self._check_resume_owner()
         if pinned_endpoint is not None and self.endpoint != pinned_endpoint:
             raise ProtocolError("Cannot retry on a different conversation endpoint", status_code=400, code="version_unsupported")
         try:
@@ -313,7 +409,7 @@ class SignedOutConversation:
                 try:
                     company = await discover_async(self.domain)
                     if company.protocol_version != self.selected_version and company.identifier == self.issuer:
-                        expected = pinned_endpoint or (self.uncertain_endpoint if self.uncertain_message_id else None)
+                        expected = pinned_endpoint or (self.uncertain_endpoint if self.uncertain_message_id else self._resume_endpoint)
                         await self._select_company(company, expected_endpoint=expected)
                     else:
                         raise exc
@@ -508,13 +604,19 @@ class SignedOutConversation:
             page_ids.add(event_id)
         data["events"] = accepted
         self._pending_events = (data.get("cursor"), page_ids)
+        self._checkpoint_complete = False
         return Response(data)
 
-    def _commit_events(self):
+    def _commit_events(self, *, acknowledged=False):
         if self._pending_events is not None:
             expected_cursor, ids = self._pending_events
             if self.cursor == expected_cursor:
                 self._seen_events.update(ids)
+                if acknowledged:
+                    self._checkpoint_delivered_cursor = self.cursor
+                    self._checkpoint_complete = True
+                else:
+                    self._checkpoint_delivery_gap = True
             self._pending_events = None
 
     def discard_pending_events(self):
@@ -704,10 +806,10 @@ class SignedOutConversation:
             self._close_accepted = True
             return response
 
-    async def read_events(self, *, wait=10):
+    async def read_events(self, *, wait=10, allow_cursor_replay=True):
         async with self._lock:
             self._commit_events()
-            if not isinstance(wait, int) or isinstance(wait, bool) or not 0 <= wait <= 10:
+            if not isinstance(wait, int) or isinstance(wait, bool) or not 0 <= wait <= 10 or not isinstance(allow_cursor_replay, bool):
                 raise ValueError("wait must be between 0 and 10 seconds")
             if self.conversation_id is None:
                 raise ValueError("Start the conversation before reading events")
@@ -719,7 +821,7 @@ class SignedOutConversation:
             try:
                 page = await self._request("GET", "/" + self.conversation_id + "/events", params=params)
             except ProtocolError as exc:
-                if exc.code != "cursor_expired" or "cursor" not in params:
+                if exc.code != "cursor_expired" or "cursor" not in params or not allow_cursor_replay:
                     raise
                 del params["cursor"]
                 recovered = True

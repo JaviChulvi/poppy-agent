@@ -5,6 +5,8 @@ import fcntl
 import hashlib
 import json
 import os
+import secrets
+import shlex
 import stat
 import tempfile
 import time
@@ -134,6 +136,8 @@ async def _direct_sign_in(company, client_id, signer, pairwise, authorize, root,
 def _keep_cleanup(saved, previous):
     if previous and previous.get('cleanup_pending') is not None:
         saved['cleanup_pending'] = previous['cleanup_pending']
+    if previous and previous.get('grant_instance') and saved.get('refresh_status') != 'revoked':
+        saved['grant_instance'] = previous['grant_instance']
     return saved
 
 
@@ -250,7 +254,7 @@ async def _disconnect_selected(root, domains):
             await flow.aclose()
 
 
-async def run(action, domain, scopes, *, operation=None, api_index=0, port=None, same_account=(), replace=False):
+async def run(action, domain, scopes, *, operation=None, api_index=0, port=None, same_account=(), replace=False, reference=None, complete=False):
     if replace and (action not in ('sign-in', 'direct-sign-in') or same_account):
         raise ValueError('Replacement requires a sign-in action')
     if replace:
@@ -263,6 +267,9 @@ async def run(action, domain, scopes, *, operation=None, api_index=0, port=None,
             raise ValueError('Invalid selected domain')
         domain = domains[0]
     root, path = _state(domain)
+    if action == 'continue-conversation':
+        await _continue_conversation(root, path, domain, reference, complete)
+        return
     if action == 'feedback':
         await _feedback(root, domain)
         return
@@ -466,6 +473,172 @@ async def run(action, domain, scopes, *, operation=None, api_index=0, port=None,
         os.close(lock_fd)
 
 
+async def _continue_conversation(root, path, domain, reference, complete):
+    lock_fd = os.open(root / '.oauth.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        info = os.fstat(lock_fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise ValueError('Credential lock is not private')
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        await _continue_locked(root, path, domain, reference, complete, lock_fd)
+    finally:
+        os.close(lock_fd)
+
+
+async def _continue_locked(root, path, domain, reference, complete, lock_fd):
+    from poppy_agent.conversation import ProtocolError, SignedOutConversation
+    from .continuation import claim
+
+    if not reference:
+        raise ValueError('A continuation reference is required')
+    with claim(domain, reference) as receipt:
+        snapshot = json.dumps(receipt.data, sort_keys=True, ensure_ascii=True)
+        def recheck():
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            with claim(domain, reference) as current:
+                if json.dumps(current.data, sort_keys=True, ensure_ascii=True) != snapshot:
+                    raise ValueError('Continuation changed during review')
+                return current
+        if complete:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            if input('Delete this local continuation reference? Type DELETE: ') == 'DELETE':
+                receipt = recheck()
+                receipt.consume()
+                print('Local reference deleted; the company conversation was not closed.')
+            return
+        data = receipt.data
+        authorization = data['authorization']
+        required = _scopes(authorization['scope'].split())
+        client_id, signer, pairwise, conversation_authorize = _identity(domain)
+        _, _, _, auth_authorize = _identity(domain, destinations_env='POPPY_AUTH_DESTINATIONS')
+        async with SignedOutConversation(domain, client_id=client_id, pairwise_user_id=pairwise,
+                                         signer=signer, authorize_destination=conversation_authorize) as conversation:
+            conversation.resume_checkpoint(data['checkpoint'])
+            coverage = await conversation.task_coverage()
+            resource = await conversation.account_resource()
+            target = conversation.endpoint.rstrip('/') + '/' + conversation.conversation_id + '/events'
+            company_auth = getattr(conversation.company, 'document', {}).get('auth', {})
+            descriptions = company_auth.get('scopes', {}) if isinstance(company_auth, dict) else {}
+            hints = company_auth.get('scope_hints', {}) if isinstance(company_auth, dict) else {}
+            details = {'company': conversation.company.organization, 'task': authorization.get('task'),
+                       'required_scopes': sorted(required),
+                       'scope_descriptions': {s: descriptions[s] for s in required if isinstance(descriptions, dict) and s in descriptions},
+                       'scope_hints': {s: hints[s] for s in required if isinstance(hints, dict) and s in hints},
+                       'coverage': coverage, 'resource': resource, 'method': 'GET', 'destination': target,
+                       'result_audience': 'private operator terminal'}
+            rendered = json.dumps(details, ensure_ascii=True)
+            if len(rendered) > 30000:
+                raise ValueError('Continuation review is too large')
+            print('Review the company, original task, exclusions, account scopes and destination:', rendered)
+            print('This reads the existing conversation without resending the original message. '
+                  'The first signed-in request may bind it to the selected merchant account.')
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            if input('Approve these scopes and this private account read? Type READ: ') != 'READ':
+                print('Continuation cancelled; no account request was sent.')
+                return
+            receipt = recheck()
+            data = receipt.data
+            conversation.approve_task_coverage(lambda _: True, task=authorization.get('task'))
+            stored = _read(path)
+            if stored is not None and stored.get('refresh_status') == 'unknown':
+                print('The stored credential has an unknown refresh outcome; resolve it privately before continuing.')
+                return
+            if stored is None or stored.get('refresh_status') != 'ready':
+                if data['checkpoint'].get('account_key'):
+                    print('The bound account grant is unavailable; a new grant cannot currently be verified as the same merchant account for this conversation.')
+                    return
+                command = 'poppy-hermes-auth sign-in ' + shlex.quote(domain) + ''.join(' --scope ' + shlex.quote(s) for s in sorted(required))
+                print('A ready account grant is required. Run in a private terminal:', command)
+                print('Then repeat this continuation with the same reference.')
+                return
+            if (stored.get('domain', '').lower().rstrip('.') != domain.lower().rstrip('.')
+                    or stored.get('issuer') != conversation.issuer or stored.get('client_id') != client_id
+                    or stored.get('user_id') != conversation.user_id):
+                raise ValueError('Credential identity does not match the conversation')
+            token = _unpack(stored)
+            if not required <= token.grant_scopes:
+                if data['checkpoint'].get('account_key'):
+                    print('The bound grant lacks required scopes. A replacement grant cannot currently be verified as the same merchant account for this conversation.')
+                else:
+                    print('The existing grant lacks required scopes. Use sign-in --replace with the full desired scope set; then retry this reference.')
+                return
+            grant = stored.get('grant_instance')
+            bound = data['checkpoint'].get('account_key')
+            if bound and (not grant or grant != bound):
+                raise ValueError('This conversation is bound to a different local grant')
+            if not grant:
+                grant = secrets.token_urlsafe(24)
+                stored['grant_instance'] = grant
+                _write(root, path, stored)
+            flow = DeviceSignIn(conversation.company, client_id, signer, authorize_destination=auth_authorize)
+            try:
+                stored['refresh_status'] = 'unknown'
+                _write(root, path, stored)
+                refreshed = False
+                issued_at = time.time()
+                try:
+                    token = await flow.refresh(token, scopes=sorted(required), resource=resource)
+                    refreshed = True
+                finally:
+                    saved = _pack(token, domain, issued_at=issued_at if refreshed else None)
+                    if not refreshed:
+                        saved['access_expires_at'] = stored.get('access_expires_at')
+                    _write(root, path, _keep_cleanup(saved, stored))
+                if token.resource != resource or not required <= token.scopes:
+                    raise ValueError('Refreshed token does not cover the approved request')
+                data['checkpoint']['account_key'] = grant
+                receipt.update(data)
+                reviewed_sid = conversation.sid
+                reviewed_cursor = conversation.cursor
+                def approve(method, url, body):
+                    from urllib.parse import parse_qsl, urlsplit
+                    requested, expected = urlsplit(url), urlsplit(target)
+                    query = [('wait', '10')]
+                    if reviewed_cursor:
+                        query.append(('cursor', reviewed_cursor))
+                    return (method == 'GET' and body is None and requested.scheme == expected.scheme
+                            and requested.netloc == expected.netloc and requested.path == expected.path
+                            and sorted(parse_qsl(requested.query, keep_blank_values=True)) == sorted(query)
+                            and conversation.sid == reviewed_sid)
+                await conversation.attach_account(token, account_key=grant, required_scopes=required,
+                                                  authorize_account=approve)
+                try:
+                    page = await conversation.read_events(wait=10, allow_cursor_replay=False)
+                except ProtocolError as exc:
+                    if exc.code == 'cursor_expired':
+                        print('The company no longer accepts this cursor. No earlier history was fetched; new review is required.')
+                    raise
+                output = json.dumps(page.model_dump(mode='json', exclude_none=True), ensure_ascii=True)
+                if len(output) > 30000:
+                    raise ValueError('Conversation response is too large to display safely')
+                print('Private conversation result:', output, flush=True)
+                requests = [event for event in getattr(page, 'events', []) if event.get('type') == 'authorization']
+                if len(requests) > 1:
+                    print('Multiple authorization requests need review; the previous cursor was retained.')
+                    return
+                if requests:
+                    event = requests[0]
+                    _scopes(event['scope'].split())
+                    if not isinstance(event.get('error'), str) or not isinstance(event.get('id'), str):
+                        raise ValueError('Invalid account authorization event')
+                    data['authorization'] = {**authorization, 'scope': event['scope'],
+                                             'error': event['error'], 'event_id': event['id']}
+                conversation.acknowledge_events()
+                data['checkpoint'] = conversation.export_checkpoint()
+                receipt.update(data)
+                if getattr(page, 'closed', False):
+                    receipt.consume()
+                    print('The company reports this conversation closed.')
+                elif requests:
+                    print('The company requested authorization; a new scope review is required before another read.')
+                elif getattr(page, 'working', False) or getattr(page, 'has_more', False):
+                    print('The company reply is incomplete; repeat with the same reference to continue reading.')
+                else:
+                    print('The reference remains available for another private read until it expires.')
+            finally:
+                await flow.aclose()
+
+
 async def _feedback(root, domain):
     from poppy_agent import FeedbackNotSent, FeedbackOutcomeUnknown
     from poppy_agent.conversation import ProtocolError, RetryLater
@@ -582,7 +755,7 @@ def _show_feedback_alternative(result):
 
 def main():
     parser = argparse.ArgumentParser(description='Manage Poppy sign-in from a private operator terminal')
-    parser.add_argument('action', choices=('sign-in', 'direct-sign-in', 'status', 'refresh', 'disconnect', 'forget', 'read', 'cleanup', 'feedback'))
+    parser.add_argument('action', choices=('sign-in', 'direct-sign-in', 'status', 'refresh', 'disconnect', 'forget', 'read', 'cleanup', 'feedback', 'continue-conversation'))
     parser.add_argument('domain')
     parser.add_argument('--scope', action='append', default=[])
     parser.add_argument('--operation')
@@ -590,12 +763,15 @@ def main():
     parser.add_argument('--port', type=int)
     parser.add_argument('--same-account', action='append', default=[], metavar='DOMAIN', help='also disconnect this explicitly selected same-account domain')
     parser.add_argument('--replace', action='store_true', help='replace an existing grant after confirming the same account')
+    parser.add_argument('--reference', help='private continuation reference')
+    parser.add_argument('--complete', action='store_true', help='delete the local continuation reference after confirmation')
     args = parser.parse_args()
     if not os.isatty(0) or not os.isatty(1):
         parser.error('Use a private interactive terminal')
     try:
-        asyncio.run(run(args.action, args.domain, args.scope, operation=args.operation, api_index=args.api_index, port=args.port, same_account=args.same_account, replace=args.replace))
+        asyncio.run(run(args.action, args.domain, args.scope, operation=args.operation, api_index=args.api_index, port=args.port, same_account=args.same_account, replace=args.replace, reference=args.reference, complete=args.complete))
     except Exception as exc:
-        label = 'Feedback operation failed:' if args.action == 'feedback' else 'Sign-in operation failed:'
+        label = ('Feedback operation failed:' if args.action == 'feedback' else
+                 'Conversation continuation failed:' if args.action == 'continue-conversation' else 'Sign-in operation failed:')
         print(label, exc.code if isinstance(exc, OAuthError) else 'configuration or state error')
         raise SystemExit(1)
