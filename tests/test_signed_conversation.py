@@ -277,3 +277,46 @@ def test_revocation_waits_for_inflight_account_request(monkeypatch):
             assert revoked and token.refresh_status == 'revoked'
         await issuer_http.aclose()
     asyncio.run(run())
+
+
+def test_signed_out_challenge_can_lead_to_sign_in(monkeypatch):
+    key = ec.generate_private_key(ec.SECP256R1())
+    requests = []
+    def handler(req):
+        requests.append(req)
+        if len(requests) == 1:
+            return httpx.Response(401, headers={'www-authenticate': 'Bearer scope="read"'}, content=b'')
+        return httpx.Response(201, json=_page())
+    _install_company(monkeypatch, handler)
+    async def metadata(*args, **kwargs): return None, None
+    monkeypatch.setattr(openapi_module, '_fetch', metadata)
+    async def run():
+        async with conversation(key) as c:
+            with pytest.raises(ProtocolError) as exc: await c.send('question', wait=0)
+            assert (exc.value.status_code, exc.value.code, exc.value.required_scope) == (401, 'insufficient_scope', 'read')
+            assert c.uncertain_message_id is None
+            await c.attach_account(tokens(key), account_key='account', required_scopes={'read'}, authorize_account=lambda method, url, body: True)
+            await c.send('question', wait=0)
+    asyncio.run(run())
+    assert 'authorization' not in requests[0].headers and 'authorization' in requests[1].headers
+
+
+def test_auth_challenge_does_not_resolve_earlier_unknown_mutation(monkeypatch):
+    from poppy_agent.conversation import OutcomeUnknown
+    key = ec.generate_private_key(ec.SECP256R1())
+    calls = []
+    def handler(req):
+        calls.append(req)
+        if len(calls) == 1: raise httpx.ReadTimeout('lost', request=req)
+        return httpx.Response(401, headers={'www-authenticate': 'Bearer error="invalid_token"'})
+    _install_company(monkeypatch, handler)
+    async def metadata(*args, **kwargs): return None, None
+    monkeypatch.setattr(openapi_module, '_fetch', metadata)
+    async def run():
+        async with conversation(key) as c:
+            await c.attach_account(tokens(key), account_key='account', required_scopes={'read'}, authorize_account=lambda method, url, body: True)
+            with pytest.raises(OutcomeUnknown): await c.send('question', wait=0, message_id='same')
+            with pytest.raises(ProtocolError): await c.send('question', wait=0, message_id='same')
+            assert c.uncertain_message_id == 'same'
+            with pytest.raises(OutcomeUnknown): await c.send('different', wait=0)
+    asyncio.run(run())

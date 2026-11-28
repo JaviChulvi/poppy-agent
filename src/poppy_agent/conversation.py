@@ -404,9 +404,9 @@ class SignedOutConversation:
             status, content, challenge, nonce = await asyncio.wait_for(fetch(nonce), timeout=20)
             if nonce is not None:
                 raise ProtocolError("DPoP nonce rejected", status_code=401, code="invalid_token")
-        if (tokens or self._account_key is not None) and status in (401, 403):
-            match = re.search(r'\berror\s*=\s*"(invalid_token|insufficient_scope)"', challenge)
-            code = match.group(1) if match else ("insufficient_scope" if status == 401 else "protocol_error")
+        match = re.search(r'\berror\s*=\s*"(invalid_token|insufficient_scope)"', challenge)
+        if (status == 401 and re.search(r'\b(?:Bearer|DPoP)\b', challenge, re.IGNORECASE)) or (status == 403 and match and match.group(1) == "insufficient_scope"):
+            code = match.group(1) if match else "insufficient_scope"
             exc = ProtocolError("Company requires account authorization", status_code=status, code=code)
             scopes = re.search(r'\bscope\s*=\s*"([\x21\x23-\x5b\x5d-\x7e ]{1,512})"', challenge)
             exc.required_scope = scopes.group(1) if scopes else None
