@@ -1,5 +1,6 @@
 import asyncio
 import copy
+import os
 from contextlib import contextmanager
 from types import SimpleNamespace
 
@@ -224,7 +225,7 @@ def test_fresh_signin_requires_supported_checkpoint(fresh_setup, version, allowe
         assert 'fresh_authorization' not in s.records['first'].data
 
 
-@pytest.mark.parametrize('mode', ['narrower', 'no_refresh'])
+@pytest.mark.parametrize('mode', ['narrower'])
 def test_unusable_returned_grant_is_saved_without_receipt_proof(fresh_setup, monkeypatch, mode):
     s = fresh_setup
     async def direct(*a, **kw):
@@ -279,7 +280,7 @@ def test_changed_receipt_after_signin_keeps_new_grant_manageable(fresh_setup, mo
         s.records['first'].data['authorization']['event_id'] = 'different-event'
         return s.token('new'), 1
     monkeypatch.setattr(auth, '_direct_sign_in', direct)
-    with pytest.raises(ValueError, match='Continuation changed'):
+    with pytest.raises(auth.DirectConsoleError, match='new grant was saved'):
         asyncio.run(auth.run('direct-sign-in', 'example.com', ['orders:read'], reference='first', port=1234))
     saved = auth._read(s.path)
     assert saved['refresh_token'] == 'new' and saved['grant_instance']
@@ -318,3 +319,118 @@ def test_receipt_linked_replacement_recovers_after_cleanup_failure(fresh_setup, 
     assert len(s.reads) == 1
     assert s.records['first'].data['checkpoint']['account_key'] == new_grant
     assert any('Type READ' in prompt for prompt in s.prompts)
+
+
+def test_initial_access_only_signin_can_retry_without_replace(fresh_setup, monkeypatch):
+    s = fresh_setup
+    attempts = []
+    async def direct(*a, **kw):
+        attempts.append(1)
+        if len(attempts) == 1:
+            return Tokens('access', 'Bearer', None, frozenset({'orders:read'}), None,
+                          issuer='issuer', client_id='client', user_id='pairwise'), 1
+        return s.token('new'), 1
+    monkeypatch.setattr(auth, '_direct_sign_in', direct)
+    asyncio.run(auth.run('direct-sign-in', 'example.com', ['orders:read'], reference='first', port=1234))
+    assert auth._read(s.path) is None
+    assert 'fresh_authorization' not in s.records['first'].data
+    asyncio.run(auth.run('direct-sign-in', 'example.com', ['orders:read'], reference='first', port=1234))
+    asyncio.run(auth.run('continue-conversation', 'example.com', [], reference='first'))
+    assert len(attempts) == 2 and len(s.reads) == 1
+
+
+@pytest.mark.parametrize('mode', ['access_only', 'narrower'])
+def test_unusable_distinct_replacement_preserves_old_then_can_retry(fresh_setup, monkeypatch, mode):
+    s = fresh_setup
+    old = auth._pack(s.token('old'), 'example.com')
+    old['grant_instance'] = 'old-grant'
+    auth._write(s.root, s.path, old)
+    attempts, revoked = [], []
+    original = auth.DeviceSignIn
+    class Flow(original):
+        async def revoke(self, token):
+            revoked.append(token.refresh_token)
+            token.refresh_status = 'revoked'
+    monkeypatch.setattr(auth, 'DeviceSignIn', Flow)
+    async def direct(*a, **kw):
+        attempts.append(1)
+        if len(attempts) == 1:
+            return Tokens('access', 'Bearer', None if mode == 'access_only' else 'narrow',
+                          frozenset({'other'} if mode == 'narrower' else {'orders:read'}), None,
+                          issuer='issuer', client_id='client', user_id='pairwise'), 1
+        return s.token('new'), 1
+    monkeypatch.setattr(auth, '_direct_sign_in', direct)
+    asyncio.run(auth.run('direct-sign-in', 'example.com', ['orders:read'], reference='first', replace=True, port=1234))
+    current = auth._read(s.path)
+    assert current['refresh_token'] == 'old' and current['grant_instance'] == 'old-grant'
+    assert not revoked and 'fresh_authorization' not in s.records['first'].data
+    if mode == 'narrower':
+        assert current['cleanup_pending']['refresh_token'] == 'narrow'
+        assert current['cleanup_pending']['cleanup_role'] == 'insufficient replacement'
+        asyncio.run(auth.run('cleanup', 'example.com', []))
+        assert revoked == ['narrow'] and auth._read(s.path)['refresh_token'] == 'old'
+    else:
+        assert 'cleanup_pending' not in current
+    asyncio.run(auth.run('direct-sign-in', 'example.com', ['orders:read'], reference='first', replace=True, port=1234))
+    asyncio.run(auth.run('continue-conversation', 'example.com', [], reference='first'))
+    assert auth._read(s.path)['refresh_token'] == 'rotated' and len(s.reads) == 1
+    assert revoked[-1] == 'old'
+
+
+def test_narrower_same_token_replacement_saves_actual_scopes(fresh_setup, monkeypatch):
+    s = fresh_setup
+    old = auth._pack(s.token('same'), 'example.com')
+    old['grant_instance'] = 'old-grant'
+    auth._write(s.root, s.path, old)
+    async def direct(*a, **kw):
+        return Tokens('access', 'Bearer', 'same', frozenset({'other'}), None,
+                      issuer='issuer', client_id='client', user_id='pairwise'), 1
+    monkeypatch.setattr(auth, '_direct_sign_in', direct)
+    asyncio.run(auth.run('direct-sign-in', 'example.com', ['orders:read'], reference='first', replace=True, port=1234))
+    saved = auth._read(s.path)
+    assert saved['grant_scopes'] == ['other'] and saved['refresh_token'] == 'same'
+    assert saved['grant_instance'] != 'old-grant' and 'cleanup_pending' not in saved
+    assert 'fresh_authorization' not in s.records['first'].data
+    async def retry(*a, **kw): return s.token('next'), 1
+    monkeypatch.setattr(auth, '_direct_sign_in', retry)
+    asyncio.run(auth.run('direct-sign-in', 'example.com', ['orders:read'], reference='first', replace=True, port=1234))
+    asyncio.run(auth.run('continue-conversation', 'example.com', [], reference='first'))
+    assert len(s.reads) == 1
+
+
+@pytest.mark.parametrize('failure', ['changed', 'expired'])
+def test_unavailable_receipt_after_replacement_cleans_old_and_reports_saved_grant(fresh_setup, monkeypatch, capsys, failure):
+    import sys
+    s = fresh_setup
+    old = auth._pack(s.token('old'), 'example.com')
+    old['grant_instance'] = 'old-grant'
+    auth._write(s.root, s.path, old)
+    revoked = []
+    original = auth.DeviceSignIn
+    class Flow(original):
+        async def revoke(self, token):
+            revoked.append(token.refresh_token)
+            token.refresh_status = 'revoked'
+    monkeypatch.setattr(auth, 'DeviceSignIn', Flow)
+    async def direct(*a, **kw):
+        if failure == 'changed':
+            s.records['first'].data['authorization']['event_id'] = 'new-event'
+        else:
+            del s.records['first']
+        return s.token('new'), 1
+    monkeypatch.setattr(auth, '_direct_sign_in', direct)
+    monkeypatch.setattr(os, 'isatty', lambda _: True)
+    monkeypatch.setattr(sys, 'argv', ['poppy-hermes-auth', 'direct-sign-in', 'example.com', '--scope',
+                                     'orders:read', '--reference', 'first', '--replace', '--port', '1234'])
+    with pytest.raises(SystemExit) as exc:
+        auth.main()
+    assert exc.value.code == 1
+    output = capsys.readouterr()
+    assert 'new grant was saved' in output.err.lower()
+    assert 'configuration or state error' not in output.out
+    assert revoked == ['old'] and 'cleanup_pending' not in auth._read(s.path)
+    assert auth._read(s.path)['refresh_token'] == 'new'
+    if failure == 'changed':
+        assert 'fresh_authorization' not in s.records['first'].data
+    asyncio.run(auth.run('refresh', 'example.com', []))
+    assert auth._read(s.path)['refresh_token'] == 'rotated'

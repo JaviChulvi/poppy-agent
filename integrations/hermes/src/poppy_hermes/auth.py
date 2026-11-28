@@ -157,8 +157,10 @@ async def _cleanup(root, path, stored, flow, domain, pairwise):
     if stored.get('refresh_token') and old.get('refresh_token') == stored['refresh_token']:
         stored.pop('cleanup_pending')
         _write(root, path, stored)
-        print('Previous credential matches the current token; no revocation was sent')
+        print('Pending credential matches the current token; no revocation was sent')
         return
+    role = old.get('cleanup_role', 'previous credential')
+    print('Cleanup will revoke the', _display(role) + '; the issuer may also revoke related tokens.')
     token = _unpack(old)
     old['refresh_status'] = 'unknown'
     _write(root, path, stored)
@@ -171,8 +173,10 @@ async def _cleanup(root, path, stored, flow, domain, pairwise):
             stored.pop('cleanup_pending')
         else:
             stored['cleanup_pending'] = _pack(token, old['domain'])
+            if old.get('cleanup_role'):
+                stored['cleanup_pending']['cleanup_role'] = old['cleanup_role']
         _write(root, path, stored)
-    print('Previous credential revocation accepted; account-wide revocation is not confirmed')
+    print('Pending credential revocation accepted; account-wide revocation is not confirmed')
 
 
 async def _disconnect_selected(root, domains):
@@ -229,7 +233,7 @@ async def _disconnect_selected(root, domains):
                     await _cleanup(root, path, stored, flow, domain, pairwise)
                 except _CleanupFailed:
                     failed = True
-                    print(_display(domain) + ': previous credential cleanup failed; attempting current credential')
+                    print(_display(domain) + ': pending credential cleanup failed; attempting current credential')
             if tokens is None:
                 print(_display(domain) + ': already revoked locally')
                 continue
@@ -315,7 +319,7 @@ async def run(action, domain, scopes, *, operation=None, api_index=0, port=None,
         if action == 'status':
             print('Not connected' if stored is None else 'Credential status: ' + _display(stored['refresh_status']))
             if stored and stored.get('cleanup_pending') is not None:
-                print('Previous credential cleanup pending')
+                print('Pending cleanup:', _display(stored['cleanup_pending'].get('cleanup_role', 'previous credential')))
             return
         if action == 'forget':
             if stored is None:
@@ -332,7 +336,7 @@ async def run(action, domain, scopes, *, operation=None, api_index=0, port=None,
             print('Local credential deleted; remote revocation was not confirmed')
             return
         if action in ('sign-in', 'direct-sign-in') and stored is not None and stored.get('cleanup_pending') is not None:
-            raise ValueError('Clean up the previous credential first')
+            raise ValueError('Clean up the pending credential first')
         if replace and (stored is None or stored.get('refresh_status') != 'ready'):
             raise ValueError('A ready credential is required for replacement')
         if not replace and action in ('sign-in', 'direct-sign-in') and stored is not None and stored['refresh_status'] != 'revoked':
@@ -394,35 +398,52 @@ async def run(action, domain, scopes, *, operation=None, api_index=0, port=None,
                 tokens.bind_user(await pairwise_user_id(company.identifier))
                 if tokens.issuer != company.identifier or tokens.client_id != client_id:
                     raise ValueError('New credential identity mismatch')
+                missing = (fresh_required - (tokens.grant_scopes & tokens.scopes)) if fresh_receipt is not None else frozenset()
+                if fresh_receipt is not None and (not isinstance(tokens.refresh_token, str) or not tokens.refresh_token):
+                    print('The sign-in returned no refresh token. The existing credential was retained, if any; its issuer status is unconfirmed. Repeat the same sign-in command.')
+                    return
                 saved = _pack(tokens, domain, issued_at=issued_at)
                 saved['grant_instance'] = secrets.token_urlsafe(24)
+                if fresh_receipt is not None and missing and replace and tokens.refresh_token != old.refresh_token:
+                    saved['cleanup_role'] = 'insufficient replacement'
+                    stored['cleanup_pending'] = saved
+                    _write(root, path, stored)
+                    print('The new credential lacks requested scopes:', ', '.join(_display(scope) for scope in sorted(missing)))
+                    print('The previous credential remains stored; its issuer status is unconfirmed. Cleanup will revoke the insufficient replacement and may affect related tokens. Run cleanup before retrying sign-in.')
+                    return
                 if replace and tokens.refresh_token != old.refresh_token:
                     saved['cleanup_pending'] = stored
                 _write(root, path, saved)
                 print('Replacement saved' if replace else 'Connected')
+                association_failed = False
                 if fresh_receipt is not None:
-                    missing = fresh_required - (tokens.grant_scopes & tokens.scopes)
-                    if missing or not isinstance(tokens.refresh_token, str) or not tokens.refresh_token:
-                        if missing:
-                            print('The new credential lacks requested scopes:', ', '.join(_display(scope) for scope in sorted(missing)))
-                        if not isinstance(tokens.refresh_token, str) or not tokens.refresh_token:
-                            print('The new credential has no refresh token for continuation.')
-                        print('The new grant was saved. The conversation still requires fresh sign-in with a renewable grant covering the requested scopes.')
+                    if missing:
+                        print('The new credential lacks requested scopes:', ', '.join(_display(scope) for scope in sorted(missing)))
+                        print('The new grant was saved. Use sign-in --replace with this reference and the required scopes.')
                     else:
-                        with claim(domain, reference) as current:
-                            if json.dumps(current.data, sort_keys=True, ensure_ascii=True) != fresh_snapshot:
-                                raise ValueError('Continuation changed during sign-in; the new credential was saved')
-                            current.data['fresh_authorization'] = {'event_id': authorization['event_id'],
-                                                                   'grant_instance': saved['grant_instance']}
-                            current.update(current.data)
+                        try:
+                            with claim(domain, reference) as current:
+                                if json.dumps(current.data, sort_keys=True, ensure_ascii=True) != fresh_snapshot:
+                                    raise ValueError('Continuation changed')
+                                current.data['fresh_authorization'] = {'event_id': authorization['event_id'],
+                                                                       'grant_instance': saved['grant_instance']}
+                                current.update(current.data)
+                        except ValueError:
+                            association_failed = True
+                cleanup_failed = False
                 if replace:
                     print('Granted scopes:', ', '.join(_display(scope) for scope in sorted(tokens.grant_scopes)))
                     if saved.get('cleanup_pending') is not None:
                         try:
                             await _cleanup(root, path, saved, flow, domain, pairwise_user_id)
                         except Exception:
-                            print('Replacement is saved locally; previous credential cleanup remains pending. Run cleanup for this domain. The issuer may have affected the new grant.')
-                            raise
+                            cleanup_failed = True
+                            if not association_failed:
+                                print('Replacement is saved locally; credential cleanup remains pending. Run cleanup for this domain. The issuer may have affected the new grant.')
+                                raise
+                if association_failed:
+                    status = 'Previous credential cleanup remains pending; run cleanup.' if cleanup_failed else 'No credential cleanup remains pending.'
+                    raise DirectConsoleError('The new grant was saved, but no continuation receipt was authorized. ' + status + ' Obtain a fresh continuation if possible.')
             elif action == 'read':
                 _, _, pairwise, api_authorize = _identity(domain, destinations_env='POPPY_API_DESTINATIONS')
                 async with SignedOutSession(domain, client_id=client_id, pairwise_user_id=pairwise,
@@ -491,11 +512,11 @@ async def run(action, domain, scopes, *, operation=None, api_index=0, port=None,
                         await _cleanup(root, path, stored, flow, domain, pairwise_user_id)
                     except _CleanupFailed:
                         cleanup_failed = True
-                        print('Previous credential cleanup failed; attempting current credential')
+                        print('Pending credential cleanup failed; attempting current credential')
                     if stored['refresh_status'] == 'revoked':
                         print(_display(domain) + ': current credential was already revoked locally')
                         if cleanup_failed:
-                            raise ValueError('Previous credential cleanup failed')
+                            raise ValueError('Pending credential cleanup failed')
                         return
                 tokens = _unpack(stored)
                 stored['refresh_status'] = 'unknown'
@@ -516,7 +537,7 @@ async def run(action, domain, scopes, *, operation=None, api_index=0, port=None,
                     _write(root, path, _keep_cleanup(saved, stored))
                 print('Refreshed' if action == 'refresh' else _display(domain) + ': revocation accepted for this credential; account-wide revocation is not confirmed')
                 if cleanup_failed:
-                    raise ValueError('Previous credential cleanup failed')
+                    raise ValueError('Pending credential cleanup failed')
         finally:
             await flow.aclose()
     finally:
@@ -611,7 +632,7 @@ async def _continue_locked(root, path, domain, reference, complete, lock_fd, sen
             bound = data['checkpoint'].get('account_key')
             fresh = authorization.get('error') != 'insufficient_scope'
             if fresh and stored is not None and stored.get('cleanup_pending') is not None:
-                print('Previous credential cleanup is pending. Run cleanup for this domain before continuing.')
+                print('Credential cleanup is pending. Run cleanup for this domain before continuing.')
                 return
             if stored is not None and stored.get('refresh_status') == 'unknown':
                 print('The stored credential has an unknown refresh outcome; resolve it privately before continuing.')

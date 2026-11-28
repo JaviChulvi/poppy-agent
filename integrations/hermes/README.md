@@ -66,6 +66,8 @@ poppy-hermes-auth continue-conversation example.com --reference REFERENCE
 
 A company can ask you to sign in again for a reason Hermes does not recognize. If this conversation has never used an account, the terminal shows a device or browser sign-in command with the same `--reference`. Use that command so Hermes can associate the new grant with this specific request. If you already have a grant, review which scopes you want to keep before approving replacement. Then run the original continuation command and approve the account read. Signing in and reading are separate decisions.
 
+If a receipt-linked replacement grant omits a required scope, the terminal shows the missing scope. When the issuer returns a distinct refresh token, Hermes keeps the original credential and holds the insufficient replacement for cleanup. Run `poppy-hermes-auth status example.com` to see which credential is pending before running `cleanup`. If the issuer returns only an access token, you can repeat the same sign-in command.
+
 After a conversation has used an account, Hermes keeps it tied to the original grant. A successful page read alone cannot identify the merchant account behind a replacement grant. If that identity cannot be verified, Hermes stops before sending a request with the replacement.
 
 Repeat the read while the company is working or has more events. Once you have read the reply and the conversation is ready, you can ask Hermes to draft a **new** follow-up, such as “Ask when my replacement will ship.” Run the command below, paste the agent’s draft unchanged, review the exact text and destination, and approve the send. Keep account details and the company’s private reply in the terminal.
