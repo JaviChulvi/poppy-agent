@@ -740,3 +740,42 @@ def test_configured_start_discovers_once_through_sdk(monkeypatch, tmp_path, kind
     finally:
         host.loop.call_soon_threadsafe(host.loop.stop)
         host.thread.join()
+
+
+def test_conversation_coverage_requires_review_before_execute(monkeypatch):
+    import poppy_hermes.host as hermes
+    from poppy_agent.conversation import ProtocolError
+    monkeypatch.setattr(hermes, 'identity_configured', lambda: True)
+    monkeypatch.setattr(hermes, '_identity', lambda domain: ('client', 'signer', 'user', None))
+    calls = []
+    class Conversation:
+        coverage = {'excluded_tasks': [{'task': 'Close account'}]}
+        uncertain_message_id = None
+        cursor = None
+        approved = False
+        def __init__(self, *args, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): pass
+        def approve_task_coverage(self, callback, *, task):
+            assert callback(self.coverage) is True and task == 'Find opening hours'
+            self.approved = True
+        async def send(self, text, wait):
+            if not self.approved:
+                raise ProtocolError('review', status_code=400, code='coverage_required')
+            calls.append(text)
+            class Reply:
+                def model_dump(self, **kwargs): return {}
+            return Reply()
+    monkeypatch.setattr(hermes, 'SignedOutConversation', Conversation)
+    host = hermes.Host()
+    try:
+        pending = host.call('start', domain='example.com', text='Find opening hours')
+        assert pending['error'] == 'coverage_review_required'
+        assert pending['task_coverage']['excluded_tasks'][0]['task'] == 'Close account'
+        assert calls == []
+        result = host.call('execute', session=pending['session'])
+        assert result['success'] and calls == ['Find opening hours']
+        assert host.call('execute', session=pending['session'])['error'] == 'no_pending_coverage'
+    finally:
+        host.loop.call_soon_threadsafe(host.loop.stop)
+        host.thread.join()

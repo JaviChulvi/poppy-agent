@@ -122,6 +122,15 @@ class Host:
                 conversation = self.sessions.get(session)
                 if conversation is None:
                     return {"success": False, "error": "unknown_session"}
+                if action == "execute":
+                    pending = getattr(conversation, "pending_coverage", None)
+                    if pending is None:
+                        return {"success": False, "error": "no_pending_coverage"}
+                    action, text = pending
+                    conversation.approve_task_coverage(lambda _: True, task=text if text is not None else getattr(conversation, "coverage_task", None))
+                    conversation.pending_coverage = None
+                    if action == "start":
+                        action = "send"
                 if action == "discard":
                     del self.sessions[session]
                     await conversation.__aexit__(None, None, None)
@@ -148,6 +157,8 @@ class Host:
                     reply = await conversation.read_events(wait=10)
                 else:
                     return {"success": False, "error": "invalid_input"}
+            if action in ("start", "send"):
+                conversation.coverage_task = text
             reply_received = True
             payload = {"success": True, "session": handle,
                        "needs_read": not hasattr(reply, "events") or bool(getattr(reply, "working", False)) or bool(getattr(reply, "has_more", False)),
@@ -173,6 +184,14 @@ class Host:
         except RetryLater as exc:
             return {"success": False, "error": "retry_later", "retry_after": exc.retry_after, "session": handle}
         except ProtocolError as exc:
+            if exc.code == "coverage_required" and conversation is not None:
+                conversation.pending_coverage = (action, text)
+                payload = {"success": False, "error": "coverage_review_required", "session": handle,
+                           "task_coverage": conversation.coverage, "task": text if text is not None else getattr(conversation, "coverage_task", None),
+                           "message": "Review the exclusions and conditions for the user's task. Call execute only if the task is not excluded; otherwise report the exclusion and alternative."}
+                if len(json.dumps(payload, ensure_ascii=True)) > 16000:
+                    return {"success": False, "error": "coverage_too_large", "session": handle}
+                return payload
             code = exc.code if isinstance(exc.code, str) and re.fullmatch(r"[a-z0-9_]{1,64}", exc.code) else "protocol_error"
             return {"success": False, "error": code, "message": "The protocol request failed.", "session": handle}
         except Exception:
