@@ -169,6 +169,59 @@ def test_hermes_fails_closed_without_single_user(monkeypatch):
     host.thread.join()
 
 
+def test_missing_identity_guidance_across_tools(monkeypatch):
+    import poppy_hermes.host as hermes
+    from poppy_hermes.api import APIHost
+    from poppy_hermes.mcp import MCPHost
+    for name in ('POPPY_SINGLE_USER', 'POPPY_CLIENT_ID', 'POPPY_KEY_PATH', 'POPPY_KEY_ID', 'POPPY_USER_ID', 'POPPY_UCP_PROFILE_URL'):
+        monkeypatch.delenv(name, raising=False)
+    host, api, mcp = hermes.Host(), APIHost(), MCPHost()
+    try:
+        results = [host.call('start', domain='example.com', text='hello'),
+                   host.catalog('example.com', 'shoe'), api.call('prepare', domain='example.com'),
+                   mcp.call('prepare', domain='example.com', task='find details')]
+        for result in results:
+            assert result['error'] == 'identity_not_configured'
+            assert 'POPPY_SINGLE_USER=1' in result['missing_configuration']
+            assert 'POPPY_KEY_PATH' in result['missing_configuration']
+            assert 'gateway' in result['message']
+        assert 'POPPY_UCP_PROFILE_URL' in results[1]['missing_configuration']
+        assert 'POPPY_UCP_PROFILE_URL' not in results[0]['missing_configuration']
+    finally:
+        for instance in (host, api, mcp):
+            instance.loop.call_soon_threadsafe(instance.loop.stop)
+
+
+def test_conversation_denial_only_reports_pre_send_during_startup(monkeypatch):
+    import poppy_hermes.host as hermes
+    monkeypatch.setattr(hermes, 'identity_configured', lambda: True)
+    monkeypatch.setattr(hermes, '_identity', lambda *args: ('client', 'signer', 'pairwise', None))
+    sent = []
+    class Conversation:
+        async def __aenter__(self):
+            raise DiscoveryError('url_not_authorized', 'https://secret.example/token')
+        def __init__(self, *args, **kwargs): pass
+        async def send(self, *args, **kwargs): sent.append(True)
+    monkeypatch.setattr(hermes, 'SignedOutConversation', Conversation)
+    host = hermes.Host()
+    try:
+        result = host.call('start', domain='example.com', text='hello')
+        assert result['error'] == 'conversation_failed' and result['reason'] == 'destination_not_authorized'
+        assert 'before sending' in result['message'] and not sent
+        assert 'secret.example' not in json.dumps(result)
+        async def enter(self): return self
+        async def send(self, *args, **kwargs):
+            raise DiscoveryError('url_not_authorized', 'secret')
+        monkeypatch.setattr(Conversation, '__aenter__', enter)
+        monkeypatch.setattr(Conversation, 'send', send)
+        later = host.call('start', domain='example.com', text='hello')
+        assert later['error'] == 'conversation_failed' and 'reason' not in later
+        assert 'before sending' not in later['message']
+    finally:
+        host.loop.call_soon_threadsafe(host.loop.stop)
+        host.thread.join()
+
+
 def test_hermes_destination_policy_comes_from_operator_environment(monkeypatch, tmp_path):
     from cryptography.hazmat.primitives import serialization
     import poppy_hermes.host as hermes

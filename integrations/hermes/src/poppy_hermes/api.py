@@ -1,14 +1,13 @@
 """Hermes host for advertised signed-out OpenAPI GET operations."""
 import asyncio
 import json
-import os
 import secrets
 import threading
 
 from poppy_agent.openapi import OpenAPIError, ReadOnlyAPI
 from poppy_agent.conversation import ProtocolError, RetryLater
 from poppy_agent.session import SignedOutSession
-from .host import _identity
+from .host import _identity, identity_configured, identity_error
 
 
 def _bounded(value, *, items=4, chars=600, depth=0):
@@ -55,8 +54,8 @@ class APIHost:
                 if action == "prepare":
                     if not isinstance(domain, str) or isinstance(api_index, bool) or not isinstance(api_index, int) or not 0 <= api_index < 20 or len(self.sessions) >= 32:
                         return {"success": False, "error": "invalid_input_or_session_limit"}
-                    if os.environ.get("POPPY_SINGLE_USER") != "1" or not all(os.environ.get(k) for k in ("POPPY_CLIENT_ID", "POPPY_KEY_PATH", "POPPY_KEY_ID", "POPPY_USER_ID")):
-                        return {"success": False, "error": "identity_not_configured"}
+                    if not identity_configured():
+                        return identity_error()
                     client_id, signer, pairwise, authorize = _identity(domain, destinations_env="POPPY_API_DESTINATIONS")
                     current = SignedOutSession(domain, client_id=client_id, pairwise_user_id=pairwise, signer=signer, authorize_destination=authorize)
                     await current.__aenter__()
