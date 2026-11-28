@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from . import _assert_safe_url, _authorize_url, _rate_limited, _retry_delay, _safe_client, discover_async
+from . import _AddressLookupFailed, _assert_safe_url, _authorize_url, _rate_limited, _retry_delay, _safe_client, discover_async
 from .conversation import ProtocolError, RetryLater
 
 
@@ -68,6 +68,11 @@ class SignedOutSession:
                 raise ProtocolError('Task coverage must be checked for this session', code='coverage_required')
             try:
                 return await self._request_locked(method, url, authorize_url, recover)
+            except _AddressLookupFailed as exc:
+                if not coverage:
+                    raise
+                self._coverage_unavailable_sid = self.sid
+                raise ProtocolError('Task coverage unavailable', code='coverage_unavailable') from exc
             except ProtocolError as exc:
                 if coverage and exc.code == 'request_unavailable':
                     self._coverage_unavailable_sid = self.sid
