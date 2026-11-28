@@ -453,11 +453,19 @@ async def run(action, domain, scopes, *, operation=None, api_index=0, port=None,
                     coverage = await session.task_coverage()
                     api = await ReadOnlyAPI.load(session, api_index=api_index, authorize_destination=api_authorize)
                     selected = next((item for item in api.account_operations() if item['operation_id'] == operation), None)
+                    challenge = False
                     if selected is None:
-                        raise ValueError('Account operation is not supported')
+                        selected = next((item for item in api.operations() if item['operation_id'] == operation
+                                         and item.get('challenge_account_read_supported') is True), None)
+                        if selected is None:
+                            raise ValueError('Account operation is not supported')
+                        challenge = True
                     token = _unpack(stored)
-                    selected_scopes = next((option for option in selected['scope_options'] if set(option) <= token.grant_scopes), None)
+                    selected_scopes = (sorted(token.scopes) if challenge and token.scopes and token.scopes <= token.grant_scopes
+                                       else None) if challenge else next((option for option in selected['scope_options'] if set(option) <= token.grant_scopes), None)
                     if selected_scopes is None:
+                        if challenge:
+                            raise ValueError('A previously approved scope-limited token is required for this read')
                         print('Current granted scopes:', ', '.join(_display(scope) for scope in sorted(token.grant_scopes)))
                         if selected['scope_options']:
                             print('One required scope alternative:', ', '.join(_display(scope) for scope in selected['scope_options'][0][:20]))
@@ -486,13 +494,18 @@ async def run(action, domain, scopes, *, operation=None, api_index=0, port=None,
                         if not refreshed:
                             saved['access_expires_at'] = stored.get('access_expires_at')
                         _write(root, path, _keep_cleanup(saved, stored))
-                    def approve(url):
+                    if challenge and token.scopes != frozenset(selected_scopes):
+                        raise ValueError('Refreshed token scopes changed; no account read was sent')
+                    def approve(url, challenge_scopes=None):
                         if len(url) > 4000:
                             return False
                         print('Account data destination:', json.dumps(url, ensure_ascii=True))
+                        if challenge_scopes is not None:
+                            print('Challenge scopes:', json.dumps(sorted(challenge_scopes), ensure_ascii=True))
                         return input('Send this signed-in read? Type SEND: ') == 'SEND'
-                    response = await api.signed_in_get(operation, token, parameters,
-                                                       authorize_account=approve, authorize_destination=api_authorize)
+                    read = api.challenge_signed_in_get if challenge else api.signed_in_get
+                    response = await read(operation, token, parameters,
+                                          authorize_account=approve, authorize_destination=api_authorize)
                     print('HTTP status:', response.status_code)
                     if getattr(response, 'auth_error', None):
                         print('Authentication error:', _display(response.auth_error))

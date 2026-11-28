@@ -1139,3 +1139,56 @@ def test_private_read_delivers_large_valid_company_page(monkeypatch, tmp_path, c
     run()
     assert message in capsys.readouterr().out
     assert receipt.data['follow_up_ready']
+
+
+@pytest.mark.parametrize('eligible,send', [(True, 'SEND'), (True, 'NO'), (False, 'SEND')])
+def test_challenge_read_requires_discovery_and_separate_send_approval(monkeypatch, tmp_path, capsys, eligible, send):
+    monkeypatch.setenv('POPPY_STATE_DIR', str(tmp_path))
+    monkeypatch.setenv('POPPY_USER_ID', 'user')
+    monkeypatch.setenv('POPPY_CLIENT_ID', 'client')
+    monkeypatch.setattr(auth, '_identity', lambda *a, **kw: ('client', None, None, None))
+    async def discover(domain): return SimpleNamespace(identifier='issuer', organization={'name': 'Example', 'domain': domain})
+    monkeypatch.setattr(auth, 'discover_async', discover)
+    seen = []
+    class Flow:
+        def __init__(self, *a, **kw): pass
+        async def refresh(self, token, *, scopes, resource):
+            seen.append(('refresh', scopes))
+            return Tokens('new-secret', 'Bearer', 'rotated-secret', frozenset(scopes), None,
+                          grant_scopes=token.grant_scopes, issuer='issuer', client_id='client', resource=resource, user_id=token.user_id)
+        async def aclose(self): pass
+    class Session:
+        def __init__(self, *a, **kw): self.company = SimpleNamespace(identifier='issuer'); self.user_id = 'pairwise'
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): pass
+        async def task_coverage(self): return {'excluded_tasks': []}
+    class API:
+        @classmethod
+        async def load(cls, *a, **kw): return cls()
+        def account_operations(self): return []
+        def operations(self): return [{'operation_id': 'rewards', 'challenge_account_read_supported': eligible}]
+        async def resource_for(self, *a, **kw): return 'https://api.example/service'
+        async def challenge_signed_in_get(self, operation, token, parameters, *, authorize_account, **kw):
+            assert token.scopes == frozenset({'rewards:read'})
+            if authorize_account('https://api.example/service/rewards?id=123', token.scopes):
+                seen.append(('sent', parameters))
+            return SimpleNamespace(status_code=200, data={})
+    monkeypatch.setattr(auth, 'DeviceSignIn', Flow)
+    monkeypatch.setattr(auth, 'SignedOutSession', Session)
+    monkeypatch.setattr(auth, 'ReadOnlyAPI', API)
+    root, path = auth._state('example.com')
+    token = Tokens('old-secret', 'Bearer', 'refresh-secret', frozenset({'rewards:read'}), None,
+                   grant_scopes=frozenset({'rewards:read', 'other'}), issuer='issuer', client_id='client')
+    auth._write(root, path, auth._pack(token, 'example.com'))
+    answers = iter(['{"id":123}', 'READ', send])
+    monkeypatch.setattr('builtins.input', lambda _: next(answers))
+    if eligible:
+        asyncio.run(auth.run('read', 'example.com', [], operation='rewards'))
+        assert seen == [('refresh', ['rewards:read'])] + ([('sent', {'id': 123})] if send == 'SEND' else [])
+        output = capsys.readouterr().out
+        assert 'https://api.example/service/rewards?id=123' in output and 'rewards:read' in output
+        assert 'new-secret' not in output and 'refresh-secret' not in output
+    else:
+        with pytest.raises(ValueError, match='not supported'):
+            asyncio.run(auth.run('read', 'example.com', [], operation='rewards'))
+        assert not seen
