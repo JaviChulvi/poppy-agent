@@ -1930,7 +1930,7 @@ def test_direct_parent_binding_pins_owner_and_sends_only_invitation(monkeypatch)
     asyncio.run(run())
 
 
-@pytest.mark.parametrize('field', ['domain', 'client_id', 'issuer', 'endpoint', 'user_id', 'protocol_version', 'account_key'])
+@pytest.mark.parametrize('field', ['domain', 'client_id', 'issuer', 'endpoint', 'user_id', 'protocol_version'])
 def test_direct_parent_binding_rejects_owner_mismatch_without_dispatch(monkeypatch, field):
     requests = []
     async def handler(request):
@@ -1995,4 +1995,47 @@ def test_accepted_close_read_checkpoint_requires_delivered_cursor(monkeypatch):
             with pytest.raises(ValueError): await resumed_again.send('no')
         async with _conversation(key) as child:
             with pytest.raises(ValueError): child.bind_direct_parent(next_checkpoint)
+    asyncio.run(run())
+
+
+def test_account_bound_direct_child_requires_matching_account_for_start_and_resume(monkeypatch):
+    requests = []
+    async def handler(request):
+        requests.append(request)
+        if request.url.path.endswith('/close'):
+            return httpx.Response(202, json={'conversation_id': 'child'})
+        return httpx.Response(201 if request.method == 'POST' else 200,
+                              json=_page(cid='parent' if len(requests) == 1 else 'child', cursor='c1'))
+    async def metadata(*args, **kwargs): return None, None
+    _install_company(monkeypatch, handler)
+    monkeypatch.setattr(openapi_module, '_fetch', metadata)
+    key = ec.generate_private_key(ec.SECP256R1())
+    approve = lambda *_: True
+    async def run():
+        async with conversation(key) as parent:
+            await parent.attach_account(tokens(key), account_key='account-a', required_scopes={'read'}, authorize_account=approve)
+            await parent.send('task', wait=0)
+            parent.acknowledge_events()
+            checkpoint = parent.export_checkpoint()
+        async with conversation(key) as child:
+            assert child.bind_direct_parent(checkpoint) == 'parent'
+            with pytest.raises(ProtocolError, match='credentials required'):
+                await child.start_direct('parent', text='hello', wait=0)
+            with pytest.raises(ValueError, match='different account'):
+                await child.attach_account(tokens(key), account_key='account-b', required_scopes={'read'}, authorize_account=approve)
+            await child.attach_account(tokens(key), account_key='account-a', required_scopes={'read'}, authorize_account=approve)
+            await child.start_direct('parent', text='hello', wait=0)
+            child.acknowledge_events()
+            child_checkpoint = child.export_checkpoint()
+            await child.detach_account()
+            with pytest.raises(ProtocolError, match='credentials required'):
+                await child.close()
+        async with conversation(key) as resumed:
+            resumed.resume_checkpoint(child_checkpoint)
+            with pytest.raises(ProtocolError, match='credentials required'):
+                await resumed.read_events(wait=0)
+            await resumed.attach_account(tokens(key), account_key='account-a', required_scopes={'read'}, authorize_account=approve)
+            await resumed.close()
+        assert len(requests) == 3
+        assert all(request.headers.get('authorization') == 'Bearer private-access' for request in requests)
     asyncio.run(run())

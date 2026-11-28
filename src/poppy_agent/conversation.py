@@ -167,6 +167,7 @@ class SignedOutConversation:
         self._resume_version = None
         self._resume_attempted = False
         self._direct_parent = None
+        self._checkpoint_account_required = False
         self._read_only = False
         self._active = False
         self._retry_after = 0.0
@@ -237,7 +238,7 @@ class SignedOutConversation:
         async with self._lock:
             if self._read_only:
                 raise ValueError("Checkpoint permits reads only")
-            if self._direct_parent is not None:
+            if self._direct_parent is not None and self._account_key is None:
                 raise ValueError("Direct conversation is bound to a signed-out parent")
             if (not isinstance(tokens, Tokens) or tokens.issuer != self.issuer or tokens.client_id != self.client_id
                     or not tokens.user_id or tokens.user_id != self.user_id or tokens.refresh_status != "ready"
@@ -340,6 +341,7 @@ class SignedOutConversation:
                 or (cursor is not None and (not isinstance(cursor, str) or not _ID.fullmatch(cursor)))):
             raise ValueError("Invalid conversation checkpoint")
         self._account_key, self.conversation_id, self.cursor = account, cid, cursor
+        self._checkpoint_account_required = account is not None
         self._resume_endpoint = self.endpoint
         self._resume_owner = (self.client_id, self.issuer, self.user_id, self.endpoint)
         self._resume_version = original_version
@@ -349,9 +351,9 @@ class SignedOutConversation:
             self._read_only = self._close_accepted = True
 
     def bind_direct_parent(self, checkpoint):
-        """Bind a fresh signed-out child to a trusted parent checkpoint without sending a request."""
-        if not isinstance(checkpoint, dict) or checkpoint.get('version') != 1 or checkpoint.get('account_key') is not None:
-            raise ValueError("Direct conversation requires a signed-out parent")
+        """Bind a fresh child to a trusted parent checkpoint without sending a request."""
+        if not isinstance(checkpoint, dict) or checkpoint.get('version') != 1:
+            raise ValueError("Direct conversation requires an active parent checkpoint")
         self.resume_checkpoint(checkpoint)
         parent = self.conversation_id
         self.conversation_id = self.cursor = None
@@ -372,6 +374,10 @@ class SignedOutConversation:
     def _check_resume_owner(self):
         if self._resume_owner is not None and self._resume_owner != (self.client_id, self.issuer, self.user_id, self.endpoint):
             raise ProtocolError("Conversation owner or endpoint changed", code="resume_identity_changed")
+
+    def _require_bound_account(self):
+        if self._checkpoint_account_required and self._account_tokens is None:
+            raise ProtocolError("Account credentials required", status_code=400, code="account_required")
 
     @property
     def coverage(self):
@@ -437,6 +443,7 @@ class SignedOutConversation:
 
     async def _request(self, method, path, *, params, body=None, pinned_endpoint=None, task=None):
         self._check_resume_owner()
+        self._require_bound_account()
         if pinned_endpoint is not None and self.endpoint != pinned_endpoint:
             raise ProtocolError("Cannot retry on a different conversation endpoint", status_code=400, code="version_unsupported")
         try:
@@ -717,6 +724,7 @@ class SignedOutConversation:
 
     async def _send(self, text, *, wait, message_id, kind, retry=False):
         async with self._lock:
+            self._require_bound_account()
             if self._direct_parent is not None and self.conversation_id is None and kind[1] != self._direct_parent:
                 raise ValueError("Direct conversation must use the bound parent")
             if self.uncertain_close_id:
