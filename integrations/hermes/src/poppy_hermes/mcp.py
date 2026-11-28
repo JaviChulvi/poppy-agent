@@ -55,6 +55,10 @@ class MCPHost(APIHost):
                     handle = secrets.token_urlsafe(24)
                     payload = {'success': True, 'session': handle, 'coverage_state': state, 'task_coverage': coverage, 'task': task,
                                'message': 'Judge whether the user task matches an excluded task before invoking a tool; report an exclusion and its alternative. Only operator-bound tools may be invoked. If a tool list has no operator_bound_indices, binding status is unknown.'}
+                    if isinstance(coverage, dict) and isinstance(coverage.get('skill_index'), dict):
+                        payload['skill_guidance'] = "Use poppy_api prepare_skills, then read_skill with a name from its new session's skill index; coverage can differ between sessions."
+                        if len(json.dumps(payload, ensure_ascii=True)) > 30000:
+                            del payload['skill_guidance']
                     if len(json.dumps(payload, ensure_ascii=True)) > 30000:
                         raise ValueError('Task coverage too large')
                     self.sessions[handle] = (current, client)

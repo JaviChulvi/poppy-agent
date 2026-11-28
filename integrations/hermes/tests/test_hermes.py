@@ -547,6 +547,35 @@ def test_hermes_discovery_reports_protocol_and_api_types(monkeypatch):
     assert data["poppy_conversation_supported"] is False
 
 
+@pytest.mark.parametrize(('version', 'tasks', 'expected'), [
+    ('1.0', {'endpoint': 'https://example.com/tasks'}, True),
+    ('0.4', {'endpoint': 'https://example.com/tasks'}, False),
+    ('1.0', None, False), ('1.0', {}, False), ('1.0', {'endpoint': '/tasks'}, False),
+    ('1.0', {'endpoint': 'https://user:pass@example.com/tasks'}, False),
+    ('1.0', {'endpoint': 'https://example.com:99999/tasks'}, False),
+])
+def test_discovery_routes_only_advertised_valid_task_endpoint(monkeypatch, version, tasks, expected):
+    import poppy_hermes as module
+    from poppy_agent import DiscoveryResult
+    class Context:
+        def __init__(self): self.tools = {}
+        def register_tool(self, **kwargs): self.tools[kwargs['name']] = kwargs
+    ctx = Context()
+    module.register(ctx)
+    document = {'organization': {'domain': 'example.com'}, 'tasks': tasks}
+    result = DiscoveryResult('example.com', 'https://example.com/.well-known/poppy.json', version,
+                             {'name': 'Example', 'domain': 'example.com'}, {'apis': []}, document)
+    seen = []
+    monkeypatch.setattr(module, 'discover', lambda domain: seen.append(domain) or result)
+    payload = json.loads(ctx.tools['poppy_discover']['handler']({'domain': 'example.com'}))
+    assert seen == ['example.com']
+    assert ('task_coverage' in payload) is expected
+    if expected:
+        assert payload['task_coverage']['next_action'] == {'tool': 'poppy_api', 'action': 'prepare_skills', 'domain': 'example.com'}
+        assert 'unknown' in payload['task_coverage']['message']
+        assert 'https://example.com/tasks' not in json.dumps(payload)
+
+
 @pytest.mark.parametrize('version', ['0.4', '1.0'])
 @pytest.mark.parametrize(('web', 'advertised', 'mode'), [
     (None, False, 'ordinary_signed_out'),
@@ -1053,7 +1082,7 @@ def test_conversation_coverage_requires_review_before_execute(monkeypatch):
     monkeypatch.setattr(hermes, '_identity', lambda domain: ('client', 'signer', 'user', None))
     calls = []
     class Conversation:
-        coverage = {'excluded_tasks': [{'task': 'Close account'}]}
+        coverage = {'excluded_tasks': [{'task': 'Close account'}], 'skill_index': {'skills': [{'name': 'guide'}]}}
         sid = 'original'
         uncertain_message_id = None
         cursor = None
@@ -1077,6 +1106,7 @@ def test_conversation_coverage_requires_review_before_execute(monkeypatch):
     try:
         pending = host.call('start', domain='example.com', text='Find opening hours')
         assert pending['error'] == 'coverage_review_required'
+        assert 'prepare_skills' in pending['skill_guidance'] and 'differ between sessions' in pending['skill_guidance']
         assert pending['task_coverage']['excluded_tasks'][0]['task'] == 'Close account'
         assert calls == []
         assert host.call('execute', session=pending['session'])['error'] == 'coverage_authorization_unavailable'
@@ -1087,6 +1117,29 @@ def test_conversation_coverage_requires_review_before_execute(monkeypatch):
         result = host.call('execute', session=pending['session'])
         assert result['success'] and calls == ['Find opening hours']
         assert host.call('execute', session=pending['session'])['error'] == 'no_pending_coverage'
+    finally:
+        host.loop.call_soon_threadsafe(host.loop.stop)
+        host.thread.join()
+
+
+def test_conversation_skill_hint_preserves_near_limit_coverage(monkeypatch):
+    import poppy_hermes.host as hermes
+    from poppy_agent.conversation import ProtocolError
+    monkeypatch.setattr(hermes, 'identity_configured', lambda: True)
+    class Conversation:
+        sid = 'sid'
+        cursor = None
+        uncertain_message_id = None
+        coverage = {'skill_index': {'skills': []}, 'text': 'x' * 15630}
+        async def send(self, *args, **kwargs):
+            raise ProtocolError('review', code='coverage_required')
+    host = hermes.Host()
+    host.sessions['session'] = Conversation()
+    try:
+        result = host.call('send', session='session', text='test')
+        assert result['error'] == 'coverage_review_required'
+        assert len(json.dumps(result, ensure_ascii=True)) <= 16000
+        assert 'skill_guidance' not in result
     finally:
         host.loop.call_soon_threadsafe(host.loop.stop)
         host.thread.join()
