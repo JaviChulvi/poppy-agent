@@ -36,6 +36,7 @@ def test_installed_hermes_requires_sdk_with_catalog():
     assert "0.1.11" not in dependency.specifier
     assert "0.1.12" not in dependency.specifier
     assert "0.1.13" not in dependency.specifier
+    assert "0.1.14" not in dependency.specifier
     assert version("poppy-agent") in dependency.specifier
 
 
@@ -174,6 +175,190 @@ def test_hermes_fails_closed_without_single_user(monkeypatch):
     assert host.call("start", domain="company.example", text="hello")["error"] == "identity_not_configured"
     host.loop.call_soon_threadsafe(host.loop.stop)
     host.thread.join()
+
+
+@pytest.mark.parametrize('action,operation', [('handoff', 'request'), ('cancel_handoff', 'cancel')])
+def test_handoff_requires_explicit_same_action_retry(monkeypatch, action, operation):
+    import poppy_hermes as module
+    import poppy_hermes.host as hermes
+    from poppy_agent.conversation import HandoffOutcomeUnknown, RetryLater
+    monkeypatch.setattr(hermes, 'identity_configured', lambda: True)
+    monkeypatch.setenv('POPPY_HANDOFF_DOMAINS', 'example.com')
+    calls = []
+    class Page:
+        events = []
+        working = False
+        has_more = False
+        def model_dump(self, **kwargs): return {'events': [], 'handoff': 'pending', 'responder': 'agent'}
+    class Conversation:
+        company_host = 'example.com'
+        conversation_id = 'conversation'
+        cursor = None
+        uncertain_handoff = None
+        async def request_handoff(self, *, request_id=None): return await self.act('request', request_id)
+        async def cancel_handoff(self, *, request_id=None): return await self.act('cancel', request_id)
+        async def act(self, kind, request_id):
+            calls.append((kind, request_id))
+            if len(calls) == 1:
+                self.uncertain_handoff = (kind, 'original-id')
+                raise HandoffOutcomeUnknown(kind, 'original-id')
+            if len(calls) == 2:
+                raise RetryLater(30)
+            self.uncertain_handoff = None
+        async def read_events(self, **kwargs): return Page()
+        async def __aexit__(self, *args): pass
+    host = hermes.Host()
+    host.sessions['handle'] = Conversation()
+    monkeypatch.setattr(hermes, '_host', host)
+    class Context:
+        def __init__(self): self.tools = {}
+        def register_tool(self, **kwargs): self.tools[kwargs['name']] = kwargs
+    ctx = Context()
+    module.register(ctx)
+    handler = ctx.tools['poppy_conversation']['handler']
+    def call(**params): return json.loads(handler({'session': 'handle', **params}))
+    try:
+        assert call(action=action, text='not allowed')['error'] == 'invalid_input'
+        assert call(action=action, retry=True)['error'] == 'no_uncertain_handoff'
+        outcome = call(action=action)
+        assert outcome['error'] == 'handoff_outcome_unknown' and outcome['action'] == action
+        assert 'original-id' not in json.dumps(outcome)
+        assert call(action=action)['error'] == 'handoff_outcome_unknown'
+        other = 'cancel_handoff' if action == 'handoff' else 'handoff'
+        assert call(action=other, retry=True)['error'] == 'handoff_outcome_unknown'
+        assert call(action='read')['reply']['responder'] == 'agent'
+        assert len(calls) == 1
+        limited = call(action=action, retry=True)
+        assert limited['error'] == 'retry_later' and limited['retry_after'] == 30
+        assert host.sessions['handle'].uncertain_handoff == (operation, 'original-id')
+        accepted = call(action=action, retry=True)
+        assert accepted['handoff_request_accepted'] and accepted['needs_read']
+        assert calls == [(operation, None), (operation, 'original-id'), (operation, 'original-id')]
+        assert call(action='read')['reply']['handoff'] == 'pending'
+        host.sessions['handle'].uncertain_handoff = (operation, 'new-id')
+        discarded = call(action='discard')
+        assert discarded['success'] and 'remains unknown' in discarded['message']
+    finally:
+        host.loop.call_soon_threadsafe(host.loop.stop)
+        host.thread.join()
+
+
+def test_handoff_retry_survives_coverage_review(monkeypatch):
+    import poppy_hermes.host as hermes
+    from poppy_agent.conversation import ProtocolError
+    monkeypatch.setattr(hermes, 'identity_configured', lambda: True)
+    monkeypatch.setenv('POPPY_HANDOFF_DOMAINS', 'example.com')
+    class Conversation:
+        company_host = 'example.com'
+        sid = 'sid'
+        coverage = {'excluded_tasks': [{'task': 'other'}]}
+        uncertain_handoff = ('request', 'original-id')
+        calls = []
+        async def request_handoff(self, *, request_id=None):
+            self.calls.append(request_id)
+            if len(self.calls) == 1:
+                raise ProtocolError('review', code='coverage_required')
+            self.uncertain_handoff = None
+        def approve_task_coverage(self, callback, *, task): assert callback(self.coverage)
+    host = hermes.Host(authorize_coverage=lambda *args: True)
+    host.sessions['handle'] = Conversation()
+    try:
+        assert host.call('handoff', session='handle', retry=True)['error'] == 'coverage_review_required'
+        result = host.call('execute', session='handle')
+        assert result['handoff_request_accepted'] and result['needs_read']
+        assert host.sessions['handle'].calls == ['original-id', 'original-id']
+    finally:
+        host.loop.call_soon_threadsafe(host.loop.stop)
+        host.thread.join()
+
+
+def test_handoff_review_rejects_changed_uncertain_id(monkeypatch):
+    import poppy_hermes.host as hermes
+    from poppy_agent.conversation import ProtocolError
+    monkeypatch.setattr(hermes, 'identity_configured', lambda: True)
+    monkeypatch.setenv('POPPY_HANDOFF_DOMAINS', 'example.com')
+    class Conversation:
+        company_host = 'example.com'
+        sid = 'sid'
+        coverage = {'excluded_tasks': [{'task': 'other'}]}
+        uncertain_handoff = ('request', 'original-id')
+        async def request_handoff(self, *, request_id=None):
+            raise ProtocolError('review', code='coverage_required')
+        def approve_task_coverage(self, *args, **kwargs): pytest.fail('stale review must not authorize')
+    conversation = Conversation()
+    def approve(*args):
+        conversation.uncertain_handoff = ('request', 'changed-id')
+        return True
+    host = hermes.Host(authorize_coverage=approve)
+    host.sessions['handle'] = conversation
+    try:
+        assert host.call('handoff', session='handle', retry=True)['error'] == 'coverage_review_required'
+        assert host.call('execute', session='handle')['error'] == 'coverage_review_stale'
+    finally:
+        host.loop.call_soon_threadsafe(host.loop.stop)
+        host.thread.join()
+
+
+def test_read_coverage_review_can_continue_while_handoff_unknown(monkeypatch):
+    import poppy_hermes.host as hermes
+    from poppy_agent.conversation import ProtocolError
+    monkeypatch.setattr(hermes, 'identity_configured', lambda: True)
+    class Page:
+        events = []
+        working = False
+        has_more = False
+        def model_dump(self, **kwargs): return {'events': []}
+    class Conversation:
+        sid = 'sid'
+        cursor = None
+        conversation_id = 'conversation'
+        coverage = {'excluded_tasks': [{'task': 'other'}]}
+        uncertain_handoff = ('request', 'original-id')
+        calls = 0
+        async def read_events(self, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                raise ProtocolError('review', code='coverage_required')
+            return Page()
+        def approve_task_coverage(self, callback, *, task): assert callback(self.coverage)
+    host = hermes.Host(authorize_coverage=lambda *args: True)
+    host.sessions['handle'] = Conversation()
+    try:
+        assert host.call('read', session='handle')['error'] == 'coverage_review_required'
+        assert host.call('execute', session='handle')['success']
+        assert host.sessions['handle'].uncertain_handoff == ('request', 'original-id')
+    finally:
+        host.loop.call_soon_threadsafe(host.loop.stop)
+        host.thread.join()
+
+
+@pytest.mark.parametrize('policy', ['', 'other.example', '*.example.com', 'example.com,', 'example.com,*.evil'])
+def test_handoff_policy_fails_closed_even_on_retry(monkeypatch, policy):
+    import poppy_hermes.host as hermes
+    monkeypatch.setattr(hermes, 'identity_configured', lambda: True)
+    monkeypatch.setenv('POPPY_HANDOFF_DOMAINS', policy)
+    class Conversation:
+        company_host = 'example.com'
+        uncertain_handoff = ('request', 'original-id')
+        async def request_handoff(self, **kwargs): pytest.fail('unauthorized handoff sent')
+    host = hermes.Host()
+    host.sessions['handle'] = Conversation()
+    try:
+        for retry in (False, True):
+            assert host.call('handoff', session='handle', domain='other.example', retry=retry)['error'] == 'handoff_not_authorized'
+        assert host.sessions['handle'].uncertain_handoff == ('request', 'original-id')
+    finally:
+        host.loop.call_soon_threadsafe(host.loop.stop)
+        host.thread.join()
+
+
+def test_handoff_policy_uses_verified_exact_company_host(monkeypatch):
+    import poppy_hermes.host as hermes
+    from types import SimpleNamespace
+    monkeypatch.setenv('POPPY_HANDOFF_DOMAINS', 'EXAMPLE.COM.')
+    assert hermes._handoff_authorized(SimpleNamespace(company_host='example.com'))
+    assert not hermes._handoff_authorized(SimpleNamespace(company_host='sub.example.com'))
+    assert not hermes._handoff_authorized(SimpleNamespace(domain='example.com'))
 
 
 def test_api_reads_skill_only_from_prepared_session_and_redacts_failures(monkeypatch):
@@ -458,7 +643,7 @@ def test_hermes_concurrent_sessions_and_start_limit(monkeypatch):
         entered = asyncio.Event()
         release = asyncio.Event()
         active = []
-        async def call_locked(action, *, domain=None, text=None, session=None):
+        async def call_locked(action, *, domain=None, text=None, session=None, retry=False):
             active.append(session or asyncio.current_task())
             if len(active) == 2:
                 entered.set()

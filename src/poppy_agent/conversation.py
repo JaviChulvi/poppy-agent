@@ -8,8 +8,7 @@ import math
 import re
 import secrets
 import time
-from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
+from datetime import datetime
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
@@ -336,7 +335,7 @@ class SignedOutConversation:
         return await self._request_once_inner(method, path, params=params, body=body, tokens=None)
 
     async def _request_once_inner(self, method, path, *, params, body, tokens):
-        from . import _assert_safe_url
+        from . import _assert_safe_url, _retry_delay
         delay = self._retry_after - time.monotonic()
         if delay > 0:
             raise RetryLater(delay)
@@ -384,16 +383,14 @@ class SignedOutConversation:
                     if requested_nonce and len(requested_nonce) <= 1024:
                         return status, b"", challenge, requested_nonce
                 if status == 429:
-                    retry_after = response.headers.get("retry-after", "")
-                    try:
-                        if re.fullmatch(r"[0-9]+", retry_after):
-                            delay = int(retry_after) if len(retry_after) <= 10 else math.inf
-                        else:
-                            when = parsedate_to_datetime(retry_after)
-                            delay = max(0, (when - datetime.now(timezone.utc)).total_seconds())
+                    delay = _retry_delay(response.headers.get("retry-after", ""))
+                    handoff = method == "POST" and path.endswith(("/handoff", "/handoff/cancel"))
+                    if handoff and delay is None:
+                        delay = 60
+                    if delay is not None:
                         self._retry_after = max(self._retry_after, time.monotonic() + delay)
-                    except (TypeError, ValueError, OverflowError):
-                        pass
+                    if handoff:
+                        raise RetryLater(delay)
                 if response.headers.get("content-encoding", "identity").lower().strip() != "identity":
                     raise ProtocolError("Compressed conversation response is not supported", status_code=status if status >= 400 else None)
                 content = bytearray()
@@ -486,6 +483,11 @@ class SignedOutConversation:
             if event_type == "state" and (not isinstance(event["handoff"], str)
                     or not isinstance(event["responder"], str) or not isinstance(event["closed"], bool)):
                 raise ProtocolError("Invalid state event")
+            if event_type == "state":
+                if event["handoff"] not in ("none", "pending"):
+                    event["handoff"] = "pending"
+                if event["responder"] not in ("agent", "human"):
+                    event["responder"] = "human"
             if event_type == "authorization" and (not isinstance(event["error"], str) or not isinstance(event["scope"], str)):
                 raise ProtocolError("Invalid authorization event")
             if event_type == "user_requested" and not isinstance(event["reason"], str):
