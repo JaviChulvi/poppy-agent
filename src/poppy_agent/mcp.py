@@ -55,6 +55,11 @@ class MCPClient:
         if probe and result.status_code in (400, 404, 405):
             error = result.data.get('error') if isinstance(result.data, dict) else None
             code = error.get('code') if isinstance(error, dict) else None
+            if code in (-32601, -32020, -32021, -32022):
+                if result.data.get('jsonrpc') != '2.0' or result.data.get('id') != body['id']:
+                    raise ProtocolError('Invalid MCP response')
+                if code == -32601 and result.status_code == 400:
+                    return None, None
             if code == -32022:
                 supported = error.get('data', {}).get('supported', []) if isinstance(error.get('data'), dict) else []
                 if not isinstance(supported, list) or not any(v in ('2025-11-25', '2025-06-18') for v in supported):

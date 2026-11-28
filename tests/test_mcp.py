@@ -105,7 +105,7 @@ def test_unsupported_modern_version_is_reported():
         sid = 'sid'
         company = SimpleNamespace(document={'apis': [{'type': 'mcp', 'url': endpoint}]})
         async def _request(self, *args, **kwargs):
-            return SimpleNamespace(status_code=400, data={'jsonrpc': '2.0', 'error': {'code': -32022, 'data': {'supported': ['2026-07-28']}}})
+            return SimpleNamespace(status_code=400, data={'jsonrpc': '2.0', 'id': kwargs['mcp_body']['id'], 'error': {'code': -32022, 'data': {'supported': ['2026-07-28']}}})
     client = MCPClient(Session(), endpoint, authorize_tool=lambda *args: False)
     with pytest.raises(ProtocolError) as exc:
         asyncio.run(client.connect())
@@ -380,7 +380,7 @@ def test_modern_negotiation_errors_do_not_downgrade(code):
         calls = []
         async def _request(self, *args, **kwargs):
             self.calls.append(kwargs['mcp_body']['method'])
-            return SimpleNamespace(status_code=400, data={'error': {'code': code}})
+            return SimpleNamespace(status_code=400, data={'jsonrpc': '2.0', 'id': kwargs['mcp_body']['id'], 'error': {'code': code}})
     async def run():
         session = Session()
         client = MCPClient(session, endpoint, authorize_tool=lambda *args: False)
@@ -411,7 +411,8 @@ def test_legacy_probe_can_fall_back_on_non_json_error(monkeypatch, status):
     asyncio.run(run())
 
 
-def test_legacy_probe_fallback_on_http_200_method_not_found():
+@pytest.mark.parametrize('status', [200, 400])
+def test_legacy_probe_fallback_on_method_not_found(status):
     endpoint = 'https://example.com/mcp'
     class Session:
         sid = 'sid'
@@ -421,7 +422,7 @@ def test_legacy_probe_fallback_on_http_200_method_not_found():
             body = kwargs['mcp_body']
             self.calls.append(body['method'])
             if body['method'] == 'server/discover':
-                return SimpleNamespace(status_code=200, data={'jsonrpc': '2.0', 'id': body['id'], 'error': {'code': -32601, 'message': 'Method not found'}})
+                return SimpleNamespace(status_code=status, data={'jsonrpc': '2.0', 'id': body['id'], 'error': {'code': -32601, 'message': 'Method not found'}})
             if body['method'] == 'notifications/initialized':
                 return SimpleNamespace(status_code=202)
             return SimpleNamespace(status_code=200, data={'jsonrpc': '2.0', 'id': body['id'], 'result': {'protocolVersion': '2025-11-25', 'capabilities': {'tools': {}}}}, headers={})
@@ -430,4 +431,22 @@ def test_legacy_probe_fallback_on_http_200_method_not_found():
         client = MCPClient(session, endpoint, authorize_tool=lambda *args: False)
         assert (await client.connect())['protocol_version'] == '2025-11-25'
         assert session.calls == ['server/discover', 'initialize', 'notifications/initialized']
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('status', [200, 400])
+def test_probe_rejects_method_not_found_with_wrong_id(status):
+    endpoint = 'https://example.com/mcp'
+    class Session:
+        sid = 'sid'
+        company = SimpleNamespace(document={'apis': [{'type': 'mcp', 'url': endpoint}]})
+        calls = []
+        async def _request(self, *args, **kwargs):
+            self.calls.append(kwargs['mcp_body']['method'])
+            return SimpleNamespace(status_code=status, data={'jsonrpc': '2.0', 'id': 'wrong', 'error': {'code': -32601}})
+    async def run():
+        session = Session()
+        client = MCPClient(session, endpoint, authorize_tool=lambda *args: False)
+        with pytest.raises(ProtocolError, match='Invalid MCP response'): await client.connect()
+        assert session.calls == ['server/discover']
     asyncio.run(run())
