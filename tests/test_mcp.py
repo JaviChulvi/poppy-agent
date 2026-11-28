@@ -21,6 +21,10 @@ def test_lifecycle_pagination_and_authorized_read(monkeypatch):
     monkeypatch.setattr(module, '_rate_limited', lambda *args: 0)
     seen = []
     def handler(req):
+        if req.method == 'DELETE':
+            assert req.headers['mcp-session-id'] == 'opaque-session'
+            seen.append((req, {'method': 'close'}))
+            return httpx.Response(204)
         data = json.loads(req.content)
         seen.append((req, data))
         assert req.headers['poppy-session'] and req.headers['poppy-version'] == '1.0'
@@ -49,11 +53,14 @@ def test_lifecycle_pagination_and_authorized_read(monkeypatch):
             assert (await client.call_tool('business_info', {}))['content'][0]['text'] == 'Service info'
             with pytest.raises(ValueError):
                 await client.call_tool('delete_everything', {})
+            original_sid = s.sid
             s.sid = 'changed'
             with pytest.raises(ProtocolError):
                 await client.call_tool('business_info', {})
+            s.sid = original_sid
+            await client.close()
     asyncio.run(run())
-    assert [data['method'] for _, data in seen] == ['initialize', 'notifications/initialized', 'tools/list', 'tools/call']
+    assert [data['method'] for _, data in seen] == ['initialize', 'notifications/initialized', 'tools/list', 'tools/call', 'close']
 
 
 def test_untrusted_hint_does_not_authorize():
@@ -63,3 +70,26 @@ def test_untrusted_hint_does_not_authorize():
     client.tools['delete'] = {'annotations': {'readOnlyHint': True}}
     with pytest.raises(ValueError, match='not authorized'):
         asyncio.run(client.call_tool('delete', {}))
+
+
+def test_host_policy_considers_task_and_same_session_coverage():
+    endpoint = 'https://example.com/mcp'
+    session = SimpleNamespace(company=SimpleNamespace(document={'apis': [{'type': 'mcp', 'url': endpoint}]}), sid='sid')
+    coverage = {'excluded_tasks': [{'task': 'Close account'}]}
+    calls = []
+    async def exercise(task):
+        client = MCPClient(session, endpoint, authorize_tool=lambda endpoint, name, args: task not in {item['task'] for item in coverage['excluded_tasks']})
+        client.version = '2025-11-25'
+        client.tools['business_info'] = {'name': 'business_info'}
+        async def exchange(*args, **kwargs):
+            calls.append(args)
+            return ({'content': []}, {})
+        client._exchange = exchange
+        if task == 'Close account':
+            with pytest.raises(ValueError, match='not authorized'):
+                await client.call_tool('business_info', {})
+        else:
+            await client.call_tool('business_info', {})
+    asyncio.run(exercise('Find business details'))
+    asyncio.run(exercise('Close account'))
+    assert len(calls) == 1

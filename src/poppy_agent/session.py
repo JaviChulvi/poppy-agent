@@ -55,8 +55,8 @@ class SignedOutSession:
         """Send an explicitly approved GET, without following redirects or sending access tokens."""
         return await self._request(method, url, params=params, authorize_url=authorize_url, coverage=False)
 
-    async def _request(self, method, url, *, params=None, authorize_url=None, coverage=False, recover=True, mcp_body=None, mcp_headers=None):
-        if (method != 'GET' and not (method == 'POST' and mcp_body is not None)) or authorize_url is None:
+    async def _request(self, method, url, *, params=None, authorize_url=None, coverage=False, recover=True, mcp_body=None, mcp_headers=None, mcp_cleanup=False):
+        if (method != 'GET' and not (method == 'POST' and mcp_body is not None) and not (method == 'DELETE' and mcp_cleanup)) or authorize_url is None:
             raise ValueError('An explicitly authorized GET is required')
         try:
             if params is not None and '?' in url:
@@ -68,7 +68,7 @@ class SignedOutSession:
             if not coverage and self._coverage_sid != self.sid:
                 raise ProtocolError('Task coverage must be checked for this session', code='coverage_required')
             try:
-                return await self._request_locked(method, url, authorize_url, recover, mcp_body, mcp_headers)
+                return await self._request_locked(method, url, authorize_url, recover, mcp_body, mcp_headers, mcp_cleanup)
             except _AddressLookupFailed as exc:
                 if not coverage:
                     raise
@@ -80,7 +80,7 @@ class SignedOutSession:
                     raise ProtocolError('Task coverage unavailable', code='coverage_unavailable') from exc
                 raise
 
-    async def _request_locked(self, method, url, authorize_url, recover, mcp_body, mcp_headers):
+    async def _request_locked(self, method, url, authorize_url, recover, mcp_body, mcp_headers, mcp_cleanup):
         await _assert_safe_url(url)
         await _authorize_url(url, authorize_url)
         host = urlsplit(url).hostname.lower().rstrip('.')
@@ -133,6 +133,8 @@ class SignedOutSession:
                                 return SessionResponse(response.status_code, message, dict(response.headers))
                 if 300 <= response.status_code < 400:
                     raise ProtocolError('Redirect refused', status_code=response.status_code)
+                if mcp_cleanup and response.status_code in (200, 204, 405):
+                    return SessionResponse(response.status_code, None, dict(response.headers))
                 if response.status_code == 202 and mcp_body is not None and 'id' not in mcp_body:
                     return SessionResponse(response.status_code, None, dict(response.headers))
                 try:

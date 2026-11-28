@@ -1,0 +1,99 @@
+"""Hermes adapter for signed-out MCP discovery and explicitly bound reads."""
+import json
+import os
+import secrets
+
+from poppy_agent.conversation import ProtocolError, RetryLater
+from poppy_agent.mcp import MCPClient
+from poppy_agent.session import SignedOutSession
+from .api import APIHost
+from .host import _identity, identity_configured
+
+
+class MCPHost(APIHost):
+    async def _call(self, action, *, domain=None, session=None, api_index=0, cursor=None, name=None, arguments=None, task=None):
+        async with self.lock:
+            current = None
+            try:
+                if action == 'prepare':
+                    if not isinstance(domain, str) or not isinstance(task, str) or not task.strip() or len(task) > 1000 or not isinstance(api_index, int) or isinstance(api_index, bool) or not 0 <= api_index < 20 or len(self.sessions) >= 32:
+                        return {'success': False, 'error': 'invalid_input_or_session_limit'}
+                    if not identity_configured():
+                        return {'success': False, 'error': 'identity_not_configured'}
+                    client_id, signer, pairwise, authorize = _identity(domain, destinations_env='POPPY_API_DESTINATIONS')
+                    current = SignedOutSession(domain, client_id=client_id, pairwise_user_id=pairwise, signer=signer, authorize_destination=authorize)
+                    await current.__aenter__()
+                    try:
+                        coverage = await current.task_coverage()
+                        state = 'available' if coverage is not None else 'not_advertised'
+                    except ProtocolError as exc:
+                        if exc.code != 'coverage_unavailable':
+                            raise
+                        coverage, state = None, 'unavailable'
+                    apis = [a for a in current.company.document.get('apis', []) if isinstance(a, dict) and a.get('type') == 'mcp']
+                    if api_index >= len(apis):
+                        raise ValueError('MCP API not advertised')
+                    endpoint = apis[api_index]['url']
+                    def approve(url, tool, args):
+                        try:
+                            bindings = json.loads(os.environ.get('POPPY_MCP_READ_ONLY', '{}'))
+                            allowed = bindings.get(domain, {}).get(url, [])
+                            return isinstance(allowed, list) and tool in allowed
+                        except (ValueError, AttributeError, TypeError):
+                            return False
+                    client = MCPClient(current, endpoint, authorize_tool=approve)
+                    handle = secrets.token_urlsafe(24)
+                    payload = {'success': True, 'session': handle, 'coverage_state': state, 'task_coverage': coverage, 'task': task,
+                               'message': 'Judge whether the user task matches an excluded task before invoking a tool; report an exclusion and its alternative. Only operator-bound tools may be invoked.'}
+                    if len(json.dumps(payload, ensure_ascii=True)) > 30000:
+                        raise ValueError('Task coverage too large')
+                    self.sessions[handle] = (current, client)
+                    return payload
+                if session not in self.sessions:
+                    return {'success': False, 'error': 'unknown_session'}
+                current, client = self.sessions[session]
+                if action == 'discard':
+                    del self.sessions[session]
+                    try:
+                        await client.close()
+                    finally:
+                        await current.__aexit__(None, None, None)
+                    return {'success': True}
+                if action == 'proceed_without_coverage':
+                    current.continue_without_task_coverage()
+                    return {'success': True, 'coverage_state': 'unavailable'}
+                if action == 'list':
+                    if client.version is None:
+                        await client.connect()
+                    payload = {'success': True, **await client.list_tools(cursor=cursor), 'protocol_version': client.version}
+                elif action == 'call':
+                    payload = {'success': True, 'result': await client.call_tool(name, arguments)}
+                else:
+                    return {'success': False, 'error': 'invalid_input'}
+                if len(json.dumps(payload, ensure_ascii=True)) > 30000:
+                    return {'success': False, 'error': 'response_too_large'}
+                return payload
+            except Exception as exc:
+                if action == 'prepare' and current is not None:
+                    try:
+                        await current.__aexit__(None, None, None)
+                    except Exception:
+                        pass
+                if isinstance(exc, RetryLater):
+                    return {'success': False, 'error': 'retry_later', 'retry_after': exc.retry_after}
+                if isinstance(exc, ProtocolError):
+                    return {'success': False, 'error': exc.code, 'status_code': exc.status_code}
+                return {'success': False, 'error': 'mcp_request_failed'}
+
+
+_host = None
+
+
+def call_mcp(action, **params):
+    global _host
+    if _host is None:
+        from .api import _guard
+        with _guard:
+            if _host is None:
+                _host = MCPHost()
+    return _host.call(action, **params)

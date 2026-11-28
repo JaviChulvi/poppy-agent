@@ -73,6 +73,16 @@ class MCPClient:
                 raise
             return {'protocol_version': version, 'server_info': result.get('serverInfo')}
 
+    async def close(self):
+        """Ask the server to terminate its MCP transport session, if it created one."""
+        async with self._lock:
+            if self.mcp_session and self.sid == self.session.sid:
+                headers = {'Mcp-Session-Id': self.mcp_session, 'MCP-Protocol-Version': self.version}
+                await self.session._request('DELETE', self.endpoint, authorize_url=lambda url: url == self.endpoint,
+                                            mcp_headers=headers, mcp_cleanup=True)
+            self.version = self.mcp_session = None
+            self.tools.clear()
+
     async def list_tools(self, *, cursor=None):
         """Return one bounded page; caller uses nextCursor to request another."""
         async with self._lock:
@@ -89,10 +99,10 @@ class MCPClient:
             for tool in tools:
                 if not isinstance(tool, dict) or not isinstance(tool.get('name'), str) or not tool['name'] or len(tool['name']) > 200 or not isinstance(tool.get('inputSchema'), dict):
                     raise ProtocolError('Invalid MCP tool')
-                self.tools[tool['name']] = tool
             next_cursor = result.get('nextCursor')
             if next_cursor is not None and (not isinstance(next_cursor, str) or len(next_cursor) > 1024):
                 raise ProtocolError('Invalid MCP cursor')
+            self.tools.update({tool['name']: tool for tool in tools})
             return {'tools': tools, 'next_cursor': next_cursor}
 
     async def call_tool(self, name, arguments):
