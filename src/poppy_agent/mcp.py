@@ -1,5 +1,6 @@
-"""Bounded signed-out MCP tools over Poppy Sessions."""
+"""Bounded MCP tools over Poppy Sessions."""
 import asyncio
+import copy
 import json
 import re
 import secrets
@@ -22,6 +23,77 @@ class MCPClient:
         self._ready = False
         self.tools = {}
         self._lock = asyncio.Lock()
+        self._account = None
+        self._verified_resource = None
+
+    async def account_resource(self):
+        """Resolve the exact advertised MCP resource, requiring issuer agreement."""
+        from .oauth import _resource_for_server, _url
+        import httpx
+        identity = (self.endpoint, self.session.company.identifier)
+        if self._verified_resource is not None:
+            if self._verified_resource != identity:
+                raise ValueError('MCP resource identity changed')
+            return self.endpoint
+        parts = _url(self.endpoint)
+        if parts.query or str(httpx.URL(self.endpoint)) != self.endpoint:
+            raise ValueError('MCP endpoint must be canonical and have no query')
+        resource = await _resource_for_server(self.endpoint, self.session.company_host, self.session.company.identifier, require_issuer=True)
+        metadata = self.session.company.issuer_metadata
+        resources = metadata.get('protected_resources') if isinstance(metadata, dict) else None
+        if (resource != self.endpoint or not isinstance(resources, list)
+                or not any(isinstance(item, str) and item == resource for item in resources)):
+            raise ValueError('MCP resource is not verified by the issuer')
+        self._verified_resource = identity
+        return resource
+
+    async def attach_account(self, tokens, *, required_scopes, authorize_account):
+        """Bind host-verified credentials to this client and explicitly approved scopes."""
+        from .oauth import Tokens, _scopes
+        async with self._lock:
+            if self.version is not None:
+                raise ValueError('Close or release the MCP session before attaching an account')
+            scopes = _scopes(required_scopes)
+            if (not isinstance(tokens, Tokens) or not callable(authorize_account)
+                    or tokens.issuer != self.session.company.identifier or tokens.client_id != self.session.client_id
+                    or not tokens.user_id or tokens.user_id != self.session.user_id or tokens.refresh_status != 'ready'
+                    or not isinstance(tokens.access_token, str) or not tokens.access_token
+                    or not isinstance(tokens.token_type, str) or tokens.token_type.lower() not in ('bearer', 'dpop')
+                    or tokens.token_type.lower() == 'dpop' and tokens.dpop_key is None
+                    or frozenset(tokens.scopes) != scopes or not scopes <= frozenset(tokens.grant_scopes)):
+                raise ValueError('Credentials or approved scopes do not match this session')
+            resource = await self.account_resource()
+            if tokens.resource != resource:
+                raise ValueError('Account token is for a different resource')
+            self._account = (tokens, scopes, authorize_account, self._binding(tokens))
+
+    def _binding(self, tokens):
+        return (tokens.access_token, tokens.token_type, tokens.dpop_key, frozenset(tokens.scopes),
+                tokens.issuer, tokens.client_id, tokens.user_id, tokens.resource, tokens.refresh_status, frozenset(tokens.grant_scopes), self.endpoint,
+                self.session.company.identifier, self.session.client_id, self.session.user_id, self.session.sid)
+
+    async def detach_account(self):
+        async with self._lock:
+            if self.version is not None:
+                raise ValueError('Close or release the MCP session before detaching the account')
+            self._account = None
+
+    async def _request(self, method, **kwargs):
+        account = self._account
+        if account is None:
+            return await self.session._request(method, self.endpoint, **kwargs)
+        tokens, scopes, authorize, binding = account
+        def validate():
+            if self._account is not account or self._binding(tokens) != binding or self.sid != self.session.sid:
+                raise ProtocolError('Account binding changed', code='account_preflight_failed')
+        async def preflight():
+            validate()
+            if await asyncio.to_thread(authorize, method, self.endpoint, scopes) is not True:
+                raise ProtocolError('Account request was not authorized', code='account_preflight_failed')
+            validate()
+        async with tokens._refresh_lock:
+            return await self.session._request(method, self.endpoint, tokens=tokens, validate_binding=validate,
+                                               account_preflight=preflight, **kwargs)
 
     async def _exchange(self, method, params, *, notification=False, probe=False, extra_headers=None):
         if self.sid != self.session.sid:
@@ -45,7 +117,7 @@ class MCPClient:
                 headers.update(extra_headers)
         if self.mcp_session:
             headers['Mcp-Session-Id'] = self.mcp_session
-        result = await self.session._request('POST', self.endpoint, authorize_url=lambda url: url == self.endpoint,
+        result = await self._request('POST', authorize_url=lambda url: url == self.endpoint,
                                              mcp_body=body, mcp_headers=headers,
                                              mcp_on_headers=self._capture_session if method == 'initialize' else None)
         if notification:
@@ -109,7 +181,8 @@ class MCPClient:
                 result, headers = await self._exchange('initialize', {
                     'protocolVersion': '2025-11-25', 'capabilities': {},
                     'clientInfo': {'name': 'poppy-agent', 'version': '0.1'}})
-                self._capture_session(headers)
+                if headers is not None:
+                    self._capture_session(headers)
                 version = result.get('protocolVersion')
                 self.version = version if version in ('2025-11-25', '2025-06-18') else '2025-11-25'
                 if version not in ('2025-11-25', '2025-06-18'):
@@ -130,7 +203,7 @@ class MCPClient:
         self._ready = False
         if self.mcp_session and self.sid == self.session.sid:
             headers = {'Mcp-Session-Id': self.mcp_session, 'MCP-Protocol-Version': self.version}
-            response = await self.session._request('DELETE', self.endpoint, authorize_url=lambda url: url == self.endpoint,
+            response = await self._request('DELETE', authorize_url=lambda url: url == self.endpoint,
                                                    mcp_headers=headers, mcp_cleanup=True)
             if response.status_code not in (200, 204, 405):
                 raise ProtocolError('MCP session termination failed', status_code=response.status_code)
@@ -191,7 +264,8 @@ class MCPClient:
                 raise ValueError('Listed MCP tool and object arguments required')
             if len(json.dumps(arguments, ensure_ascii=True)) > 32000:
                 raise ValueError('MCP arguments too large')
-            approved = await asyncio.to_thread(self.authorize_tool, self.endpoint, name, arguments)
+            arguments = copy.deepcopy(arguments)
+            approved = await asyncio.to_thread(self.authorize_tool, self.endpoint, name, copy.deepcopy(arguments))
             if approved is not True:
                 raise ValueError('MCP tool call was not authorized')
             extra = argument_headers(header_paths(self.tools[name]['inputSchema']), arguments) if self.version == '2026-07-28' else None

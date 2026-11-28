@@ -450,3 +450,85 @@ def test_probe_rejects_method_not_found_with_wrong_id(status):
         with pytest.raises(ProtocolError, match='Invalid MCP response'): await client.connect()
         assert session.calls == ['server/discover']
     asyncio.run(run())
+
+
+def test_account_mcp_binding_lifecycle_and_no_tool_nonce_retry(monkeypatch):
+    from poppy_agent.oauth import Tokens
+    import poppy_agent.oauth as oauth
+    endpoint = 'https://example.com/mcp'
+    company = SimpleNamespace(protocol_version='1.0', organization={'domain': 'example.com'},
+        source_url='https://example.com/.well-known/poppy.json', identifier='https://example.com',
+        issuer_metadata={'protected_resources': [endpoint]}, document={'apis': [{'type': 'mcp', 'url': endpoint}]})
+    async def discover(_): return company
+    async def safe(_): pass
+    async def resource(server, host, issuer, *, require_issuer=False):
+        assert require_issuer and server == endpoint and issuer == company.identifier
+        return endpoint
+    monkeypatch.setattr(oauth, '_resource_for_server', resource)
+    monkeypatch.setattr(module, 'discover_async', discover)
+    monkeypatch.setattr(module, '_assert_safe_url', safe)
+    monkeypatch.setattr(module, '_rate_limited', lambda *args: 0)
+    seen, approvals = [], []
+    def handler(req):
+        assert req.headers['authorization'] == 'DPoP secret'
+        assert req.headers['dpop'] and req.headers['poppy-session']
+        body = json.loads(req.content) if req.method == 'POST' else {}
+        method = body.get('method', 'close')
+        seen.append(method)
+        if method == 'server/discover':
+            return httpx.Response(400, json={})
+        if method == 'initialize' and seen.count('initialize') == 1:
+            return httpx.Response(401, headers={'www-authenticate': 'DPoP error="use_dpop_nonce"', 'dpop-nonce': 'nonce'})
+        if method == 'initialize':
+            result = {'protocolVersion': '2025-11-25', 'capabilities': {'tools': {}}}
+            return httpx.Response(200, json={'jsonrpc': '2.0', 'id': body['id'], 'result': result}, headers={'mcp-session-id': 'remote', 'set-cookie': 'secret-cookie'})
+        if method == 'notifications/initialized': return httpx.Response(202)
+        if method == 'tools/list':
+            result = {'tools': [{'name': 'plan_trip_gear', 'inputSchema': {'type': 'object'}}]}
+            return httpx.Response(200, json={'jsonrpc': '2.0', 'id': body['id'], 'result': result})
+        if method == 'tools/call':
+            return httpx.Response(401, headers={'www-authenticate': 'DPoP error="use_dpop_nonce"', 'dpop-nonce': 'nonce'})
+        assert req.headers['mcp-session-id'] == 'remote'
+        return httpx.Response(204)
+    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    async def run():
+        async with SignedOutSession('example.com', client_id='https://agent.example/client', pairwise_user_id='user', signer=Signer(ec.generate_private_key(ec.SECP256R1()), 'key')) as session:
+            await session.task_coverage()
+            client = MCPClient(session, endpoint, authorize_tool=lambda url, name, args: name == 'plan_trip_gear')
+            token = Tokens('secret', 'DPoP', 'refresh', {'orders:read'}, ec.generate_private_key(ec.SECP256R1()), issuer=company.identifier, client_id=session.client_id, resource=endpoint, user_id='user')
+            assert await client.account_resource() == endpoint
+            await client.attach_account(token, required_scopes={'orders:read'}, authorize_account=lambda *args: approvals.append(args) or True)
+            await client.connect()
+            assert client.mcp_session == 'remote'
+            with pytest.raises(ValueError): await client.detach_account()
+            await client.list_tools()
+            with pytest.raises(ProtocolError, match='not retried'):
+                await client.call_tool('plan_trip_gear', {'weather': 'rain'})
+            token.user_id = 'other'
+            with pytest.raises(ProtocolError, match='binding changed'): await client.list_tools()
+            token.user_id = 'user'
+            await client.close()
+            await client.detach_account()
+    asyncio.run(run())
+    assert seen == ['server/discover', 'initialize', 'initialize', 'notifications/initialized', 'tools/list', 'tools/call', 'close']
+    assert len(approvals) == len(seen)
+
+
+@pytest.mark.parametrize('resource,issuers,issuer_resources', [
+    ('https://example.com', ['https://example.com'], ['https://example.com/mcp']),
+    ('https://example.com/mcp', [], ['https://example.com/mcp']),
+    ('https://example.com/mcp', ['https://other.example'], ['https://example.com/mcp']),
+    ('https://example.com/mcp', ['https://example.com'], ['https://example.com']),
+])
+def test_account_resource_rejects_mismatched_metadata(monkeypatch, resource, issuers, issuer_resources):
+    import poppy_agent.oauth as oauth
+    endpoint = 'https://example.com/mcp'
+    company = SimpleNamespace(identifier='https://example.com', issuer_metadata={'protected_resources': issuer_resources},
+                              document={'apis': [{'type': 'mcp', 'url': endpoint}]})
+    session = SimpleNamespace(company=company, company_host='example.com', sid='sid')
+    async def fetch(*args, **kwargs):
+        return {'resource': resource, 'authorization_servers': issuers}, None
+    monkeypatch.setattr(oauth, '_fetch', fetch)
+    client = MCPClient(session, endpoint, authorize_tool=lambda *args: True)
+    with pytest.raises((ValueError, oauth.OAuthError)):
+        asyncio.run(client.account_resource())

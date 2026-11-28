@@ -43,14 +43,14 @@ def _url(value):
         raise OAuthError('invalid_metadata') from None
 
 
-async def _resource_for_server(server, company_host, identifier):
+async def _resource_for_server(server, company_host, identifier, *, require_issuer=False):
     parts = urlsplit(server)
     metadata_url = f'{parts.scheme}://{parts.netloc}/.well-known/oauth-protected-resource' + parts.path
     async with _safe_client() as client:
         metadata, _ = await _fetch(client, metadata_url, None, optional=True)
     if metadata is not None and metadata.get('resource') == server:
         issuers = metadata.get('authorization_servers', [])
-        if not isinstance(issuers, list) or (issuers and identifier not in issuers):
+        if not isinstance(issuers, list) or (issuers and identifier not in issuers) or (require_issuer and identifier not in issuers):
             raise OAuthError('resource_issuer_mismatch')
         if server != 'https://' + company_host:
             return server
