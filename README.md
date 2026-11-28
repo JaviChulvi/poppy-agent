@@ -77,3 +77,9 @@ python -m pytest -q
 ```
 
 This is an independent community project, not an official Poppy implementation. The project is licensed under Apache 2.0. See [release preparation](https://github.com/JaviChulvi/poppy-agent/blob/main/RELEASE.md) for the publication checklist.
+
+### Read-only sessions and task coverage
+
+`poppy_agent.session.SignedOutSession` provides a host-owned signed-out Session for Poppy 1.x read-only integrations. Construct it with `domain`, `client_id`, `pairwise_user_id`, and `signer` as for `SignedOutConversation`, and use it as an async context manager. `await session.task_coverage()` returns the company's untrusted task response for **this session only**, or `None` when no endpoint is advertised. Exclusions are natural-language descriptions, including conditions; the host must judge whether they apply. Alternatives do not grant authorization and must not be followed automatically. Unsupported reference types and references to unadvertised APIs are omitted. No skills or feedback endpoints are fetched or invoked. A failed request raises an error, distinct from an empty list; callers can proceed without coverage when appropriate.
+
+`await session.request("GET", url, params=..., authorize_url=...)` sends a Session header but no access token, and returns `SessionResponse(status_code, data)` with parsed JSON. The host must validate the exact operation and explicitly authorize the request URL; discovery alone does not authorize arbitrary paths or actions. Cross-host destinations also require the `authorize_destination` callback, just as conversations do. HTTPS, public-address checks, bounded responses and no redirects apply. Errors and non-200 responses must be handled by the caller. Coverage cannot be reused by another Session or by `SignedOutConversation`, which currently owns a separate session.
