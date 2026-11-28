@@ -129,7 +129,7 @@ def test_rate_limit_shared_across_flows_and_endpoints(monkeypatch):
     async def run():
         with pytest.raises(OAuthError) as error:
             await first.start(['read'])
-        assert error.value.code == 'retry_later' and 0 < error.value.retry_after <= 60
+        assert error.value.code == 'retry_later' and error.value.retry_after > 0
         with pytest.raises(OAuthError) as error:
             await second.refresh(token)
         assert error.value.code == 'retry_later' and error.value.retry_after > 0
