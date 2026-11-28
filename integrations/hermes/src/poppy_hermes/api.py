@@ -1,0 +1,110 @@
+"""Hermes host for advertised signed-out OpenAPI GET operations."""
+import asyncio
+import json
+import os
+import secrets
+import threading
+
+from poppy_agent.openapi import OpenAPIError, ReadOnlyAPI
+from poppy_agent.conversation import ProtocolError, RetryLater
+from poppy_agent.session import SignedOutSession
+from .host import _identity
+
+
+def _bounded(value, *, items=4, chars=600, depth=0):
+    if depth >= 12:
+        return None
+    if isinstance(value, str):
+        return value[:chars]
+    if isinstance(value, list):
+        return [_bounded(v, items=items, chars=chars, depth=depth + 1) for v in value[:items]]
+    if isinstance(value, dict):
+        return {k: _bounded(v, items=items, chars=chars, depth=depth + 1) for k, v in list(value.items())[:100] if isinstance(k, str) and len(k) <= 100}
+    return value
+
+
+class APIHost:
+    def __init__(self):
+        self.loop = asyncio.new_event_loop()
+        threading.Thread(target=self.loop.run_forever, daemon=True).start()
+        self.sessions = {}
+        self.lock = asyncio.Lock()
+
+    def call(self, action, **params):
+        return asyncio.run_coroutine_threadsafe(self._call(action, **params), self.loop).result()
+
+    async def _call(self, action, *, domain=None, session=None, operation_id=None, parameters=None, api_index=0):
+        async with self.lock:
+            current = None
+            try:
+                if action == "prepare":
+                    if not isinstance(domain, str) or isinstance(api_index, bool) or not isinstance(api_index, int) or not 0 <= api_index < 20 or len(self.sessions) >= 32:
+                        return {"success": False, "error": "invalid_input_or_session_limit"}
+                    if os.environ.get("POPPY_SINGLE_USER") != "1" or not all(os.environ.get(k) for k in ("POPPY_CLIENT_ID", "POPPY_KEY_PATH", "POPPY_KEY_ID", "POPPY_USER_ID")):
+                        return {"success": False, "error": "identity_not_configured"}
+                    client_id, signer, pairwise, authorize = _identity(domain, destinations_env="POPPY_API_DESTINATIONS")
+                    current = SignedOutSession(domain, client_id=client_id, pairwise_user_id=pairwise, signer=signer, authorize_destination=authorize)
+                    await current.__aenter__()
+                    try:
+                        coverage = await current.task_coverage()
+                        coverage_state = "available" if coverage is not None else "not_advertised"
+                    except ProtocolError as exc:
+                        if exc.code != "coverage_unavailable":
+                            raise
+                        coverage, coverage_state = None, "unavailable"
+                    api = await ReadOnlyAPI.load(current, api_index=api_index, authorize_destination=authorize)
+                    payload = {"success": True, "task_coverage": coverage, "coverage_state": coverage_state, "operations": api.operations()}
+                    if len(json.dumps(payload, ensure_ascii=True)) > 30000:
+                        await current.__aexit__(None, None, None)
+                        return {"success": False, "error": "catalog_too_large"}
+                    handle = secrets.token_urlsafe(24)
+                    self.sessions[handle] = (current, api, authorize)
+                    payload["session"] = handle
+                    return payload
+                if session not in self.sessions:
+                    return {"success": False, "error": "unknown_session"}
+                current, api, authorize = self.sessions[session]
+                if action == "proceed_without_coverage":
+                    current.continue_without_task_coverage()
+                    return {"success": True, "coverage_state": "unavailable", "message": "Continuing without task coverage; company exclusions are unknown."}
+                if action == "discard":
+                    del self.sessions[session]
+                    await current.__aexit__(None, None, None)
+                    return {"success": True}
+                if action != "get" or not isinstance(operation_id, str):
+                    return {"success": False, "error": "invalid_input"}
+                response = await api.get(operation_id, parameters, authorize_destination=authorize)
+                payload = {"success": 200 <= response.status_code < 300, "status_code": response.status_code, "data": response.data}
+                if len(json.dumps(payload, ensure_ascii=True)) > 30000:
+                    payload["data"] = _bounded(response.data)
+                    payload["truncated"] = True
+                    if len(json.dumps(payload, ensure_ascii=True)) > 30000:
+                        return {"success": False, "error": "response_too_large", "message": "Use an advertised pagination parameter if available."}
+                return payload
+            except Exception as exc:
+                if action == "prepare" and current is not None:
+                    try:
+                        await current.__aexit__(None, None, None)
+                    except Exception:
+                        pass
+                if isinstance(exc, OpenAPIError):
+                    return {"success": False, "error": "unsupported_api_operation", "message": str(exc)}
+                if isinstance(exc, RetryLater):
+                    return {"success": False, "error": "retry_later", "retry_after": exc.retry_after}
+                if isinstance(exc, ProtocolError):
+                    if exc.code == "coverage_required":
+                        return {"success": False, "error": "coverage_required", "message": "Prepare a new session and review its task coverage before retrying."}
+                    return {"success": False, "error": "protocol_error", "status_code": exc.status_code}
+                return {"success": False, "error": "api_request_failed"}
+
+
+_host = None
+_guard = threading.Lock()
+
+
+def call_api(action, **params):
+    global _host
+    with _guard:
+        if _host is None:
+            _host = APIHost()
+    return _host.call(action, **params)
