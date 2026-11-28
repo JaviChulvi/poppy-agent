@@ -12,11 +12,12 @@ import unicodedata
 from pathlib import Path
 
 from cryptography.hazmat.primitives import serialization
-from poppy_agent import discover_async
-from poppy_agent.oauth import DeviceSignIn, OAuthError, Tokens
+from poppy_agent import discover_async, _assert_safe_url, _fetch, _safe_client
+from poppy_agent.oauth import DeviceSignIn, DirectSignIn, OAuthError, Tokens
 from poppy_agent.openapi import ReadOnlyAPI
 from poppy_agent.session import SignedOutSession
 from .host import _identity
+from .loopback import DirectLoopback
 
 
 def _display(value):
@@ -90,7 +91,45 @@ def _unpack(data):
                   user_id=data.get('user_id'))
 
 
-async def run(action, domain, scopes, *, operation=None, api_index=0):
+async def _direct_sign_in(company, client_id, signer, pairwise, authorize, root, path, domain, scopes, port):
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+        raise ValueError('An explicit loopback port is required')
+    async with _safe_client() as http:
+        metadata, _ = await _fetch(http, client_id, None)
+    if metadata.get('client_id') != client_id or not isinstance(metadata.get('redirect_uris'), list):
+        raise ValueError('Published client metadata is invalid')
+    listener = await DirectLoopback().open(port)
+    flow = None
+    try:
+        browser_binding = object()
+        flow = DirectSignIn(company, client_id, signer, redirect_uri=listener.redirect_uri,
+                            registered_redirect_uris=metadata['redirect_uris'],
+                            authorize_callback=lambda proof: proof is browser_binding,
+                            authorize_destination=authorize)
+        print('Company:', _display(company.organization['name']), '(' + _display(company.organization['domain']) + ')')
+        print('Requested scopes:', ', '.join(_display(scope) for scope in scopes))
+        if input('Start direct sign-in in your own browser? Type OPEN: ') != 'OPEN':
+            print('Sign-in cancelled')
+            return
+        details = await flow.start(scopes)
+        await _assert_safe_url(details['authorization_url'])
+        listener.authorization_url = details['authorization_url']
+        async def complete(callback):
+            issued_at = time.time()
+            return await flow.finish(callback, provenance=browser_binding), issued_at
+        listener.complete = complete
+        print('Open this local URL in your own browser:', listener.launch_url, flush=True)
+        tokens, issued_at = await asyncio.wait_for(listener.callback, timeout=min(180, details['expires_in'] or 180))
+        tokens.bind_user(await pairwise(company.identifier))
+        _write(root, path, _pack(tokens, domain, issued_at=issued_at))
+        print('Connected')
+    finally:
+        await listener.close()
+        if flow is not None:
+            await flow.aclose()
+
+
+async def run(action, domain, scopes, *, operation=None, api_index=0, port=None):
     root, path = _state(domain)
     lock_fd = os.open(root / '.oauth.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
@@ -116,14 +155,17 @@ async def run(action, domain, scopes, *, operation=None, api_index=0):
                 os.close(directory)
             print('Local credential deleted; remote revocation was not confirmed')
             return
-        if action == 'sign-in' and stored is not None and stored['refresh_status'] != 'revoked':
+        if action in ('sign-in', 'direct-sign-in') and stored is not None and stored['refresh_status'] != 'revoked':
             raise ValueError('A credential already exists; disconnect it first')
-        if action != 'sign-in' and (stored is None or stored['refresh_status'] == 'revoked'):
+        if action not in ('sign-in', 'direct-sign-in') and (stored is None or stored['refresh_status'] == 'revoked'):
             raise ValueError('No credential for this user and company')
         client_id, signer, pairwise_user_id, authorize = _identity(domain, destinations_env='POPPY_AUTH_DESTINATIONS')
         company = await discover_async(domain)
         if stored is not None and stored['refresh_status'] != 'revoked' and stored['issuer'] != company.identifier:
             raise ValueError('Company issuer changed; existing credential retained')
+        if action == 'direct-sign-in':
+            await _direct_sign_in(company, client_id, signer, pairwise_user_id, authorize, root, path, domain, scopes, port)
+            return
         flow = DeviceSignIn(company, client_id, signer, authorize_destination=authorize)
         try:
             if action == 'sign-in':
@@ -223,16 +265,17 @@ async def run(action, domain, scopes, *, operation=None, api_index=0):
 
 def main():
     parser = argparse.ArgumentParser(description='Manage Poppy sign-in from a private operator terminal')
-    parser.add_argument('action', choices=('sign-in', 'status', 'refresh', 'disconnect', 'forget', 'read'))
+    parser.add_argument('action', choices=('sign-in', 'direct-sign-in', 'status', 'refresh', 'disconnect', 'forget', 'read'))
     parser.add_argument('domain')
     parser.add_argument('--scope', action='append', default=[])
     parser.add_argument('--operation')
     parser.add_argument('--api-index', type=int, default=0)
+    parser.add_argument('--port', type=int)
     args = parser.parse_args()
     if not os.isatty(0) or not os.isatty(1):
         parser.error('Use a private interactive terminal')
     try:
-        asyncio.run(run(args.action, args.domain, args.scope, operation=args.operation, api_index=args.api_index))
+        asyncio.run(run(args.action, args.domain, args.scope, operation=args.operation, api_index=args.api_index, port=args.port))
     except Exception as exc:
         print('Sign-in operation failed:', exc.code if isinstance(exc, OAuthError) else 'configuration or state error')
         raise SystemExit(1)
