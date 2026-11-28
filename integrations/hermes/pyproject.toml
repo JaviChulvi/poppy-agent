@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
-dependencies = ["poppy-agent>=0.1.19,<0.2"]
+dependencies = ["poppy-agent>=0.1.20,<0.2"]
 
 [project.scripts]
 poppy-hermes-auth = "poppy_hermes.auth:main"

@@ -1607,21 +1607,52 @@ def test_retry_message_uses_snapshot_and_refuses_identity_changes(monkeypatch, c
     _install_company(monkeypatch, handler)
     async def exercise():
         async with _conversation(ec.generate_private_key(ec.SECP256R1())) as c:
+            assert c.retryable_message() is None
             with pytest.raises(ValueError, match='No uncertain'): await c.retry_message()
             with pytest.raises(OutcomeUnknown): await c.send('original', wait=0, message_id='fixed')
+            preview = c.retryable_message()
+            assert preview == {'id': 'fixed', 'text': 'original', 'destination': calls[0][0].split('?')[0], 'cursor': None, 'wait': 0}
+            preview['text'] = 'changed by caller'
+            assert c.retryable_message()['text'] == 'original'
             if changed == 'user': c.user_id = 'different'
             if changed == 'endpoint': c.endpoint = 'https://example.com/other'
             if changed == 'account': c._account_key = 'different'
             if changed == 'path': c.conversation_id = 'different'
             if changed:
+                assert c.retryable_message() is None
                 with pytest.raises(ProtocolError, match='identity or endpoint|conversation path'): await c.retry_message()
                 assert c.uncertain_message_id == 'fixed'
             else:
                 await c.retry_message()
                 assert c.uncertain_message_id is None
+                assert c.retryable_message() is None
     asyncio.run(exercise())
     assert len(calls) == (1 if changed else 2)
     if not changed: assert calls[0] == calls[1]
+
+
+def test_retry_preview_rejects_conflicts_and_inactive_session(monkeypatch):
+    from poppy_agent.conversation import OutcomeUnknown
+    async def handler(request):
+        raise httpx.ReadTimeout('lost', request=request)
+    _install_company(monkeypatch, handler)
+    async def exercise():
+        async with _conversation(ec.generate_private_key(ec.SECP256R1())) as c:
+            with pytest.raises(OutcomeUnknown):
+                await c.send('original', wait=0, message_id='fixed')
+            assert set(c.retryable_message()) == {'id', 'text', 'destination', 'cursor', 'wait'}
+            c.uncertain_handoff = ('request', 'handoff-id')
+            assert c.retryable_message() is None
+            c.uncertain_handoff = None
+            c.uncertain_close_id = 'close-id'
+            assert c.retryable_message() is None
+            c.uncertain_close_id = None
+            c._close_accepted = True
+            assert c.retryable_message() is None
+            c._close_accepted = False
+            assert c.retryable_message() is not None
+        assert c.retryable_message() is None
+    asyncio.run(exercise())
 
 
 def test_retry_message_renews_session_and_rechecks_original_task(monkeypatch):

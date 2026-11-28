@@ -53,14 +53,30 @@ def _review_details(conversation, pending):
     company = getattr(getattr(conversation, 'company', None), 'organization', None)
     if not isinstance(endpoint, str) or not endpoint or not isinstance(company, dict):
         return None
-    endpoint = endpoint.rstrip('/')
     conversation_id = getattr(conversation, 'conversation_id', None)
     if conversation_id is not None and not isinstance(conversation_id, str):
         return None
-    destination = endpoint + ('/' + conversation_id + '/messages' if conversation_id else '')
-    return {'company': copy.deepcopy(company), 'operation': action, 'task': task,
+    destination = endpoint.rstrip('/') + '/' + conversation_id + '/messages' if conversation_id else endpoint
+    details = {'company': copy.deepcopy(company), 'operation': action, 'task': task,
             'destination': destination, 'conversation_id': conversation_id,
             'cursor': getattr(conversation, 'cursor', None), 'coverage': copy.deepcopy(pending[3])}
+    if action == 'retry_message':
+        preview_method = getattr(conversation, 'retryable_message', None)
+        if not callable(preview_method):
+            return None
+        try:
+            preview = preview_method()
+        except Exception:
+            return None
+        if (not isinstance(preview, dict) or set(preview) != {'id', 'text', 'destination', 'cursor', 'wait'}
+                or preview['destination'] != destination or not isinstance(preview['id'], str) or not preview['id']
+                or not isinstance(preview['text'], str) or not preview['text']
+                or type(preview['wait']) is not int or not 0 <= preview['wait'] <= 10
+                or (preview['cursor'] is not None and not isinstance(preview['cursor'], str))):
+            return None
+        details.update(task=preview['text'], message_id=preview['id'], request_cursor=preview['cursor'], wait=preview['wait'],
+                       warning='The original delivery outcome is unknown. A retry may duplicate the request if the company does not deduplicate it.')
+    return details
 
 
 def _pairwise_user_id(path, user_id, issuer):
@@ -139,7 +155,7 @@ class Host:
                     return {'success': False, 'error': 'local_review_unavailable'}
                 if (pending is not review.get('pending') or not pending or conversation.sid != pending[2]
                         or conversation.coverage != pending[3] or getattr(conversation, 'uncertain_handoff', None)
-                        or getattr(conversation, 'uncertain_message_id', None)
+                        or (pending[0] != 'retry_message' and getattr(conversation, 'uncertain_message_id', None))
                         or _review_details(conversation, pending) != review.get('details')):
                     conversation.local_coverage_review = None
                     return {'success': False, 'error': 'coverage_review_stale'}
@@ -480,9 +496,9 @@ class Host:
                 conversation.local_coverage_review = None
                 if (os.environ.get('POPPY_LOCAL_COVERAGE_REVIEW') == '1' and origin is not None
                         and getattr(conversation, 'local_origin', None) == origin
-                        and action in ('start', 'send') and not retry
+                        and action in ('start', 'send', 'retry_message') and not retry
                         and getattr(conversation, 'uncertain_handoff', None) is None
-                        and not getattr(conversation, 'uncertain_message_id', None)):
+                        and (action == 'retry_message' or not getattr(conversation, 'uncertain_message_id', None))):
                     conversation.local_coverage_review = {'origin': origin,
                         'pending': conversation.pending_coverage,
                         'details': _review_details(conversation, conversation.pending_coverage)}

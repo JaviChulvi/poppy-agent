@@ -631,6 +631,37 @@ class SignedOutConversation:
         """Retry the last uncertain signed-out agent message with its original request."""
         return await self._send(None, wait=0, message_id=None, kind=("agent", None, None), retry=True)
 
+    def _retryable_message(self):
+        if self.uncertain_close_id:
+            raise CloseOutcomeUnknown(self.uncertain_close_id)
+        if self.uncertain_handoff:
+            raise HandoffOutcomeUnknown(*self.uncertain_handoff)
+        if self._close_accepted:
+            raise ValueError("Close was accepted; no further messages can be sent")
+        if not self.uncertain_message_id or self.uncertain_send_kind != ("agent", None, None):
+            raise ValueError("No uncertain agent message to retry")
+        if self._uncertain_identity is None or self._account_tokens is not None or self._uncertain_identity[-1]:
+            raise ValueError("Only signed-out messages can be retried this way")
+        identity = (self.client_id, self.issuer, self.user_id, self._account_key, self._account_tokens is not None)
+        if self._uncertain_identity != identity or self.endpoint != self.uncertain_endpoint:
+            raise ProtocolError("Cannot retry after conversation identity or endpoint changed", status_code=400, code="retry_identity_changed")
+        path = "/" + self.conversation_id + "/messages" if self.conversation_id else ""
+        if path != self._uncertain_path:
+            raise ProtocolError("Cannot retry after conversation path changed", status_code=400, code="retry_identity_changed")
+        self._check_resume_owner()
+        return {'id': self.uncertain_message_id, 'text': self.uncertain_text,
+                'destination': self.uncertain_endpoint.rstrip('/') + path if path else self.uncertain_endpoint,
+                'cursor': self.uncertain_cursor, 'wait': self.uncertain_wait}
+
+    def retryable_message(self):
+        """Return a detached preview of an eligible uncertain signed-out message, if any."""
+        if not self._active or self._lock.locked():
+            return None
+        try:
+            return self._retryable_message()
+        except (ValueError, ProtocolError, OutcomeUnknown, CloseOutcomeUnknown, HandoffOutcomeUnknown):
+            return None
+
     async def send_user(self, text, *, wait=10, message_id=None):
         """Send the user's own unmodified words; callers must authenticate their source."""
         return await self._send(text, wait=wait, message_id=message_id, kind=("human", None, None))
@@ -656,12 +687,7 @@ class SignedOutConversation:
                 raise ValueError("Close was accepted; no further messages can be sent")
             identity = (self.client_id, self.issuer, self.user_id, self._account_key, self._account_tokens is not None)
             if retry:
-                if not self.uncertain_message_id or self.uncertain_send_kind != ("agent", None, None):
-                    raise ValueError("No uncertain agent message to retry")
-                if self._uncertain_identity is None or self._account_tokens is not None or self._uncertain_identity[-1]:
-                    raise ValueError("Only signed-out messages can be retried this way")
-                if self._uncertain_identity != identity or self.endpoint != self.uncertain_endpoint:
-                    raise ProtocolError("Cannot retry after conversation identity or endpoint changed", status_code=400, code="retry_identity_changed")
+                self._retryable_message()
                 text, wait, message_id = self.uncertain_text, self.uncertain_wait, self.uncertain_message_id
             self._commit_events()
             if not isinstance(wait, int) or isinstance(wait, bool) or not 0 <= wait <= 10:

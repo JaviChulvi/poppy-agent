@@ -2360,3 +2360,121 @@ def test_local_review_model_execute_without_confirmation_is_refused(local_covera
     assert 'confirmation_code' not in pending
     assert not host.call('execute', session=pending['session'], origin=origin)['success']
     assert host.sessions[pending['session']].sent == []
+
+
+def _prepare_uncertain_retry(host, origin, *, followup=False):
+    from poppy_agent.conversation import OutcomeUnknown
+    handle = host.call('start', domain='example.com', text='Original request', origin=origin)['session']
+    conversation = host.sessions[handle]
+    if followup:
+        conversation.conversation_id = 'cnv'
+        assert host.call('send', session=handle, text='Original request', origin=origin)['error'] == 'coverage_review_required'
+    async def lose_response(text, wait):
+        conversation.uncertain_message_id = 'original-id'
+        conversation.uncertain_text = text
+        conversation.uncertain_send_kind = ('agent', None, None)
+        conversation.uncertain_endpoint = conversation.endpoint
+        conversation.uncertain_cursor = 'cursor1' if followup else None
+        conversation.uncertain_wait = wait
+        raise OutcomeUnknown('original-id')
+    conversation.send = lose_response
+    review = host.review(handle, None, origin=origin)
+    assert host.review(handle, review['confirmation_code'], origin=origin)['success']
+    assert host.call('execute', session=handle, origin=origin)['error'] == 'outcome_unknown'
+    conversation._account_tokens = None
+    conversation.retried = []
+    def retryable_message():
+        if (not conversation.uncertain_message_id or conversation.uncertain_send_kind != ('agent', None, None)
+                or conversation._account_tokens is not None or conversation.uncertain_endpoint != conversation.endpoint):
+            return None
+        return {'id': conversation.uncertain_message_id, 'text': conversation.uncertain_text,
+                'destination': conversation.uncertain_endpoint + ('/' + conversation.conversation_id + '/messages' if conversation.conversation_id else ''),
+                'cursor': conversation.uncertain_cursor, 'wait': conversation.uncertain_wait}
+    conversation.retryable_message = retryable_message
+    async def retry_message():
+        conversation.retried.append((conversation.uncertain_message_id, conversation.uncertain_text,
+                                     conversation.uncertain_endpoint, conversation.uncertain_cursor))
+        conversation.uncertain_message_id = None
+        class Page:
+            events = []
+            working = has_more = False
+            def model_dump(self, **kwargs): return {'events': []}
+        return Page()
+    conversation.retry_message = retry_message
+    return handle, conversation
+
+
+@pytest.mark.parametrize('followup', [False, True])
+def test_local_review_explicit_uncertain_retry_reuses_original(local_coverage_host, followup):
+    host, origin = local_coverage_host, ('local:session', 'session-id', '')
+    handle, conversation = _prepare_uncertain_retry(host, origin, followup=followup)
+    held = host.call('retry_message', session=handle, origin=origin)
+    assert held['error'] == 'coverage_review_required' and not conversation.retried
+    review = host.review(handle, None, origin=origin)
+    assert review['success']
+    details = review['review']
+    assert details['operation'] == 'retry_message' and details['task'] == 'Original request'
+    assert details['message_id'] == 'original-id' and details['request_cursor'] == ('cursor1' if followup else None)
+    assert details['wait'] == 10
+    assert details['destination'] == 'https://example.com/conversation' + ('/cnv/messages' if followup else '')
+    assert host.review(handle, review['confirmation_code'], origin=origin)['success']
+    assert not conversation.retried
+    assert host.call('execute', session=handle, origin=origin)['success']
+    assert conversation.retried == [('original-id', 'Original request', 'https://example.com/conversation', 'cursor1' if followup else None)]
+    assert not host.call('execute', session=handle, origin=origin)['success']
+
+
+@pytest.mark.parametrize('drift', ['id', 'text', 'endpoint', 'cursor', 'wait'])
+def test_local_review_uncertain_retry_snapshot_drift_is_refused(local_coverage_host, drift):
+    host, origin = local_coverage_host, ('local:session', 'session-id', '')
+    handle, conversation = _prepare_uncertain_retry(host, origin, followup=True)
+    assert host.call('retry_message', session=handle, origin=origin)['error'] == 'coverage_review_required'
+    review = host.review(handle, None, origin=origin)
+    assert host.review(handle, review['confirmation_code'], origin=origin)['success']
+    field = {'id':'uncertain_message_id', 'text':'uncertain_text', 'endpoint':'uncertain_endpoint',
+             'cursor':'uncertain_cursor', 'wait':'uncertain_wait'}[drift]
+    setattr(conversation, field, 9 if drift == 'wait' else 'changed')
+    assert not host.call('execute', session=handle, origin=origin)['success']
+    assert not conversation.retried
+
+
+@pytest.mark.parametrize('kind', ['missing', 'human', 'account'])
+def test_local_review_uncertain_retry_cannot_authorize_other_sends(local_coverage_host, kind):
+    host, origin = local_coverage_host, ('local:session', 'session-id', '')
+    handle, conversation = _prepare_uncertain_retry(host, origin)
+    if kind == 'missing': conversation.uncertain_message_id = None
+    if kind == 'human': conversation.uncertain_send_kind = ('human', None, None)
+    if kind == 'account': conversation._account_tokens = object()
+    host.call('retry_message', session=handle, origin=origin)
+    assert not host.review(handle, None, origin=origin)['success']
+    assert not host.call('execute', session=handle, origin=origin)['success']
+    assert not conversation.retried
+
+
+def test_local_review_uncertain_retry_wrong_origin_cannot_confirm(local_coverage_host):
+    host, origin = local_coverage_host, ('local:session', 'session-id', '')
+    handle, conversation = _prepare_uncertain_retry(host, origin)
+    assert host.call('retry_message', session=handle, origin=origin)['error'] == 'coverage_review_required'
+    review = host.review(handle, None, origin=origin)
+    assert not host.review(handle, review['confirmation_code'], origin=('other', 'other', ''))['success']
+    assert not conversation.retried
+    assert host.review(handle, review['confirmation_code'], origin=origin)['success']
+    assert host.call('execute', session=handle, origin=origin)['success']
+    assert len(conversation.retried) == 1
+
+
+def test_local_review_consumed_does_not_block_no_exclusion_handoff(local_coverage_host, monkeypatch):
+    host, origin = local_coverage_host, ('local:session', 'session-id', '')
+    handle = host.call('start', domain='example.com', text='Check order', origin=origin)['session']
+    review = host.review(handle, None, origin=origin)
+    assert host.review(handle, review['confirmation_code'], origin=origin)['success']
+    assert host.call('execute', session=handle, origin=origin)['success']
+    conversation = host.sessions[handle]
+    conversation.coverage = {'excluded_tasks': []}
+    conversation.company_host = 'example.com'
+    calls = []
+    async def handoff(*, request_id=None): calls.append(request_id)
+    conversation.request_handoff = handoff
+    monkeypatch.setenv('POPPY_HANDOFF_DOMAINS', 'example.com')
+    assert host.call('handoff', session=handle, origin=origin)['success']
+    assert calls == [None]
