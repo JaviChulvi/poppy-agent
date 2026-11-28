@@ -467,8 +467,18 @@ async def run(action, domain, scopes, *, operation=None, api_index=0, port=None,
                     if api_index >= len(apis):
                         raise ValueError('MCP API not advertised')
                     endpoint = apis[api_index]['url']
+                    allowed = [name for name in _bound_tools(session.domain, endpoint) if isinstance(name, str) and name]
+                    print('Locally allowed tools:', json.dumps(allowed, ensure_ascii=True))
+                    if not allowed:
+                        print('No tools are locally bound to this endpoint; no account token was refreshed.')
+                        return
+                    selected_tool = input('Exact locally bound tool name (empty to stop): ')
+                    if not selected_tool:
+                        return
+                    if selected_tool not in allowed:
+                        raise ValueError('Tool is not locally bound')
                     def approve_tool(url, name, arguments):
-                        if name not in _bound_tools(session.domain, url):
+                        if url != endpoint or name != selected_tool or name not in _bound_tools(session.domain, url):
                             return False
                         print('Exact tool call:', json.dumps({'endpoint': url, 'tool': name, 'arguments': arguments}, ensure_ascii=True))
                         return input('Send this read-only tool call? Type SEND: ') == 'SEND'
@@ -477,7 +487,7 @@ async def run(action, domain, scopes, *, operation=None, api_index=0, port=None,
                     print('Review company, task coverage, endpoint, resource and scopes:', json.dumps(
                         {'company': company.organization, 'coverage': coverage, 'endpoint': endpoint,
                          'resource': resource, 'scopes': sorted(required)}, ensure_ascii=True))
-                    if input('Refresh the account token for this endpoint? Type READ: ') != 'READ':
+                    if input('Approve token refresh and this account-bound MCP session (connect, list, selected call after separate approval, and terminate) for this endpoint and scopes? Type READ: ') != 'READ':
                         print('Read cancelled')
                         return
                     token.bind_user(session.user_id)
@@ -496,24 +506,30 @@ async def run(action, domain, scopes, *, operation=None, api_index=0, port=None,
                     if token.scopes != required:
                         raise ValueError('Refreshed token scopes changed; no account request was sent')
                     def approve_account(method, url, approved_scopes):
-                        print('Account-bound MCP request:', json.dumps({'method': method, 'endpoint': url,
-                              'scopes': sorted(approved_scopes)}, ensure_ascii=True))
-                        return input('Send this account-bound request? Type SEND: ') == 'SEND'
+                        return method in ('POST', 'DELETE') and url == endpoint and approved_scopes == required
                     await mcp.attach_account(token, required_scopes=required, authorize_account=approve_account)
                     try:
                         await mcp.connect()
                         cursor = None
-                        while True:
+                        seen_cursors = set()
+                        selected = None
+                        for _ in range(10):
                             page = await mcp.list_tools(cursor=cursor)
-                            print('MCP tools:', json.dumps(page, ensure_ascii=True))
-                            cursor = page.get('next_cursor')
-                            if not cursor or input('List the next page? Type NEXT: ') != 'NEXT':
+                            selected = next((tool for tool in page['tools'] if tool['name'] == selected_tool), None)
+                            if selected:
                                 break
-                        name = input('Exact locally bound tool name (empty to stop): ')
-                        if name:
-                            arguments = json.loads(input('Tool arguments as a JSON object: '))
-                            result = await mcp.call_tool(name, arguments)
-                            print('MCP result:', json.dumps(result, ensure_ascii=True))
+                            cursor = page.get('next_cursor')
+                            if not cursor:
+                                break
+                            if cursor in seen_cursors:
+                                raise ValueError('MCP tool pagination repeated a cursor')
+                            seen_cursors.add(cursor)
+                        if selected is None:
+                            raise ValueError('Locally bound tool not found in the first 10 pages')
+                        print('Selected MCP tool:', json.dumps(selected, ensure_ascii=True))
+                        arguments = json.loads(input('Tool arguments as a JSON object: '))
+                        result = await mcp.call_tool(selected_tool, arguments)
+                        print('MCP result:', json.dumps(result, ensure_ascii=True))
                     finally:
                         try:
                             await mcp.close()

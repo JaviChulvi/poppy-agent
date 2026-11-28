@@ -180,7 +180,12 @@ def test_private_account_mcp_requires_binding_and_separate_approvals(monkeypatch
         def __init__(self, session, url, *, authorize_tool): self.authorize_tool = authorize_tool
         async def account_resource(self): return endpoint
         async def attach_account(self, token, *, required_scopes, authorize_account): self.approve = authorize_account
-        async def connect(self): assert self.approve('POST', endpoint, {'scope'}); events.append('connect')
+        async def connect(self):
+            assert self.approve('POST', endpoint, {'scope'})
+            assert not self.approve('GET', endpoint, {'scope'})
+            assert not self.approve('POST', endpoint + '/other', {'scope'})
+            assert not self.approve('POST', endpoint, {'other'})
+            events.append('connect')
         async def list_tools(self, *, cursor):
             assert self.approve('POST', endpoint, {'scope'})
             return {'tools': [{'name': 'read'}], 'next_cursor': None}
@@ -198,9 +203,15 @@ def test_private_account_mcp_requires_binding_and_separate_approvals(monkeypatch
     root, path = auth._state('example.com')
     token = Tokens('old', 'Bearer', 'refresh', frozenset({'scope'}), None, issuer='issuer', client_id='client', user_id='pairwise')
     auth._write(root, path, auth._pack(token, 'example.com'))
-    answers = iter(['READ', 'SEND', 'SEND', 'read', '{"id": 3}', 'SEND', 'SEND', 'SEND'])
+    answers = iter(['read', 'READ', '{"id": 3}', 'SEND'])
     monkeypatch.setattr('builtins.input', lambda _: next(answers))
     asyncio.run(auth.run('mcp-read', 'example.com', ['scope']))
     assert events == ['refresh', 'connect', ('call', 'read', {'id': 3}), 'close']
     assert auth._read(path)['refresh_token'] == 'rotated'
     assert 'Exact tool call:' in capsys.readouterr().out
+    monkeypatch.setenv('POPPY_MCP_READ_ONLY', '{}')
+    monkeypatch.setattr('builtins.input', lambda _: pytest.fail('no approval should be requested'))
+    events.clear()
+    asyncio.run(auth.run('mcp-read', 'example.com', ['scope']))
+    assert not events
+    assert 'no account token was refreshed' in capsys.readouterr().out
