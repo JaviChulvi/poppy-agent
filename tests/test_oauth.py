@@ -113,3 +113,83 @@ def test_reject_token_cross_issuer_and_preserve_scope(monkeypatch):
         await flow.http.aclose()
         await other.http.aclose()
     asyncio.run(run())
+
+
+def test_rate_limit_shared_across_flows_and_endpoints(monkeypatch):
+    from poppy_agent.oauth import Tokens
+    monkeypatch.setattr('poppy_agent._rate_limits', {})
+    calls = []
+    async def handler(request):
+        calls.append(request.url.path)
+        return httpx.Response(429, headers={'Retry-After': '60'}, content=b'')
+    first = setup(monkeypatch, handler)
+    second = setup(monkeypatch, handler)
+    token = Tokens('access', 'Bearer', 'refresh', frozenset({'read'}), None,
+                   issuer=first.company.identifier, client_id=first.client_id)
+    async def run():
+        with pytest.raises(OAuthError) as error:
+            await first.start(['read'])
+        assert error.value.code == 'retry_later' and 0 < error.value.retry_after <= 60
+        with pytest.raises(OAuthError) as error:
+            await second.refresh(token)
+        assert error.value.code == 'retry_later' and error.value.retry_after > 0
+        assert token.refresh_status == 'ready'
+        assert calls == ['/device']
+        await first.http.aclose()
+        await second.http.aclose()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('case', ['timeout', 'server_error', 'server_error_with_oauth_code', 'invalid_response', 'cancelled'])
+def test_refresh_uncertain_outcome_prevents_reuse(monkeypatch, case):
+    from poppy_agent.oauth import Tokens
+    requests = []
+    async def handler(request):
+        requests.append(request)
+        if case == 'timeout':
+            raise httpx.ReadTimeout('lost response', request=request)
+        if case == 'cancelled':
+            raise asyncio.CancelledError()
+        if case == 'server_error':
+            return httpx.Response(503, text='unavailable')
+        if case == 'server_error_with_oauth_code':
+            return httpx.Response(503, json={'error': 'invalid_grant'})
+        return httpx.Response(200, json={'access_token': 'a'})
+    flow = setup(monkeypatch, handler)
+    token = Tokens('access', 'Bearer', 'refresh', frozenset({'read'}), None,
+                   issuer=flow.company.identifier, client_id=flow.client_id)
+    async def run():
+        with pytest.raises(asyncio.CancelledError if case == 'cancelled' else OAuthError) as error:
+            await flow.refresh(token)
+        if case != 'cancelled':
+            assert error.value.code == 'refresh_outcome_unknown'
+        assert token.refresh_status == 'unknown'
+        with pytest.raises(OAuthError, match='refresh_outcome_unknown'):
+            await flow.refresh(token)
+        assert len(requests) == 1
+        await flow.http.aclose()
+    asyncio.run(run())
+
+
+def test_refresh_rotation_blocks_old_token_and_definite_rejection_allows_retry(monkeypatch):
+    from poppy_agent.oauth import Tokens
+    calls = []
+    async def handler(request):
+        calls.append(request)
+        if len(calls) == 1:
+            return httpx.Response(400, json={'error': 'invalid_scope'})
+        return httpx.Response(200, json={'access_token': 'new', 'refresh_token': 'rotated', 'token_type': 'Bearer'})
+    flow = setup(monkeypatch, handler)
+    token = Tokens('access', 'Bearer', 'refresh', frozenset({'read'}), None,
+                   issuer=flow.company.identifier, client_id=flow.client_id)
+    async def run():
+        with pytest.raises(OAuthError, match='invalid_scope'):
+            await flow.refresh(token)
+        assert token.refresh_status == 'ready'
+        new = await flow.refresh(token)
+        assert token.refresh_status == 'replaced' and new.refresh_status == 'ready'
+        with pytest.raises(OAuthError, match='refresh_token_replaced'):
+            await flow.refresh(token)
+        assert len(calls) == 2
+        await flow.http.aclose()
+    asyncio.run(run())

@@ -10,7 +10,7 @@ from urllib.parse import urlsplit, urlunsplit
 import httpx
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 
-from . import _assert_safe_url, _authorize_url, _safe_client, discover_async
+from . import _assert_safe_url, _authorize_url, _rate_limited, _retry_delay, _safe_client
 from .conversation import _b64, _jwt
 
 _DEVICE_GRANT = 'urn:ietf:params:oauth:grant-type:device_code'
@@ -20,9 +20,10 @@ _SCOPE = re.compile(r'^[\x21\x23-\x5b\x5d-\x7e]+$')
 
 class OAuthError(Exception):
     """A sanitized authorization error. The code never contains server text."""
-    def __init__(self, code):
+    def __init__(self, code, *, retry_after=None):
         super().__init__(code)
         self.code = code
+        self.retry_after = retry_after
 
 
 def _scopes(value):
@@ -43,11 +44,15 @@ def _url(value):
 
 class Tokens:
     """Credentials for one user. Persist securely together with the DPoP key."""
-    def __init__(self, access_token, token_type, refresh_token, scopes, dpop_key, expires_in=None, grant_scopes=None, issuer=None, client_id=None):
+    def __init__(self, access_token, token_type, refresh_token, scopes, dpop_key, expires_in=None, grant_scopes=None, issuer=None, client_id=None, refresh_status="ready"):
         self.access_token, self.token_type, self.refresh_token = access_token, token_type, refresh_token
         self.scopes, self.dpop_key, self.expires_in = scopes, dpop_key, expires_in
         self.grant_scopes = grant_scopes if grant_scopes is not None else scopes
         self.issuer, self.client_id = issuer, client_id
+        if refresh_status not in ("ready", "unknown", "replaced"):
+            raise ValueError("Invalid refresh status")
+        self.refresh_status = refresh_status
+        self._refresh_lock = asyncio.Lock()
 
     def dpop(self, method, url, nonce=None):
         if self.dpop_key is None:
@@ -105,12 +110,19 @@ class DeviceSignIn:
         if self.authorize_destination is not None:
             await _authorize_url(endpoint, self.authorize_destination)
         for attempt in range(2):
+            remaining = _rate_limited("oauth:" + self.company.identifier)
+            if remaining is None or remaining > 0:
+                raise OAuthError("retry_later", retry_after=remaining)
             headers = {'Accept-Encoding': 'identity'}
             if dpop_key:
                 headers['DPoP'] = _proof(dpop_key, 'POST', endpoint, self._nonce)
             form = {**data, 'client_id': self.client_id, 'client_assertion_type': _ASSERTION, 'client_assertion': self._assertion()}
             try:
                 async with self.http.stream('POST', endpoint, data=form, headers=headers, follow_redirects=False, timeout=20) as response:
+                    if response.status_code == 429:
+                        delay = _retry_delay(response.headers.get('retry-after', ''))
+                        remaining = _rate_limited('oauth:' + self.company.identifier, delay) if delay is not None else None
+                        raise OAuthError('retry_later', retry_after=remaining)
                     if response.headers.get('content-encoding', 'identity').lower() != 'identity':
                         raise OAuthError('invalid_response')
                     async def read_body():
@@ -134,7 +146,7 @@ class DeviceSignIn:
             if status == 400 and parsed.get('error') == 'use_dpop_nonce' and nonce and dpop_key and attempt == 0:
                 continue
             if status < 200 or status >= 300:
-                code = parsed.get('error')
+                code = parsed.get('error') if 400 <= status < 500 else None
                 allowed = {'authorization_pending', 'slow_down', 'access_denied', 'expired_token', 'invalid_grant', 'invalid_scope', 'invalid_client', 'unauthorized_client', 'invalid_target', 'use_dpop_nonce'}
                 raise OAuthError(code if isinstance(code, str) and code in allowed else 'request_failed')
             return parsed
@@ -217,8 +229,20 @@ class DeviceSignIn:
         if resource is not None:
             _url(resource)
             form['resource'] = resource
-        data = await self._post(self.metadata['token_endpoint'], form, dpop_key=tokens.dpop_key)
-        return self._tokens(data, requested, tokens.refresh_token, tokens.dpop_key, tokens.grant_scopes)
+        async with tokens._refresh_lock:
+            if tokens.refresh_status != 'ready':
+                raise OAuthError('refresh_outcome_unknown' if tokens.refresh_status == 'unknown' else 'refresh_token_replaced')
+            tokens.refresh_status = 'unknown'
+            try:
+                data = await self._post(self.metadata['token_endpoint'], form, dpop_key=tokens.dpop_key)
+                refreshed = self._tokens(data, requested, tokens.refresh_token, tokens.dpop_key, tokens.grant_scopes)
+            except OAuthError as exc:
+                if exc.code in {'retry_later', 'invalid_grant', 'invalid_scope', 'invalid_client', 'unauthorized_client', 'invalid_target', 'use_dpop_nonce'}:
+                    tokens.refresh_status = 'ready'
+                    raise
+                raise OAuthError('refresh_outcome_unknown') from None
+            tokens.refresh_status = 'replaced' if refreshed.refresh_token != tokens.refresh_token else 'ready'
+            return refreshed
 
     def _check_tokens(self, tokens):
         if not isinstance(tokens, Tokens) or tokens.issuer != self.company.identifier or tokens.client_id != self.client_id:
