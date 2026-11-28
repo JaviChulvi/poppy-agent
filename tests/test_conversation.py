@@ -927,3 +927,73 @@ def test_direct_start_unknown_retries_only_identical_user_request(monkeypatch):
             await c.start_direct('parent', user_requested_event_id='evt', request_id='start', wait=0)
     asyncio.run(exercise())
     assert requests[0] == requests[1]
+
+
+@pytest.mark.parametrize('kind', ['send', 'direct', 'handoff', 'cancel'])
+@pytest.mark.parametrize('rejection', [False, True])
+def test_replay_rejection_resolves_only_definitive_mutation(monkeypatch, kind, rejection):
+    from poppy_agent.conversation import OutcomeUnknown, HandoffOutcomeUnknown, ProtocolError
+    requests = []
+    async def handler(request):
+        requests.append((str(request.url), request.content))
+        if kind != 'direct' and len(requests) == 1:
+            return httpx.Response(201, json=_page(cursor='original'))
+        attempt = len(requests) - (kind != 'direct')
+        if attempt == 1:
+            raise httpx.ReadTimeout('lost', request=request)
+        if attempt == 2:
+            return httpx.Response(409 if rejection else 503, json={'error': 'direct_conversation_open' if rejection else 'unavailable'})
+        return httpx.Response(201 if kind == 'direct' else 202, json=_page('cnv', 'next'))
+    _install_company(monkeypatch, handler)
+    async def exercise():
+        async with _conversation(ec.generate_private_key(ec.SECP256R1())) as c:
+            if kind != 'direct':
+                await c.send('start', wait=0, message_id='initial')
+            async def mutation():
+                if kind == 'direct':
+                    return await c.start_direct('parent', user_requested_event_id='evt', wait=0, request_id='same')
+                if kind == 'send':
+                    return await c.send('exact', wait=0, message_id='same')
+                return await (c.request_handoff(request_id='same') if kind == 'handoff' else c.cancel_handoff(request_id='same'))
+            unknown = HandoffOutcomeUnknown if kind in ('handoff', 'cancel') else OutcomeUnknown
+            with pytest.raises(unknown):
+                await mutation()
+            with pytest.raises(ProtocolError if rejection else unknown):
+                await mutation()
+            assert (c.uncertain_handoff is not None if kind in ('handoff', 'cancel') else c.uncertain_message_id is not None) is not rejection
+            if rejection:
+                await c.send('next', wait=0, message_id='next')
+            else:
+                with pytest.raises(unknown):
+                    await c.send('different', wait=0, message_id='different')
+    asyncio.run(exercise())
+    offset = kind != 'direct'
+    assert requests[offset] == requests[offset + 1]
+
+
+@pytest.mark.parametrize('kind', ['send', 'handoff'])
+def test_replay_invalid_session_does_not_resolve_prior_uncertainty(monkeypatch, kind):
+    from poppy_agent.conversation import OutcomeUnknown, HandoffOutcomeUnknown, ProtocolError
+    calls = []
+    async def handler(request):
+        calls.append(request.content)
+        if len(calls) == 1:
+            return httpx.Response(201, json=_page())
+        if len(calls) == 2:
+            raise httpx.ReadTimeout('lost', request=request)
+        return httpx.Response(400, json={'error': 'invalid_session'})
+    _install_company(monkeypatch, handler)
+    async def exercise():
+        async with _conversation(ec.generate_private_key(ec.SECP256R1())) as c:
+            await c.send('start', wait=0)
+            async def mutation():
+                return await (c.send('text', wait=0, message_id='fixed') if kind == 'send' else c.request_handoff(request_id='fixed'))
+            unknown = OutcomeUnknown if kind == 'send' else HandoffOutcomeUnknown
+            with pytest.raises(unknown):
+                await mutation()
+            with pytest.raises(ProtocolError):
+                await mutation()
+            with pytest.raises(unknown):
+                await c.send('different', wait=0)
+    asyncio.run(exercise())
+    assert calls[1] == calls[2]

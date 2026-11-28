@@ -404,6 +404,9 @@ class SignedOutConversation:
                 if isinstance(exc, RetryLater):
                     raise
                 if isinstance(exc, ProtocolError) and (exc.status_code, exc.code) in _POST_REJECTIONS:
+                    if exc.code in ("conversation_closed", "direct_conversation_open", "request_id_conflict"):
+                        self.uncertain_message_id = self.uncertain_text = self.uncertain_cursor = self.uncertain_wait = None
+                        self.uncertain_send_kind = None
                     raise
                 self.uncertain_message_id, self.uncertain_text = message_id, text
                 self.uncertain_cursor, self.uncertain_wait = request_cursor, wait
@@ -447,7 +450,11 @@ class SignedOutConversation:
             try:
                 response = await self._request("POST", path, params={}, body={"id": request_id})
             except BaseException as exc:
-                if isinstance(exc, RetryLater) or (isinstance(exc, ProtocolError) and (exc.status_code, exc.code) in _POST_REJECTIONS):
+                if isinstance(exc, RetryLater):
+                    raise
+                if isinstance(exc, ProtocolError) and (exc.status_code, exc.code) in _POST_REJECTIONS:
+                    if exc.code in ("conversation_closed", "direct_conversation_open", "request_id_conflict"):
+                        self.uncertain_handoff = None
                     raise
                 self.uncertain_handoff = (action, request_id)
                 if isinstance(exc, asyncio.CancelledError):
