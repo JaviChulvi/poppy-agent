@@ -171,3 +171,24 @@ def test_legacy_open_without_digest_cannot_retry(env):
     env.receipt.data['direct'] = {'status': 'opening', 'intent': {'operation': 'open', 'id': 'old'}}
     with pytest.raises(console.DirectConsoleError, match='cannot be reconstructed'): env.invoke('open')
     assert not env.changes['calls']
+
+
+@pytest.mark.parametrize('condition', ['closed', 'expired'])
+def test_retry_open_after_parent_closed_or_expired(env, condition):
+    env.changes['fail'] = True
+    with pytest.raises(TimeoutError): env.invoke('open')
+    original = env.changes['calls'][0]
+    if condition == 'closed': env.receipt.data['closed_observed'] = True
+    else: env.receipt.expired = True
+    env.changes['fail'] = False
+    env.invoke('open')
+    assert env.changes['calls'][-1] == original
+    assert env.receipt.data['direct']['status'] == 'open'
+
+
+@pytest.mark.parametrize('condition', ['closed', 'expired'])
+def test_fresh_open_after_parent_closed_or_expired_is_blocked(env, condition):
+    if condition == 'closed': env.receipt.data['closed_observed'] = True
+    else: env.receipt.expired = True
+    with pytest.raises(console.DirectConsoleError): env.invoke('open')
+    assert env.changes['calls'] == []

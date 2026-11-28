@@ -28,9 +28,9 @@ async def run_account_direct(domain, operation, receipt, root, path, lock_fd):
     if not grant:
         raise DirectConsoleError('A previously bound account conversation is required.')
     state = copy.deepcopy(data.get('direct'))
-    if data.get('closed_observed') and operation in ('open', 'send'):
-        raise DirectConsoleError('The parent conversation is closed; only child read or close is available.')
     retry_open = operation == 'open' and state and state.get('status') == 'opening'
+    if data.get('closed_observed') and (operation == 'send' or (operation == 'open' and not retry_open)):
+        raise DirectConsoleError('The parent conversation is closed; only child read or close is available.')
     if operation == 'open':
         if receipt.expired and not retry_open:
             raise DirectConsoleError('The parent continuation has expired.')
