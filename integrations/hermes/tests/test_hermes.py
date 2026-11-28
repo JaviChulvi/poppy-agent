@@ -583,3 +583,37 @@ def test_api_host_surfaces_coverage_before_dispatch_and_bounds_response(monkeypa
     assert result['success'] and result['truncated'] and len(result['data']['results']) == 4
     assert host.call('discard', session=prepared['session'])['success']
     assert seen[-1] == 'discard'
+
+
+def test_api_host_explicitly_proceeds_after_unavailable_coverage(monkeypatch):
+    from poppy_agent.conversation import ProtocolError
+    from poppy_hermes import api as module
+    class Session:
+        def __init__(self, *args, **kwargs): self.allowed = False
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): pass
+        async def task_coverage(self): raise ProtocolError('unavailable', code='coverage_unavailable')
+        def continue_without_task_coverage(self): self.allowed = True
+    class API:
+        @classmethod
+        async def load(cls, session, **kwargs):
+            result = cls()
+            result.session = session
+            return result
+        def operations(self): return [{'operation_id': 'browse'}]
+        async def get(self, *args, **kwargs):
+            if not self.session.allowed: raise ProtocolError('coverage required', code='coverage_required')
+            from types import SimpleNamespace
+            return SimpleNamespace(status_code=200, data={'ok': True})
+    for key in ('POPPY_CLIENT_ID', 'POPPY_KEY_PATH', 'POPPY_KEY_ID', 'POPPY_USER_ID', 'POPPY_SINGLE_USER'):
+        monkeypatch.setenv(key, '1')
+    monkeypatch.setattr(module, '_identity', lambda domain: ('id', None, 'user', None))
+    monkeypatch.setattr(module, 'SignedOutSession', Session)
+    monkeypatch.setattr(module, 'ReadOnlyAPI', API)
+    host = module.APIHost()
+    prepared = host.call('prepare', domain='example.com')
+    assert prepared['coverage_state'] == 'unavailable'
+    handle = prepared['session']
+    assert host.call('get', session=handle, operation_id='browse')['error'] == 'coverage_required'
+    assert host.call('proceed_without_coverage', session=handle)['coverage_state'] == 'unavailable'
+    assert host.call('get', session=handle, operation_id='browse')['success']

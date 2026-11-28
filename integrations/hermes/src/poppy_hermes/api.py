@@ -45,9 +45,15 @@ class APIHost:
                     client_id, signer, pairwise, authorize = _identity(domain)
                     current = SignedOutSession(domain, client_id=client_id, pairwise_user_id=pairwise, signer=signer, authorize_destination=authorize)
                     await current.__aenter__()
-                    coverage = await current.task_coverage()
+                    try:
+                        coverage = await current.task_coverage()
+                        coverage_state = "available" if coverage is not None else "not_advertised"
+                    except ProtocolError as exc:
+                        if exc.code != "coverage_unavailable":
+                            raise
+                        coverage, coverage_state = None, "unavailable"
                     api = await ReadOnlyAPI.load(current, authorize_destination=authorize)
-                    payload = {"success": True, "task_coverage": coverage, "operations": api.operations()}
+                    payload = {"success": True, "task_coverage": coverage, "coverage_state": coverage_state, "operations": api.operations()}
                     if len(json.dumps(payload, ensure_ascii=True)) > 30000:
                         await current.__aexit__(None, None, None)
                         return {"success": False, "error": "catalog_too_large"}
@@ -58,6 +64,9 @@ class APIHost:
                 if session not in self.sessions:
                     return {"success": False, "error": "unknown_session"}
                 current, api, authorize = self.sessions[session]
+                if action == "proceed_without_coverage":
+                    current.continue_without_task_coverage()
+                    return {"success": True, "coverage_state": "unavailable", "message": "Continuing without task coverage; company exclusions are unknown."}
                 if action == "discard":
                     del self.sessions[session]
                     await current.__aexit__(None, None, None)
