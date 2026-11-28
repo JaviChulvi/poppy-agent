@@ -5,7 +5,7 @@ import httpx
 from urllib.parse import quote, urljoin, urlsplit
 
 from . import _authorize_url, _fetch, _safe_client
-from .oauth import Tokens
+from .oauth import Tokens, OAuthError, _resource_for_server
 
 
 class OpenAPIError(ValueError):
@@ -159,17 +159,10 @@ class ReadOnlyAPI:
         return await self._resource_for_server(server)
 
     async def _resource_for_server(self, server):
-        parts = urlsplit(server)
-        metadata_url = f'{parts.scheme}://{parts.netloc}/.well-known/oauth-protected-resource' + parts.path
-        async with _safe_client() as client:
-            metadata, _ = await _fetch(client, metadata_url, None, optional=True)
-        if metadata is not None and metadata.get('resource') == server:
-            issuers = metadata.get('authorization_servers', [])
-            if not isinstance(issuers, list) or (issuers and self.session.company.identifier not in issuers):
-                raise OpenAPIError('Resource issuer is not the company issuer')
-            if server != 'https://' + self.session.company_host:
-                return server
-        return None
+        try:
+            return await _resource_for_server(server, self.session.company_host, self.session.company.identifier)
+        except OAuthError as exc:
+            raise OpenAPIError('Resource issuer is not the company issuer') from exc
 
     async def _get(self, operation_id, parameters=None, *, authorize_destination=None, tokens=None, authorize_account=None):
         operation = self._operations().get(operation_id)

@@ -11,7 +11,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import httpx
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 
-from . import _assert_safe_url, _authorize_url, _rate_limited, _retry_delay, _safe_client
+from . import _assert_safe_url, _authorize_url, _fetch, _rate_limited, _retry_delay, _safe_client
 from .conversation import _b64, _jwt
 
 _DEVICE_GRANT = 'urn:ietf:params:oauth:grant-type:device_code'
@@ -41,6 +41,20 @@ def _url(value):
         return p
     except (TypeError, ValueError):
         raise OAuthError('invalid_metadata') from None
+
+
+async def _resource_for_server(server, company_host, identifier):
+    parts = urlsplit(server)
+    metadata_url = f'{parts.scheme}://{parts.netloc}/.well-known/oauth-protected-resource' + parts.path
+    async with _safe_client() as client:
+        metadata, _ = await _fetch(client, metadata_url, None, optional=True)
+    if metadata is not None and metadata.get('resource') == server:
+        issuers = metadata.get('authorization_servers', [])
+        if not isinstance(issuers, list) or (issuers and identifier not in issuers):
+            raise OAuthError('resource_issuer_mismatch')
+        if server != 'https://' + company_host:
+            return server
+    return None
 
 
 class Tokens:
