@@ -41,6 +41,7 @@ class SignedOutSession:
             raise ValueError('Pairwise user ID is required')
         self.sid = secrets.token_urlsafe(24)
         self._coverage_sid = None
+        self._coverage_unavailable_sid = None
         self.selected_version = self.company.protocol_version
         self.delegation = self.signer.delegate(self.client_id)
         self.http = _safe_client()
@@ -65,7 +66,13 @@ class SignedOutSession:
         async with self._lock:
             if not coverage and self._coverage_sid != self.sid:
                 raise ProtocolError('Task coverage must be checked for this session', code='coverage_required')
-            return await self._request_locked(method, url, authorize_url, recover)
+            try:
+                return await self._request_locked(method, url, authorize_url, recover)
+            except ProtocolError as exc:
+                if coverage and exc.code == 'request_unavailable':
+                    self._coverage_unavailable_sid = self.sid
+                    raise ProtocolError('Task coverage unavailable', code='coverage_unavailable') from exc
+                raise
 
     async def _request_locked(self, method, url, authorize_url, recover):
         await _assert_safe_url(url)
@@ -85,9 +92,12 @@ class SignedOutSession:
         headers = {'Accept-Encoding': 'identity', 'Poppy-Version': '1.0',
                    'Poppy-Session': self.delegation.session(self.client_id, self.company.identifier,
                                                             self.sid, self.user_id, method, url)}
+        response_started = False
         async def fetch():
+            nonlocal response_started
             async with self.http.stream(method, url, headers=headers,
                                         follow_redirects=False, timeout=20) as response:
+                response_started = True
                 if response.status_code == 429:
                     delay = _retry_delay(response.headers.get('retry-after', ''))
                     delay = 60 if delay is None else delay
@@ -110,11 +120,12 @@ class SignedOutSession:
         try:
             result = await asyncio.wait_for(fetch(), timeout=20)
         except (httpx.HTTPError, asyncio.TimeoutError) as exc:
-            raise ProtocolError('Company request failed') from exc
+            raise ProtocolError('Company request failed', code='protocol_error' if response_started else 'request_unavailable') from exc
         error = result.data.get('error') if result.status_code == 400 and isinstance(result.data, dict) else None
         if error not in ('session_ended', 'version_unsupported'):
             return result
         self._coverage_sid = None
+        self._coverage_unavailable_sid = None
         if not recover:
             raise ProtocolError('Company rejected retry', status_code=400, code=error)
         if error == 'version_unsupported':
@@ -133,8 +144,16 @@ class SignedOutSession:
         self._coverage_sid = None
         raise ProtocolError('Session changed; check task coverage again', status_code=400, code='coverage_required')
 
+    def continue_without_task_coverage(self):
+        """Explicitly continue after no tasks response, for this Session only."""
+        if self._coverage_unavailable_sid != self.sid or self._coverage_sid == self.sid:
+            raise ValueError('Task coverage was not unavailable for this session')
+        self._coverage_sid = self.sid
+        self._coverage_unavailable_sid = None
+
     async def task_coverage(self):
         """Fetch untrusted coverage for this session only; None means not advertised."""
+        self._coverage_unavailable_sid = None
         tasks = self.company.document.get('tasks')
         if tasks is None:
             self._coverage_sid = self.sid
