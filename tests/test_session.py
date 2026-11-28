@@ -237,3 +237,29 @@ async def test_cannot_bypass_malformed_rate_limited_or_fetched_coverage(setup, m
         assert (await s.task_coverage())['excluded_tasks'][0]['task'] == 'Do not do this'
         with pytest.raises(ValueError):
             s.continue_without_task_coverage()
+
+
+@run_async
+async def test_lookup_failure_and_non_public_coverage_are_distinct(setup, monkeypatch):
+    import socket
+    import poppy_agent
+
+    monkeypatch.setattr(module, '_assert_safe_url', poppy_agent._assert_safe_url)
+    loop = asyncio.get_running_loop()
+    async def lookup_failed(*args, **kwargs):
+        raise socket.gaierror(socket.EAI_AGAIN, 'temporarily unavailable')
+    async def private_address(*args, **kwargs):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 0, '', ('127.0.0.1', 443))]
+    async with session() as s:
+        monkeypatch.setattr(loop, 'getaddrinfo', lookup_failed)
+        with pytest.raises(ProtocolError) as exc:
+            await s.task_coverage()
+        assert exc.value.code == 'coverage_unavailable'
+        s.continue_without_task_coverage()
+    async with session() as s:
+        monkeypatch.setattr(loop, 'getaddrinfo', private_address)
+        with pytest.raises(poppy_agent.DiscoveryError) as exc:
+            await s.task_coverage()
+        assert exc.value.code == 'unsafe_address'
+        with pytest.raises(ValueError):
+            s.continue_without_task_coverage()
