@@ -224,7 +224,7 @@ async def _fetch_response(client, url, *, redirects, optional):
         remaining = _rate_limited(url)
         if remaining is None or remaining > 0:
             raise DiscoveryError("http_error", "Metadata request failed", status_code=429, retry_after=remaining, rate_limit_url=url)
-        async with client.stream("GET", url, headers={"Accept-Encoding": "identity"}) as response:
+        async with client.stream("GET", url, headers={"Accept-Encoding": "identity", "Cache-Control": "no-cache"}) as response:
             if response.status_code == 429:
                 delay = _retry_delay(response.headers.get('retry-after', ''))
                 remaining = _rate_limited(url, delay) if delay is not None else None

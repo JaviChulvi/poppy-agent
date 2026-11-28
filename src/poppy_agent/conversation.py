@@ -48,6 +48,10 @@ def _jwt(header, claims, key):
     return data.decode() + "." + _b64(signature)
 
 
+class UnsupportedConversation(ValueError):
+    """The company does not advertise a supported signed-out conversation."""
+
+
 class Signer:
     """Create short-lived per-user delegated Session signatures from an identity key."""
     def __init__(self, key, key_id):
@@ -141,31 +145,14 @@ class SignedOutConversation:
 
     async def __aenter__(self):
         # Discovery and transport are shared with the public discovery entry point.
-        from . import discover_async, _safe_client, _authorize_url
+        from . import discover_async, _safe_client
         company = await discover_async(self.domain)
-        document = company.document
         self.http = _safe_client()
         try:
-            company_host = document["organization"]["domain"].lower().rstrip(".")
-            if company_host != self.domain.lower().rstrip("."):
-                if self.authorize_destination is None:
-                    raise ValueError("Company discovery redirected to a different domain")
-                await _authorize_url(company.source_url, self.authorize_destination)
-            protocol = next((p for p in document.get("agent", {}).get("protocols", []) if p.get("type") == "poppy"), None)
-            if not protocol or protocol.get("access") == "signed_in":
-                raise ValueError("Company does not advertise a signed-out Poppy conversation")
-            self.endpoint = protocol["endpoint"]
-            target = urlsplit(self.endpoint)
-            if target.scheme != "https" or not target.hostname or target.port not in (None, 443) or target.username or target.password or target.query or target.fragment:
-                raise ValueError("Conversation endpoint is not on the company domain")
-            if target.hostname != company_host:
-                if self.authorize_destination is None:
-                    raise ValueError("Conversation endpoint is not on the company domain")
-                await _authorize_url(self.endpoint, self.authorize_destination)
+            await self._select_company(company)
             self.issuer = company.identifier
-            if not company.protocol_version.startswith("1."):
-                raise ValueError("Signed-out conversations require Poppy 1.x")
             self.version = "1.0"
+            self.selected_version = company.protocol_version
             self.user_id = await self.pairwise_user_id(self.issuer) if callable(self.pairwise_user_id) else self.pairwise_user_id
             if not isinstance(self.user_id, str) or not self.user_id:
                 raise ValueError("Pairwise user ID is required")
@@ -176,6 +163,29 @@ class SignedOutConversation:
             await self.http.aclose()
             raise
 
+    async def _select_company(self, company):
+        from . import _authorize_url
+        document = company.document
+        company_host = document["organization"]["domain"].lower().rstrip(".")
+        if company_host != self.domain.lower().rstrip("."):
+            if self.authorize_destination is None:
+                raise ValueError("Company discovery redirected to a different domain")
+            await _authorize_url(company.source_url, self.authorize_destination)
+        protocol = next((p for p in document.get("agent", {}).get("protocols", []) if p.get("type") == "poppy"), None)
+        if not protocol or protocol.get("access") == "signed_in":
+            raise UnsupportedConversation("Company does not advertise a signed-out Poppy conversation")
+        endpoint = protocol["endpoint"]
+        target = urlsplit(endpoint)
+        if target.scheme != "https" or not target.hostname or target.port not in (None, 443) or target.username or target.password or target.query or target.fragment:
+            raise ValueError("Conversation endpoint is not on the company domain")
+        if target.hostname != company_host:
+            if self.authorize_destination is None:
+                raise ValueError("Conversation endpoint is not on the company domain")
+            await _authorize_url(endpoint, self.authorize_destination)
+        if not company.protocol_version.startswith("1."):
+            raise UnsupportedConversation("Signed-out conversations require Poppy 1.x")
+        self.endpoint = endpoint
+
     async def __aexit__(self, *_):
         await self.http.aclose()
 
@@ -183,7 +193,20 @@ class SignedOutConversation:
         try:
             return await self._request_once(method, path, params=params, body=body)
         except ProtocolError as exc:
-            if (exc.status_code, exc.code) != (400, "session_ended"):
+            if (exc.status_code, exc.code) == (400, "version_unsupported"):
+                from . import discover_async
+                try:
+                    company = await discover_async(self.domain)
+                    if company.protocol_version != self.selected_version and company.identifier == self.issuer:
+                        await self._select_company(company)
+                    else:
+                        raise exc
+                except Exception as error:
+                    if error is exc:
+                        raise
+                    raise exc from error
+                self.selected_version = company.protocol_version
+            elif (exc.status_code, exc.code) != (400, "session_ended"):
                 raise
         self.sid = secrets.token_urlsafe(24)
         return await self._request_once(method, path, params=params, body=body)

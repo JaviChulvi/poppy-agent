@@ -611,3 +611,16 @@ def test_transport_keeps_slow_viable_address_and_cleans_up(monkeypatch):
             await task
         assert stream.closed
     asyncio.run(run())
+
+
+def test_discovery_revalidates_cached_metadata(monkeypatch):
+    seen = []
+    def handler(request):
+        seen.append(request.headers.get("cache-control"))
+        if request.url.path.endswith("oauth-protected-resource"):
+            return httpx.Response(404)
+        return httpx.Response(200, json={"protocol_version": "1.0",
+            "organization": {"name": "Example", "domain": "example.com"}, "web": {}})
+    monkeypatch.setattr("poppy_agent._safe_client", client_for(handler))
+    discover("example.com")
+    assert seen == ["no-cache", "no-cache"]
