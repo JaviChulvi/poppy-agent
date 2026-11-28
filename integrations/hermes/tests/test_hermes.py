@@ -29,6 +29,7 @@ def test_installed_hermes_requires_sdk_with_catalog():
                       if Requirement(item).name == "poppy-agent")
     assert "0.1.11" not in dependency.specifier
     assert "0.1.12" not in dependency.specifier
+    assert "0.1.13" not in dependency.specifier
     assert version("poppy-agent") in dependency.specifier
 
 
@@ -167,6 +168,81 @@ def test_hermes_fails_closed_without_single_user(monkeypatch):
     assert host.call("start", domain="company.example", text="hello")["error"] == "identity_not_configured"
     host.loop.call_soon_threadsafe(host.loop.stop)
     host.thread.join()
+
+
+def test_api_reads_skill_only_from_prepared_session_and_redacts_failures(monkeypatch):
+    import poppy_hermes as module
+    import poppy_hermes.api as api
+    from poppy_agent.conversation import ProtocolError, RetryLater
+    host = api.APIHost()
+    calls = []
+    class Session:
+        async def read_skill(self, name):
+            calls.append(name)
+            if name == 'bad':
+                raise ProtocolError('https://secret.example/token')
+            if name == 'limited':
+                raise RetryLater(30)
+            return '🦊' * (3000 if name == 'large' else 2000)
+        async def __aexit__(self, *args): pass
+    host.sessions['prepared'] = (Session(), object(), None)
+    monkeypatch.setattr(api, '_host', host)
+    class Context:
+        def __init__(self): self.tools = {}
+        def register_tool(self, **kwargs): self.tools[kwargs['name']] = kwargs
+    ctx = Context()
+    module.register(ctx)
+    tool = ctx.tools['poppy_api']
+    try:
+        assert 'read_skill' in tool['schema']['parameters']['properties']['action']['enum']
+        assert calls == []
+        handler = tool['handler']
+        assert json.loads(handler({'action': 'read_skill', 'session': 'missing', 'skill_name': 'guide'}))['error'] == 'unknown_session'
+        assert json.loads(handler({'action': 'read_skill', 'session': 'prepared'}))['error'] == 'invalid_input'
+        encoded = handler({'action': 'read_skill', 'session': 'prepared', 'skill_name': 'guide'})
+        result = json.loads(encoded)
+        assert result['success'] and result['company_guidance'] == '🦊' * 2000
+        assert len(encoded) < 30000 and 'does not authorize' in result['message']
+        oversized = json.loads(handler({'action': 'read_skill', 'session': 'prepared', 'skill_name': 'large'}))
+        assert oversized['error'] == 'skill_response_too_large' and 'company_guidance' not in oversized
+        failed = handler({'action': 'read_skill', 'session': 'prepared', 'skill_name': 'bad'})
+        assert json.loads(failed)['error'] == 'skill_read_failed' and 'secret' not in failed
+        limited = json.loads(handler({'action': 'read_skill', 'session': 'prepared', 'skill_name': 'limited'}))
+        assert limited['error'] == 'retry_later' and limited['retry_after'] == 30
+        assert calls == ['guide', 'large', 'bad', 'limited']
+        assert json.loads(handler({'action': 'discard', 'session': 'prepared'}))['success']
+        assert json.loads(handler({'action': 'read_skill', 'session': 'prepared', 'skill_name': 'guide'}))['error'] == 'unknown_session'
+    finally:
+        host.loop.call_soon_threadsafe(host.loop.stop)
+
+
+def test_prepare_skills_does_not_load_openapi(monkeypatch):
+    import poppy_hermes.api as api
+    calls = []
+    monkeypatch.setattr(api, 'identity_configured', lambda: True)
+    monkeypatch.setattr(api, '_identity', lambda *args, **kwargs: ('client', 'signer', 'pairwise', None))
+    class Session:
+        def __init__(self, *args, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): pass
+        async def task_coverage(self): return {'skill_index': {'skills': [{'name': 'guide'}]}}
+        async def read_skill(self, name):
+            calls.append(name)
+            return 'Company guidance'
+    monkeypatch.setattr(api, 'SignedOutSession', Session)
+    async def no_openapi(*args, **kwargs):
+        raise AssertionError('OpenAPI must not be fetched')
+    monkeypatch.setattr(api.ReadOnlyAPI, 'load', no_openapi)
+    host = api.APIHost()
+    try:
+        prepared = host.call('prepare_skills', domain='example.com')
+        assert prepared['success'] and calls == [] and 'operations' not in prepared
+        session = prepared['session']
+        assert host.call('get', session=session, operation_id='read')['error'] == 'api_not_prepared'
+        assert host.call('read_skill', session=session, skill_name='guide')['company_guidance'] == 'Company guidance'
+        assert calls == ['guide']
+    finally:
+        host.loop.call_soon_threadsafe(host.loop.stop)
 
 
 def test_missing_identity_guidance_across_tools(monkeypatch):

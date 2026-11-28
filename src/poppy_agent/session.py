@@ -1,11 +1,12 @@
 """Signed-out sessions for explicitly authorized read-only requests."""
 import asyncio
+import hashlib
 import json
 import re
 import secrets
 import time
 from dataclasses import dataclass
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 
@@ -93,12 +94,16 @@ class SignedOutSession:
         self.sid = secrets.token_urlsafe(24)
         self._coverage_sid = None
         self._coverage_unavailable_sid = None
+        self._skill_index = None
+        self._skill_generation = 0
         self.selected_version = self.company.protocol_version
         self.delegation = self.signer.delegate(self.client_id)
         self.http = _safe_client()
         return self
 
     async def __aexit__(self, *_):
+        self._skill_index = None
+        self._skill_generation += 1
         await self.http.aclose()
 
     async def request(self, method, url, *, params=None, authorize_url=None):
@@ -286,6 +291,7 @@ class SignedOutSession:
             return result
         self._coverage_sid = None
         self._coverage_unavailable_sid = None
+        self._skill_index = None
         if not recover:
             raise ProtocolError('Company rejected retry', status_code=400, code=error)
         if error == 'version_unsupported':
@@ -313,6 +319,9 @@ class SignedOutSession:
 
     async def task_coverage(self):
         """Fetch untrusted coverage for this session only; None means not advertised."""
+        self._skill_index = None
+        self._skill_generation += 1
+        generation = self._skill_generation
         self._coverage_unavailable_sid = None
         tasks = self.company.document.get('tasks')
         if tasks is None:
@@ -337,6 +346,74 @@ class SignedOutSession:
             result = await self._request('GET', endpoint, authorize_url=lambda url: url == endpoint, coverage=True, recover=False)
         if result.status_code != 200 or not isinstance(result.data, dict):
             raise ProtocolError('Task coverage request failed', status_code=result.status_code)
+        index = result.data.get('skill_index')
+        entries = ()
+        if (isinstance(index, dict) and index.get('$schema') == 'https://schemas.agentskills.io/discovery/0.2.0/schema.json'
+                and isinstance(index.get('skills'), list)):
+            entries = tuple((e.get('name'), e.get('type'), e.get('url'), e.get('digest'), e.get('description'))
+                            for e in index['skills'] if isinstance(e, dict))
         data = _validate_task_coverage(result.data, self.company)
         self._coverage_sid = self.sid
+        if generation == self._skill_generation:
+            self._skill_index = (self.sid, endpoint, entries)
         return data
+
+    async def read_skill(self, name):
+        """Fetch one current skill-md as verified, untrusted UTF-8 text; never execute it."""
+        snapshot = self._skill_index
+        generation = self._skill_generation
+        if snapshot is None or snapshot[0] != self.sid or self._coverage_sid != self.sid:
+            raise ValueError('Current session task coverage is required')
+        matches = [entry for entry in snapshot[2] if entry[0] == name]
+        if not isinstance(name, str) or not name or len(matches) != 1:
+            raise ValueError('Skill name is missing or ambiguous')
+        _, kind, reference, digest, description = matches[0]
+        if (kind != 'skill-md' or not isinstance(reference, str) or not reference
+                or not isinstance(description, str) or not description
+                or not isinstance(digest, str) or not re.fullmatch(r'sha256:[0-9a-f]{64}', digest)):
+            raise ValueError('Invalid or unsupported skill entry')
+        url = urljoin(snapshot[1], reference)
+        async def fetch():
+            nonlocal url
+            async with _safe_client() as client:
+                for _ in range(6):
+                    url = str(httpx.URL(url))
+                    await _assert_safe_url(url)
+                    parts = urlsplit(url)
+                    if parts.hostname.lower().rstrip('.') != self.company_host:
+                        if self.authorize_destination is None:
+                            raise ValueError('Skill destination is not authorized')
+                        await _authorize_url(url, self.authorize_destination)
+                    origin = f'{parts.scheme}://{parts.netloc}'
+                    remaining = _rate_limited(origin)
+                    if remaining is None or remaining > 0:
+                        raise RetryLater(float('inf') if remaining is None else remaining)
+                    client.cookies.clear()
+                    async with client.stream('GET', url, headers={'Accept-Encoding': 'identity', 'Cache-Control': 'no-cache'}, follow_redirects=False) as response:
+                        if response.status_code == 429:
+                            delay = _retry_delay(response.headers.get('retry-after', ''))
+                            remaining = _rate_limited(origin, 60 if delay is None else delay)
+                            raise RetryLater(float('inf') if remaining is None else remaining)
+                        if response.is_redirect:
+                            location = response.headers.get('location')
+                            if not location:
+                                raise ValueError('Invalid skill redirect')
+                            url = urljoin(url, location)
+                            continue
+                        if response.status_code != 200:
+                            raise ProtocolError('Skill request failed', status_code=response.status_code)
+                        if response.headers.get('content-encoding', 'identity').lower().strip() != 'identity':
+                            raise ValueError('Compressed skill response is not supported')
+                        body = bytearray()
+                        async for chunk in response.aiter_bytes():
+                            body.extend(chunk)
+                            if len(body) > 16384:
+                                raise ValueError('Skill response is too large')
+                        return bytes(body)
+                raise ValueError('Too many skill redirects')
+        content = await asyncio.wait_for(fetch(), timeout=30)
+        if generation != self._skill_generation or snapshot is not self._skill_index or snapshot[0] != self.sid:
+            raise ValueError('Session or task coverage changed')
+        if 'sha256:' + hashlib.sha256(content).hexdigest() != digest:
+            raise ValueError('Skill digest mismatch')
+        return content.decode('utf-8')
