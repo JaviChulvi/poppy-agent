@@ -209,79 +209,104 @@ class SignedOutSession:
         url = normalize_page_url(url)
         if urlsplit(url).hostname.lower().rstrip('.') != self.company_host:
             raise ValueError('Initial page must be on the company domain')
-        async with self._lock:
-            if self._coverage_sid != self.sid:
-                raise ProtocolError('Task coverage must be checked for this session', code='coverage_required')
-
-            async def fetch():
-                nonlocal url
-                for _ in range(6):
-                    url = normalize_page_url(url)
-                    if _page_excluded(url, self.company, self.client_id, self._skill_index):
-                        raise ValueError('Protocol destinations are not website pages')
-                    await _authorize_url(url, authorize_page)
-                    await _assert_safe_url(url)
-                    parts = urlsplit(url)
-                    same_host = parts.hostname.lower().rstrip('.') == self.company_host
-                    origin = f'{parts.scheme}://{parts.netloc}'
-                    remaining = _rate_limited(origin)
-                    if remaining is None or remaining > 0:
-                        raise RetryLater(float('inf') if remaining is None else remaining)
-                    headers = {'Accept-Encoding': 'identity'}
-                    if same_host:
-                        if time.time() >= self.delegation.expires - 30:
-                            self.delegation = self.signer.delegate(self.client_id)
-                        headers.update({'Poppy-Version': '1.0',
-                                        'Poppy-Session': self.delegation.session(self.client_id, self.company.identifier,
-                                                                                 self.sid, self.user_id, 'GET', url, None)})
-                    async with _safe_client() as client:
-                        async with client.stream('GET', url, headers=headers, follow_redirects=False, timeout=20) as response:
-                            if response.status_code == 429:
-                                delay = _retry_delay(response.headers.get('retry-after', ''))
-                                remaining = _rate_limited(origin, 60 if delay is None else delay)
-                                raise RetryLater(float('inf') if remaining is None else remaining)
-                            if response.is_redirect:
-                                location = response.headers.get('location')
-                                if not location or any(c in location for c in ('%', '\\', ';', '?', '#')):
-                                    raise ValueError('Invalid page redirect')
-                                target = urlsplit(location)
-                                if '//' in target.path or any(part in ('.', '..') for part in target.path.split('/')):
-                                    raise ValueError('Invalid page redirect')
-                                url = urljoin(url, location)
-                                continue
-                            if response.headers.get('content-encoding', 'identity').lower().strip() != 'identity':
-                                raise ProtocolError('Compressed page response is not supported')
-                            content = bytearray()
-                            async for chunk in response.aiter_bytes():
-                                content.extend(chunk)
-                                if len(content) > 262144:
-                                    raise ProtocolError('Page response is too large')
-                            if response.status_code != 200:
-                                try:
-                                    error = json.loads(content).get('error')
-                                except (ValueError, AttributeError, UnicodeDecodeError):
-                                    error = None
-                                if same_host and response.status_code == 400 and error == 'session_ended':
-                                    self.sid = secrets.token_urlsafe(24)
-                                    self._coverage_sid = self._coverage_unavailable_sid = self._skill_index = None
-                                    self._skill_generation += 1
-                                    raise ProtocolError('Session changed; check task coverage again', status_code=400, code='coverage_required')
-                                if same_host and response.status_code == 400 and error == 'version_unsupported':
-                                    self._coverage_sid = self._coverage_unavailable_sid = self._skill_index = None
-                                    self._skill_generation += 1
-                                code = error if error in ('invalid_session', 'version_unsupported') else 'page_request_failed'
-                                raise ProtocolError('Page request failed', status_code=response.status_code, code=code)
-                            try:
-                                parsed = extract_page_content(bytes(content), response.headers.get('content-type', ''))
-                            except ValueError as exc:
-                                raise ProtocolError('Invalid website page', code='invalid_page') from exc
-                            return {'url': url, **parsed}
-                raise ValueError('Too many page redirects')
-
+        expected_sid = None
+        for attempt in range(2):
             try:
-                return await asyncio.wait_for(fetch(), timeout=30)
-            except (httpx.HTTPError, asyncio.TimeoutError) as exc:
-                raise ProtocolError('Page request failed', code='page_request_failed') from exc
+                async with self._lock:
+                    if expected_sid is not None and self.sid != expected_sid:
+                        raise ProtocolError('Session changed; check task coverage again', code='coverage_required')
+                    if self._coverage_sid != self.sid:
+                        raise ProtocolError('Task coverage must be checked for this session', code='coverage_required')
+
+                    request_sid = self.sid
+
+                    async def fetch():
+                        nonlocal url
+                        for _ in range(6):
+                            url = normalize_page_url(url)
+                            if _page_excluded(url, self.company, self.client_id, self._skill_index):
+                                raise ValueError('Protocol destinations are not website pages')
+                            await _authorize_url(url, authorize_page)
+                            await _assert_safe_url(url)
+                            parts = urlsplit(url)
+                            same_host = parts.hostname.lower().rstrip('.') == self.company_host
+                            origin = f'{parts.scheme}://{parts.netloc}'
+                            remaining = _rate_limited(origin)
+                            if remaining is None or remaining > 0:
+                                raise RetryLater(float('inf') if remaining is None else remaining)
+                            headers = {'Accept-Encoding': 'identity'}
+                            if same_host:
+                                if time.time() >= self.delegation.expires - 30:
+                                    self.delegation = self.signer.delegate(self.client_id)
+                                headers.update({'Poppy-Version': '1.0',
+                                                'Poppy-Session': self.delegation.session(self.client_id, self.company.identifier,
+                                                                                         self.sid, self.user_id, 'GET', url, None)})
+                            async with _safe_client() as client:
+                                async with client.stream('GET', url, headers=headers, follow_redirects=False, timeout=20) as response:
+                                    if response.status_code == 429:
+                                        delay = _retry_delay(response.headers.get('retry-after', ''))
+                                        remaining = _rate_limited(origin, 60 if delay is None else delay)
+                                        raise RetryLater(float('inf') if remaining is None else remaining)
+                                    if response.is_redirect:
+                                        location = response.headers.get('location')
+                                        if not location or any(c in location for c in ('%', '\\', ';', '?', '#')):
+                                            raise ValueError('Invalid page redirect')
+                                        target = urlsplit(location)
+                                        if '//' in target.path or any(part in ('.', '..') for part in target.path.split('/')):
+                                            raise ValueError('Invalid page redirect')
+                                        url = urljoin(url, location)
+                                        continue
+                                    if response.headers.get('content-encoding', 'identity').lower().strip() != 'identity':
+                                        raise ProtocolError('Compressed page response is not supported')
+                                    content = bytearray()
+                                    async for chunk in response.aiter_bytes():
+                                        content.extend(chunk)
+                                        if len(content) > 262144:
+                                            raise ProtocolError('Page response is too large')
+                                    if response.status_code != 200:
+                                        try:
+                                            error = json.loads(content).get('error')
+                                        except (ValueError, AttributeError, UnicodeDecodeError):
+                                            error = None
+                                        code = error if same_host and error in ('invalid_session', 'version_unsupported', 'session_ended') else 'page_request_failed'
+                                        raise ProtocolError('Page request failed', status_code=response.status_code, code=code)
+                                    try:
+                                        parsed = extract_page_content(bytes(content), response.headers.get('content-type', ''))
+                                    except ValueError as exc:
+                                        raise ProtocolError('Invalid website page', code='invalid_page') from exc
+                                    return {'url': url, **parsed}
+                        raise ValueError('Too many page redirects')
+
+                    try:
+                        return await asyncio.wait_for(fetch(), timeout=30)
+                    except (httpx.HTTPError, asyncio.TimeoutError) as exc:
+                        raise ProtocolError('Page request failed', code='page_request_failed') from exc
+
+            except ProtocolError as exc:
+                if exc.status_code != 400 or exc.code not in ('session_ended', 'version_unsupported'):
+                    raise
+                async with self._lock:
+                    if self.sid != request_sid:
+                        raise ProtocolError('Session changed; check task coverage again', code='coverage_required') from exc
+                    self._coverage_sid = self._coverage_unavailable_sid = self._skill_index = None
+                    self._feedback_coverage = None
+                    self._skill_generation += 1
+                    if attempt:
+                        raise
+                    if exc.code == 'version_unsupported':
+                        # Page reads only support the 1.0 wire version, including for 1.x documents.
+                        await discover_async(self.domain)
+                        raise
+                    self.sid = expected_sid = secrets.token_urlsafe(24)
+                coverage = await self.task_coverage()
+                async with self._lock:
+                    if self.sid != expected_sid:
+                        raise ProtocolError('Session changed; check task coverage again', code='coverage_required') from exc
+                    if coverage and coverage.get('excluded_tasks'):
+                        self._coverage_sid = None
+                        hold = ProtocolError('Session changed; check task coverage again', code='coverage_required')
+                        hold.task_coverage = copy.deepcopy(coverage)
+                        raise hold from exc
 
     async def _request(self, method, url, *, params=None, authorize_url=None, coverage=False, recover=True, mcp_body=None, mcp_headers=None, mcp_cleanup=False, mcp_on_headers=None, tokens=None, capture_challenge=False, validate_binding=None, account_preflight=None, dpop_nonce=None, on_dpop_nonce=None, legacy_openapi=False):
         if self.selected_version == '0.4' and (method != 'GET' or not (coverage or legacy_openapi) or tokens is not None or mcp_body is not None or mcp_headers is not None or mcp_cleanup):

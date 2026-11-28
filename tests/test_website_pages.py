@@ -165,28 +165,50 @@ def test_redirect_refusal_and_429(page_setup, monkeypatch):
     assert [r.url.path for r in calls] == ['/tasks', '/start', '/limited']
 
 
-def test_session_end_requires_new_coverage_and_metadata_redirect_is_blocked(page_setup, monkeypatch):
-    calls = []
+def test_session_end_refreshes_coverage_and_reauthorizes_exact_redirect(page_setup, monkeypatch):
+    calls, authorized = [], []
     def handle(req):
-        calls.append(str(req.url))
+        calls.append(req)
         if req.url.path == '/tasks': return httpx.Response(200, json={})
-        if req.url.path == '/start': return httpx.Response(302, headers={'location': '/oauth/token'})
-        return httpx.Response(400, json={'error': 'session_ended'})
+        if req.url.path == '/start': return httpx.Response(302, headers={'location': '/page'})
+        if sum(r.url.path == '/page' for r in calls) == 1:
+            return httpx.Response(400, json={'error': 'session_ended'})
+        return httpx.Response(200, headers={'content-type': 'text/plain'}, content=b'ok')
     monkeypatch.setattr(session_module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handle)))
     async def exercise():
         async with page_session() as s:
             await s.task_coverage()
-            with pytest.raises(ValueError):
-                await s.read_page('https://example.com/start', authorize_page=lambda _: True)
-            old_sid = s.sid
-            with pytest.raises(ProtocolError) as exc:
-                await s.read_page('https://example.com/end', authorize_page=lambda _: True)
-            assert exc.value.code == 'coverage_required' and s.sid != old_sid
-            with pytest.raises(ProtocolError) as exc:
-                await s.read_page('https://example.com/page', authorize_page=lambda _: True)
-            assert exc.value.code == 'coverage_required'
+            assert (await s.read_page('https://example.com/start', authorize_page=lambda u: authorized.append(u) or True))['text'] == 'ok'
     run(exercise())
-    assert calls == ['https://example.com/tasks', 'https://example.com/start', 'https://example.com/end']
+    assert [r.url.path for r in calls] == ['/tasks', '/start', '/page', '/tasks', '/page']
+    assert authorized == ['https://example.com/start', 'https://example.com/page', 'https://example.com/page']
+    assert claims(calls[2])['sid'] != claims(calls[4])['sid']
+
+
+@pytest.mark.parametrize('mode', ['excluded', 'repeat', 'denied', 'off_origin'])
+def test_renewal_refuses_unsafe_replay(page_setup, monkeypatch, mode):
+    calls, authorizations = [], []
+    def handle(req):
+        calls.append(req)
+        if req.url.path == '/tasks':
+            return httpx.Response(200, json={'excluded_tasks': [{'task': 'Anything'}]} if mode == 'excluded' and len(calls) > 1 else {})
+        if mode == 'off_origin' and req.url.host == 'example.com':
+            return httpx.Response(302, headers={'location': 'https://other.example/page'})
+        return httpx.Response(400, json={'error': 'session_ended'})
+    monkeypatch.setattr(session_module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handle)))
+    def authorize(url):
+        authorizations.append(url)
+        return mode != 'denied' or len(authorizations) == 1
+    async def exercise():
+        async with page_session() as s:
+            await s.task_coverage()
+            with pytest.raises((ProtocolError, DiscoveryError)) as exc:
+                await s.read_page('https://example.com/page', authorize_page=authorize)
+            assert getattr(exc.value, 'code', None) == {'excluded': 'coverage_required', 'repeat': 'session_ended', 'off_origin': 'page_request_failed'}.get(mode, getattr(exc.value, 'code', None))
+            if mode == 'excluded':
+                assert exc.value.task_coverage['excluded_tasks'] == [{'task': 'Anything'}]
+    run(exercise())
+    assert len(calls) == (4 if mode == 'repeat' else 3)
 
 
 def test_deeply_nested_hidden_elements_remain_bounded_and_hidden():
@@ -218,3 +240,28 @@ def test_alias_exclusions_and_version_error_invalidate_coverage(page_setup, monk
             assert exc.value.code == 'coverage_required'
     run(exercise())
     assert calls == ['https://example.com/tasks', 'https://example.com/version']
+
+
+def test_version_rejection_rediscovers_but_same_wire_version_does_not_retry(page_setup, monkeypatch):
+    import copy
+    calls, discoveries = [], []
+    updated = copy.deepcopy(page_setup)
+    updated.protocol_version = '1.1'
+    async def discover(domain):
+        discoveries.append(domain)
+        return page_setup if len(discoveries) == 1 else updated
+    def handle(req):
+        calls.append(req)
+        return httpx.Response(200, json={}) if req.url.path == '/tasks' else httpx.Response(400, json={'error': 'version_unsupported'})
+    monkeypatch.setattr(session_module, 'discover_async', discover)
+    monkeypatch.setattr(session_module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handle)))
+    async def exercise():
+        async with page_session() as s:
+            await s.task_coverage()
+            old_sid = s.sid
+            with pytest.raises(ProtocolError) as exc:
+                await s.read_page('https://example.com/page', authorize_page=lambda _: True)
+            assert exc.value.code == 'version_unsupported' and s.sid == old_sid
+    run(exercise())
+    assert len(discoveries) == 2
+    assert [r.url.path for r in calls] == ['/tasks', '/page']
