@@ -128,16 +128,22 @@ class Host:
                     pending = getattr(conversation, "pending_coverage", None)
                     if pending is None:
                         return {"success": False, "error": "no_pending_coverage"}
-                    action, text = pending
+                    action, text, reviewed_sid, reviewed_coverage = pending
+                    if conversation.sid != reviewed_sid or conversation.coverage != reviewed_coverage:
+                        conversation.pending_coverage = None
+                        return {"success": False, "error": "coverage_review_stale", "session": handle}
                     task = text if text is not None else getattr(conversation, "coverage_task", None)
                     if not callable(self.authorize_coverage):
                         return {"success": False, "error": "coverage_authorization_unavailable", "session": handle}
                     try:
-                        approved = await asyncio.to_thread(self.authorize_coverage, task, copy.deepcopy(conversation.coverage))
+                        approved = await asyncio.to_thread(self.authorize_coverage, task, copy.deepcopy(reviewed_coverage))
                     except Exception:
                         approved = False
                     if approved is not True:
                         return {"success": False, "error": "coverage_not_authorized", "session": handle}
+                    if conversation.sid != reviewed_sid or conversation.coverage != reviewed_coverage:
+                        conversation.pending_coverage = None
+                        return {"success": False, "error": "coverage_review_stale", "session": handle}
                     conversation.approve_task_coverage(lambda _: approved, task=task)
                     conversation.pending_coverage = None
                     if action == "start":
@@ -161,6 +167,7 @@ class Host:
                     if conversation.uncertain_message_id:
                         return {"success": False, "error": "outcome_unknown", "session": handle,
                                 "message": "A previous message has an unknown outcome; further sends are disabled."}
+                    conversation.pending_coverage = None
                     reply = await conversation.send(text, wait=10)
                 elif action == "read":
                     if conversation.conversation_id is None:
@@ -196,12 +203,13 @@ class Host:
             return {"success": False, "error": "retry_later", "retry_after": exc.retry_after, "session": handle}
         except ProtocolError as exc:
             if exc.code == "coverage_required" and conversation is not None:
-                conversation.pending_coverage = (action, text)
+                conversation.pending_coverage = None
                 payload = {"success": False, "error": "coverage_review_required", "session": handle,
                            "task_coverage": conversation.coverage, "task": text if text is not None else getattr(conversation, "coverage_task", None),
                            "message": "Review the exclusions and conditions for the user's task. Execution additionally requires authorization by the host; report any applicable exclusion and alternative."}
                 if len(json.dumps(payload, ensure_ascii=True)) > 16000:
                     return {"success": False, "error": "coverage_too_large", "session": handle}
+                conversation.pending_coverage = (action, text, conversation.sid, copy.deepcopy(conversation.coverage))
                 return payload
             code = exc.code if isinstance(exc.code, str) and re.fullmatch(r"[a-z0-9_]{1,64}", exc.code) else "protocol_error"
             return {"success": False, "error": code, "message": "The protocol request failed.", "session": handle}

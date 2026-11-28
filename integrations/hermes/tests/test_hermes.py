@@ -399,11 +399,37 @@ def test_hermes_discovery_reports_protocol_and_api_types(monkeypatch):
         interfaces={"agent": {"protocols": [{"type": "ucp", "description": "Product questions"}]}, "apis": [{"type": "mcp", "description": "Catalog"}], "web": {"disabled": True}},
         document={"extensions": {"ucp": [{"version": "1"}]}}))
     data = json.loads(ctx.tools["poppy_discover"]["handler"]({"domain": "example.com"}))
-    assert data["interfaces"] == {"conversation_protocols": ["ucp"], "api_types": ["mcp"], "openapi": [], "web_advertised": True, "web_disabled": True}
+    assert data["interfaces"] == {"conversation_protocols": ["ucp"], "api_types": ["mcp"], "openapi": [], "web_advertised": True, "web_disabled": True, "browser_mode": "disabled", "hermes_browser_join_implemented": False}
     assert data["agent_protocols"][0]["description"] == "Product questions"
     assert data["apis"][0]["description"] == "Catalog"
     assert data["extensions"] == [{"name": "ucp", "versions": ["1"]}]
     assert data["poppy_conversation_supported"] is False
+
+
+@pytest.mark.parametrize('version', ['0.4', '1.0'])
+@pytest.mark.parametrize(('web', 'advertised', 'mode'), [
+    (None, False, 'ordinary_signed_out'),
+    ({}, True, 'ordinary_signed_out'),
+    ({'disabled': True}, True, 'disabled'),
+    ({'browser_session_endpoint': 'https://example.com/join'}, True, 'join_required'),
+])
+def test_hermes_discovery_browser_mode(monkeypatch, version, web, advertised, mode):
+    import json
+    from types import SimpleNamespace
+    import poppy_hermes as module
+    class Context:
+        tools = {}
+        def register_tool(self, **kwargs): self.tools[kwargs['name']] = kwargs
+    ctx = Context()
+    module.register(ctx)
+    interfaces = {} if web is None else {'web': web}
+    monkeypatch.setattr(module, 'discover', lambda _: SimpleNamespace(
+        organization={'name': 'Example', 'domain': 'example.com'}, source_url='https://example.com/.well-known/poppy.json',
+        protocol_version=version, interfaces=interfaces, document={}))
+    result = json.loads(ctx.tools['poppy_discover']['handler']({'domain': 'example.com'}))['interfaces']
+    assert result['web_advertised'] is advertised
+    assert result['browser_mode'] == mode
+    assert result['hermes_browser_join_implemented'] is False
 
 
 def test_hermes_discovery_redacts_untrusted_error(monkeypatch):
@@ -750,6 +776,7 @@ def test_conversation_coverage_requires_review_before_execute(monkeypatch):
     calls = []
     class Conversation:
         coverage = {'excluded_tasks': [{'task': 'Close account'}]}
+        sid = 'original'
         uncertain_message_id = None
         cursor = None
         approved = False
@@ -782,6 +809,52 @@ def test_conversation_coverage_requires_review_before_execute(monkeypatch):
         result = host.call('execute', session=pending['session'])
         assert result['success'] and calls == ['Find opening hours']
         assert host.call('execute', session=pending['session'])['error'] == 'no_pending_coverage'
+    finally:
+        host.loop.call_soon_threadsafe(host.loop.stop)
+        host.thread.join()
+
+
+def test_conversation_review_is_delivered_current_and_replaced(monkeypatch):
+    import poppy_hermes.host as hermes
+    from poppy_agent.conversation import ProtocolError
+    monkeypatch.setattr(hermes, 'identity_configured', lambda: True)
+    monkeypatch.setattr(hermes, '_identity', lambda domain: ('client', 'signer', 'user', None))
+    class Conversation:
+        sid = 'first'
+        coverage = {'excluded_tasks': [{'task': 'x' * 16000}]}
+        uncertain_message_id = cursor = None
+        def __init__(self, *args, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): pass
+        def approve_task_coverage(self, callback, *, task): raise AssertionError('unexpected approval')
+        async def send(self, text, wait):
+            raise ProtocolError('review', status_code=400, code='coverage_required')
+    monkeypatch.setattr(hermes, 'SignedOutConversation', Conversation)
+    host = hermes.Host(authorize_coverage=lambda *_: True)
+    try:
+        result = host.call('start', domain='example.com', text='first task')
+        handle = result['session']
+        assert result['error'] == 'coverage_too_large'
+        assert host.call('execute', session=handle)['error'] == 'no_pending_coverage'
+        conversation = host.sessions[handle]
+        conversation.coverage = {'excluded_tasks': [{'task': 'Close account'}]}
+        assert host.call('send', session=handle, text='first task')['error'] == 'coverage_review_required'
+        conversation.sid = 'second'
+        assert host.call('execute', session=handle)['error'] == 'coverage_review_stale'
+        assert host.call('send', session=handle, text='second task')['error'] == 'coverage_review_required'
+        conversation.coverage['excluded_tasks'][0]['task'] = 'Change account'
+        assert host.call('execute', session=handle)['error'] == 'coverage_review_stale'
+        assert host.call('send', session=handle, text='callback task')['error'] == 'coverage_review_required'
+        def change_sid(*_):
+            conversation.sid = 'third'
+            return True
+        host.authorize_coverage = change_sid
+        assert host.call('execute', session=handle)['error'] == 'coverage_review_stale'
+        host.authorize_coverage = lambda *_: True
+        assert host.call('send', session=handle, text='third task')['error'] == 'coverage_review_required'
+        conversation.coverage = {'excluded_tasks': [{'task': 'x' * 16000}]}
+        assert host.call('send', session=handle, text='new task')['error'] == 'coverage_too_large'
+        assert host.call('execute', session=handle)['error'] == 'no_pending_coverage'
     finally:
         host.loop.call_soon_threadsafe(host.loop.stop)
         host.thread.join()
