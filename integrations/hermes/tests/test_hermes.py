@@ -42,9 +42,9 @@ def test_installed_hermes_requires_sdk_with_catalog():
     assert "0.1.21" not in dependency.specifier
     assert "0.1.22" not in dependency.specifier
     assert "0.1.23" not in dependency.specifier
-    assert version("poppy-hermes") == "0.1.34"
+    assert version("poppy-hermes") == "0.1.35"
     assert "0.1.24" not in dependency.specifier
-    assert "0.1.25" in dependency.specifier
+    assert "0.1.26" in dependency.specifier
     assert version("poppy-agent") in dependency.specifier
 
 
@@ -641,7 +641,10 @@ def test_page_tool_enforces_operator_urls_and_bounds_output(monkeypatch):
         assert call(action='read_page', session=session, url=urls[2])['content_state'] == 'no_static_content'
         limited = call(action='read_page', session=session, url=urls[3])
         assert limited['error'] == 'retry_later' and limited['retry_after'] == 30
-        assert call(action='read_page', session=session, url=urls[4])['error'] == 'coverage_required'
+        held = call(action='read_page', session=session, url=urls[4])
+        assert held['error'] == 'coverage_required'
+        assert held['next_action'] == {'tool': 'poppy_api', 'action': 'prepare_page', 'domain': 'example.com'}
+        assert 'review' in held['message']
         assert call(action='discard', session=session)['success']
         assert call(action='read_page', session=session, url=urls[0])['error'] == 'unknown_session'
     finally:

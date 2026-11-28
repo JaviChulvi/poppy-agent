@@ -197,6 +197,10 @@ class APIHost:
                 if isinstance(exc, RetryLater):
                     return {"success": False, "error": "retry_later", "retry_after": exc.retry_after}
                 if isinstance(exc, ProtocolError):
+                    if exc.code == "coverage_required" and action == "read_page" and current is not None:
+                        return {"success": False, "error": "coverage_required",
+                                "message": "Discard this session, prepare a new one, and review its task coverage before retrying the page read.",
+                                "next_action": {"tool": "poppy_api", "action": "prepare_page", "domain": current.company_host}}
                     if exc.code == "coverage_required":
                         return {"success": False, "error": "coverage_required", "message": "Prepare a new session and review its task coverage before retrying."}
                     return {"success": False, "error": "protocol_error", "status_code": exc.status_code}
