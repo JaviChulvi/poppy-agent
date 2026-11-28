@@ -695,6 +695,12 @@ async def _continue_locked(root, path, domain, reference, complete, lock_fd, sen
         raise ValueError('A continuation reference is required')
     with claim(domain, reference) as receipt:
         if direct:
+            child = receipt.data.get('direct')
+            retry_open = isinstance(child, dict) and child.get('status') == 'opening'
+            if (direct == 'open' and not retry_open
+                    and (not receipt.data.get('follow_up_ready') or receipt.data.get('follow_up_pending')
+                         or receipt.data.get('closed_observed'))):
+                raise DirectConsoleError('A completed, open parent read is required before opening a direct conversation.')
             from .account_direct import run_account_direct
             await run_account_direct(domain, direct, receipt, root, path, lock_fd)
             return
@@ -706,7 +712,7 @@ async def _continue_locked(root, path, domain, reference, complete, lock_fd, sen
                     raise ValueError('Continuation changed during review')
                 return current
         child = receipt.data.get('direct')
-        child_unsettled = child is not None and (not isinstance(child, dict) or (child.get('status') != 'closed_confirmed' or child.get('parent_settled') is not True))
+        child_unsettled = child is not None and (not isinstance(child, dict) or (child.get('status') != 'closed_confirmed' or child.get('parent_settled') is not True or child.get('intent')))
         if (complete or send_follow_up) and (child_unsettled or receipt.expired):
             raise DirectConsoleError('The direct conversation must be settled and followed by a complete parent read before this action.')
         if complete:
@@ -936,7 +942,7 @@ async def _continue_locked(root, path, domain, reference, complete, lock_fd, sen
                                 and event.get('conversation_id') == child['child_id']
                                 and child.get('status') in ('opening', 'open', 'closing')):
                             child['status'] = 'draining'
-                    if (child.get('status') == 'closed_confirmed' and not requests
+                    if (child.get('status') == 'closed_confirmed' and not child.get('intent') and not requests
                             and not getattr(page, 'working', False) and not getattr(page, 'has_more', False)):
                         child['parent_settled'] = True
                 conversation.acknowledge_events()
@@ -958,7 +964,7 @@ async def _continue_locked(root, path, domain, reference, complete, lock_fd, sen
                                                 or getattr(page, 'working', False) or getattr(page, 'has_more', False))
                 receipt.update(data)
                 if (getattr(page, 'closed', False) and not (getattr(page, 'working', False) or getattr(page, 'has_more', False))
-                        and (data.get('direct') is None or (isinstance(data['direct'], dict) and data['direct'].get('status') == 'closed_confirmed' and data['direct'].get('parent_settled') is True))):
+                        and (data.get('direct') is None or (isinstance(data['direct'], dict) and data['direct'].get('status') == 'closed_confirmed' and data['direct'].get('parent_settled') is True and not data['direct'].get('intent')))):
                     receipt.consume()
                     print('The company reports this conversation closed.')
                 elif requests:

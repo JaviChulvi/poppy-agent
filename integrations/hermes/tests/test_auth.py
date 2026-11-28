@@ -905,6 +905,7 @@ def test_private_follow_up_requires_prior_completed_bound_read(monkeypatch, tmp_
     monkeypatch.setattr(auth, '_identity', lambda *a, **kw: ('client', None, None, None))
     receipt = SimpleNamespace(data={'checkpoint': {'account_key': None}, 'authorization': {
         'scope': 'orders:read', 'task': 'find order', 'event_id': 'event', 'error': 'insufficient_scope'}})
+    receipt.expired = False
     if state != 'unbound': receipt.data['checkpoint']['account_key'] = 'bound'
     if state != 'not_ready': receipt.data['follow_up_ready'] = True
     if state == 'pending': receipt.data['follow_up_pending'] = {'id': 'previous'}
@@ -949,6 +950,7 @@ def test_private_follow_up_reviews_and_pins_exact_agent_request(monkeypatch, tmp
     receipt = SimpleNamespace(data={'checkpoint': {'account_key': 'bound', 'cursor': 'cur'},
         'follow_up_ready': True, 'authorization': {'scope': 'orders:read', 'task': 'find order\n' if mode == 'original_with_newline' else 'find order',
         'event_id': 'event', 'error': 'insufficient_scope'}})
+    receipt.expired = False
     updates, sent = [], []
     def update(value):
         receipt.data = deepcopy(value)
@@ -1192,3 +1194,34 @@ def test_challenge_read_requires_discovery_and_separate_send_approval(monkeypatc
         with pytest.raises(ValueError, match='not supported'):
             asyncio.run(auth.run('read', 'example.com', [], operation='rewards'))
         assert not seen
+
+
+@pytest.mark.parametrize('ready,pending,closed,child,allowed', [
+    (False, None, False, None, False),
+    (True, {'id': 'pending'}, False, None, False),
+    (True, None, True, None, False),
+    (True, None, False, None, True),
+    (False, {'id': 'pending'}, False, {'status': 'opening'}, True),
+])
+def test_direct_open_requires_settled_parent_except_opening_retry(monkeypatch, tmp_path, ready, pending, closed, child, allowed):
+    from contextlib import contextmanager
+    import poppy_hermes.continuation as receipts
+    import poppy_hermes.account_direct as account_direct
+
+    data = {'follow_up_ready': ready, 'follow_up_pending': pending, 'closed_observed': closed, 'direct': child}
+    receipt = SimpleNamespace(data=data)
+    @contextmanager
+    def claim(*args):
+        yield receipt
+    monkeypatch.setattr(receipts, 'claim', claim)
+    calls = []
+    async def run_direct(*args):
+        calls.append(args)
+    monkeypatch.setattr(account_direct, 'run_account_direct', run_direct)
+    if allowed:
+        asyncio.run(auth._continue_locked(tmp_path, tmp_path, 'example.com', 'reference', False, 0, direct='open'))
+        assert len(calls) == 1
+    else:
+        with pytest.raises(ValueError, match='completed, open parent read'):
+            asyncio.run(auth._continue_locked(tmp_path, tmp_path, 'example.com', 'reference', False, 0, direct='open'))
+        assert not calls

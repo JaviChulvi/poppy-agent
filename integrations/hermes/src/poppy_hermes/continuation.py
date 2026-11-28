@@ -75,7 +75,7 @@ def _insert(domain, value):
                     continue
                 if not isinstance(old, dict):
                     continue
-                if old.get('kind') != 'direct' and old.get('direct') is not None and not (isinstance(old['direct'], dict) and old['direct'].get('status') == 'closed_confirmed' and old['direct'].get('parent_settled') is True):
+                if old.get('kind') != 'direct' and old.get('direct') is not None and not (isinstance(old['direct'], dict) and old['direct'].get('status') == 'closed_confirmed' and old['direct'].get('parent_settled') is True and not old['direct'].get('intent')):
                     continue
                 if old.get('kind') != 'direct':
                     db.execute('DELETE FROM receipts WHERE ref = ? AND data = ?', (old_ref, raw))
@@ -183,7 +183,7 @@ def claim(domain, ref):
     data = json.loads(row[0])
     if not isinstance(data, dict) or data.get('kind') == 'direct':
         raise ValueError('Invalid account continuation data')
-    if row[1] <= time.time() and (data.get('direct') is None or (isinstance(data['direct'], dict) and data['direct'].get('status') == 'closed_confirmed' and data['direct'].get('parent_settled') is True)):
+    if row[1] <= time.time() and (data.get('direct') is None or (isinstance(data['direct'], dict) and data['direct'].get('status') == 'closed_confirmed' and data['direct'].get('parent_settled') is True and not data['direct'].get('intent'))):
         raise ValueError('Continuation receipt is invalid or expired')
     yield _Claim(domain, ref, binding, data, row[1])
 

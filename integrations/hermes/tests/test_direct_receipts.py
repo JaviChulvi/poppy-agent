@@ -284,3 +284,15 @@ def test_account_child_survives_expiry_until_parent_reconciled(state):
     save('example.com', {}, {})
     with sqlite3.connect(state / 'continuations.sqlite3') as db:
         assert db.execute('SELECT COUNT(*) FROM receipts WHERE ref = ?', (ref,)).fetchone()[0] == 0
+
+
+def test_expired_account_child_with_unresolved_intent_is_retained(state):
+    ref = save('example.com', {}, {})
+    with claim('example.com', ref) as receipt:
+        receipt.update({**receipt.data, 'direct': {'status': 'closed_confirmed', 'parent_settled': True,
+                                                   'intent': {'operation': 'send', 'id': 'uncertain'}}})
+    with sqlite3.connect(state / 'continuations.sqlite3') as db:
+        db.execute('UPDATE receipts SET expires = 0 WHERE ref = ?', (ref,))
+    save('example.com', {}, {})
+    with claim('example.com', ref) as receipt:
+        assert receipt.data['direct']['intent']['id'] == 'uncertain'
