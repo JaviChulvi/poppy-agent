@@ -263,3 +263,130 @@ async def test_lookup_failure_and_non_public_coverage_are_distinct(setup, monkey
         assert exc.value.code == 'unsafe_address'
         with pytest.raises(ValueError):
             s.continue_without_task_coverage()
+
+@run_async
+async def test_read_skill_verified_private_snapshot_and_clean_redirect(setup, monkeypatch):
+    import hashlib
+    body = b'---\nname: find\ndescription: Find jobs\n---\nFind jobs.'
+    digest = 'sha256:' + hashlib.sha256(body).hexdigest()
+    seen = []
+    entry = {'name': 'find', 'type': 'skill-md', 'url': '/skills/find', 'description': 'Find jobs', 'digest': digest}
+    def handler(request):
+        seen.append(request)
+        if request.url.path == '/tasks':
+            return httpx.Response(200, json={'skill_index': {'$schema': 'https://schemas.agentskills.io/discovery/0.2.0/schema.json', 'skills': [entry]}})
+        assert 'poppy-session' not in request.headers and 'authorization' not in request.headers and 'cookie' not in request.headers
+        if request.url.path == '/skills/find':
+            return httpx.Response(302, headers={'location': 'https://cdn.example/file', 'set-cookie': 'secret=bad'})
+        return httpx.Response(200, content=body)
+    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    async with session(authorize_destination=lambda url: url == 'https://cdn.example/file') as s:
+        coverage = await s.task_coverage()
+        coverage['skill_index']['skills'][0]['url'] = 'https://attacker.example/'
+        assert await s.read_skill('find') == body.decode()
+        assert [str(r.url) for r in seen[1:]] == ['https://example.com/skills/find', 'https://cdn.example/file']
+        s.sid = 'changed'
+        with pytest.raises(ValueError, match='coverage'): await s.read_skill('find')
+
+
+@run_async
+async def test_read_skill_rejects_ambiguity_digest_limits_and_failed_refetch(setup, monkeypatch):
+    import hashlib
+    content = b'valid'
+    entry = {'name': 'find', 'type': 'skill-md', 'url': '/skill', 'description': 'Find', 'digest': 'sha256:' + hashlib.sha256(content).hexdigest()}
+    state = {'entries': [entry], 'body': content, 'status': 200}
+    def handler(request):
+        if request.url.path == '/tasks':
+            return httpx.Response(state['status'], json={'skill_index': {'$schema': 'https://schemas.agentskills.io/discovery/0.2.0/schema.json', 'skills': state['entries']}})
+        return httpx.Response(200, content=state['body'])
+    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    async with session() as s:
+        await s.task_coverage()
+        assert await s.read_skill('find') == 'valid'
+        state['body'] = b'wrong'
+        with pytest.raises(ValueError, match='digest'): await s.read_skill('find')
+        state['body'] = b'x' * 16385
+        with pytest.raises(ValueError, match='large'): await s.read_skill('find')
+        state['entries'] = [entry, dict(entry, type='archive')]
+        await s.task_coverage()
+        with pytest.raises(ValueError, match='ambiguous'): await s.read_skill('find')
+        state['status'] = 500
+        with pytest.raises(ProtocolError): await s.task_coverage()
+        with pytest.raises(ValueError, match='coverage'): await s.read_skill('find')
+
+@run_async
+async def test_skill_denied_redirect_and_compression(setup, monkeypatch):
+    import hashlib
+    entry = {'name': 'find', 'type': 'skill-md', 'url': '/skill', 'description': 'Find', 'digest': 'sha256:' + hashlib.sha256(b'yes').hexdigest()}
+    state = {'redirect': True}
+    seen = []
+    def handler(request):
+        seen.append(str(request.url))
+        if request.url.path == '/tasks':
+            return httpx.Response(200, json={'skill_index': {'$schema': 'https://schemas.agentskills.io/discovery/0.2.0/schema.json', 'skills': [entry]}})
+        if state['redirect']:
+            return httpx.Response(302, headers={'location': 'https://other.example/skill'})
+        return httpx.Response(200, headers={'content-encoding': 'gzip'}, content=__import__('gzip').compress(b'yes'))
+    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    async with session() as s:
+        await s.task_coverage()
+        with pytest.raises(ValueError, match='not authorized'): await s.read_skill('find')
+        assert 'https://other.example/skill' not in seen
+        state['redirect'] = False
+        with pytest.raises(ValueError, match='Compressed'): await s.read_skill('find')
+
+
+@run_async
+async def test_skill_rejects_coverage_changed_during_fetch(setup, monkeypatch):
+    import hashlib
+    entry = {'name': 'find', 'type': 'skill-md', 'url': '/skill', 'description': 'Find', 'digest': 'sha256:' + hashlib.sha256(b'yes').hexdigest()}
+    started, release = asyncio.Event(), asyncio.Event()
+    async def handler(request):
+        if request.url.path == '/tasks':
+            return httpx.Response(200, json={'skill_index': {'$schema': 'https://schemas.agentskills.io/discovery/0.2.0/schema.json', 'skills': [entry]}})
+        started.set()
+        await release.wait()
+        return httpx.Response(200, content=b'yes')
+    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    async with session() as s:
+        await s.task_coverage()
+        pending = asyncio.create_task(s.read_skill('find'))
+        await started.wait()
+        await s.task_coverage()
+        release.set()
+        with pytest.raises(ValueError, match='changed'): await pending
+
+@run_async
+async def test_skill_available_after_coverage_recovers_session(setup, monkeypatch):
+    import hashlib
+    entry = {'name': 'find', 'type': 'skill-md', 'url': '/skill', 'description': 'Find', 'digest': 'sha256:' + hashlib.sha256(b'yes').hexdigest()}
+    count = 0
+    def handler(request):
+        nonlocal count
+        if request.url.path == '/tasks':
+            count += 1
+            if count == 1: return httpx.Response(400, json={'error': 'session_ended'})
+            return httpx.Response(200, json={'skill_index': {'$schema': 'https://schemas.agentskills.io/discovery/0.2.0/schema.json', 'skills': [entry]}})
+        return httpx.Response(200, content=b'yes')
+    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    async with session() as s:
+        old = s.sid
+        await s.task_coverage()
+        assert s.sid != old and await s.read_skill('find') == 'yes'
+
+@run_async
+async def test_skill_429_cools_down_origin(setup, monkeypatch):
+    import hashlib
+    entry = {'name': 'find', 'type': 'skill-md', 'url': '/skill', 'description': 'Find', 'digest': 'sha256:' + hashlib.sha256(b'yes').hexdigest()}
+    calls = []
+    def handler(request):
+        if request.url.path == '/tasks':
+            return httpx.Response(200, json={'skill_index': {'$schema': 'https://schemas.agentskills.io/discovery/0.2.0/schema.json', 'skills': [entry]}})
+        return httpx.Response(429, headers={'retry-after': '12'})
+    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    monkeypatch.setattr(module, '_rate_limited', lambda url, delay=None: calls.append((url, delay)) or (delay or 0))
+    async with session() as s:
+        await s.task_coverage()
+        with pytest.raises(module.RetryLater) as exc: await s.read_skill('find')
+        assert exc.value.retry_after == 12
+        assert calls[-1] == ('https://example.com', 12)
