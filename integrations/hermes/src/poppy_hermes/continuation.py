@@ -11,6 +11,7 @@ import stat
 import time
 
 _TTL = 24 * 60 * 60
+_UNOBSERVED_EXPIRY = 253402300799.0
 _MAX = 128
 _LIMIT = 131072
 _REF = re.compile(r'[A-Za-z0-9_-]{32}\Z')
@@ -80,13 +81,17 @@ def _insert(domain, value):
                       and old.get('child_id') is None and old.get('child_checkpoint') is None
                       and old.get('parent_notification') == 'none' and type(old.get('revision')) is int):
                     compact = _encode({**old, 'status': 'not_created', 'revision': old['revision'] + 1})
-                    db.execute('UPDATE receipts SET data = ?, expires = ? WHERE ref = ? AND data = ?', (compact, now + _TTL, old_ref, raw))
-                elif old.get('status') in ('closed_confirmed', 'declined_not_created', 'not_created'):
+                    db.execute('UPDATE receipts SET data = ?, expires = ? WHERE ref = ? AND data = ?', (compact, _UNOBSERVED_EXPIRY, old_ref, raw))
+                elif old.get('parent_observed') is True and old.get('status') in ('closed_confirmed', 'declined_not_created', 'not_created'):
                     db.execute('DELETE FROM receipts WHERE ref = ? AND data = ?', (old_ref, raw))
+                elif old.get('status') in ('closed_confirmed', 'declined_not_created', 'not_created'):
+                    db.execute('UPDATE receipts SET expires = ? WHERE ref = ? AND data = ?', (_UNOBSERVED_EXPIRY, old_ref, raw))
             direct = value.get('kind') == 'direct'
             try:
                 count = db.execute("SELECT COUNT(*) FROM receipts WHERE CASE WHEN json_valid(data) THEN "
-                                   "COALESCE(json_extract(data, '$.kind') = 'direct', 0) ELSE 0 END = ?", (int(direct),)).fetchone()[0]
+                    "CASE WHEN json_extract(data, '$.kind') = 'direct' THEN "
+                    "CASE WHEN json_extract(data, '$.status') IN ('closed_confirmed','declined_not_created','not_created') THEN -1 ELSE 1 END "
+                    "ELSE 0 END ELSE 0 END = ?", (int(direct),)).fetchone()[0]
             except sqlite3.OperationalError:
                 count = 0
                 for (raw,) in db.execute('SELECT data FROM receipts'):
@@ -94,7 +99,9 @@ def _insert(domain, value):
                         item = json.loads(raw)
                     except (ValueError, TypeError):
                         item = None
-                    count += (isinstance(item, dict) and item.get('kind') == 'direct') == direct
+                    is_direct = isinstance(item, dict) and item.get('kind') == 'direct'
+                    settled = is_direct and item.get('status') in ('closed_confirmed', 'declined_not_created', 'not_created')
+                    count += not settled and is_direct == direct
             if count >= _MAX:
                 raise ValueError('Continuation receipt limit reached')
             db.execute('INSERT INTO receipts VALUES (?, ?, ?, ?)', (reference, binding, now + _TTL, data))
@@ -124,7 +131,7 @@ def save_direct(domain, parent_checkpoint, invitation):
         raise ValueError('Invalid delivered invitation')
     return _insert(domain, {'kind': 'direct', 'revision': 0, 'parent_checkpoint': parent_checkpoint,
                             'invitation': invitation, 'status': 'pending', 'intent': None,
-                            'child_id': None, 'child_checkpoint': None, 'parent_notification': 'none'})
+                            'child_id': None, 'child_checkpoint': None, 'parent_notification': 'none', 'parent_observed': False})
 
 
 class _Claim:
@@ -214,7 +221,7 @@ class _DirectClaim:
         if not isinstance(data, dict):
             raise ValueError('Invalid direct update')
         old = json.loads(self._raw)
-        if (set(data) - {'kind', 'revision', 'parent_checkpoint', 'invitation', 'status', 'intent', 'child_id', 'child_checkpoint', 'parent_notification', 'rejection'}
+        if (set(data) - {'kind', 'revision', 'parent_checkpoint', 'invitation', 'status', 'intent', 'child_id', 'child_checkpoint', 'parent_notification', 'parent_observed', 'rejection'}
                 or any(data.get(k) != old.get(k) for k in ('kind', 'revision', 'parent_checkpoint', 'invitation'))
                 or data.get('status') not in _DIRECT_TRANSITIONS.get(old.get('status'), set())
                 or data.get('parent_notification') not in ('none', 'sending', 'sent')):
@@ -228,7 +235,9 @@ class _DirectClaim:
             data = {**data, 'child_checkpoint': None}
             checkpoint = None
         parent = data['parent_checkpoint']
-        if (checkpoint is not None and (not _signed_out_checkpoint(self.domain, checkpoint, allow_read_only=status in ('closing', 'draining'))
+        if (not isinstance(data.get('parent_observed', False), bool)
+                or (old.get('parent_observed') is True and data.get('parent_observed') is not True)
+                or checkpoint is not None and (not _signed_out_checkpoint(self.domain, checkpoint, allow_read_only=status in ('closing', 'draining'))
                     or checkpoint.get('conversation_id') != child
                     or any(checkpoint.get(k) != parent.get(k) for k in ('issuer', 'endpoint', 'user_id', 'client_id', 'domain')))
                 or old.get('child_id') is not None and child != old['child_id']
@@ -250,7 +259,7 @@ class _DirectClaim:
             with db:
                 settled = status in ('closed_confirmed', 'declined_not_created', 'not_created') and previous != status
                 changed = db.execute('UPDATE receipts SET data = ?, expires = CASE WHEN ? THEN ? ELSE expires END WHERE ref = ? AND binding = ? AND data = ? AND (expires > ? OR ?)',
-                                     (encoded, settled, time.time() + _TTL, self.reference, self.binding, self._raw, time.time(), previous != 'pending')).rowcount
+                                     (encoded, settled, time.time() + _TTL if value.get('parent_observed') is True else _UNOBSERVED_EXPIRY, self.reference, self.binding, self._raw, time.time(), previous != 'pending')).rowcount
                 if changed != 1:
                     raise ValueError('Direct receipt changed or expired')
         self._raw, self.data = encoded, value
@@ -282,21 +291,32 @@ def cancel_expired_direct(domain, ref):
     with _database(domain) as db:
         with db:
             changed = db.execute('UPDATE receipts SET data = ?, expires = ? WHERE ref = ? AND binding = ? AND data = ? AND expires <= ?',
-                                 (updated, time.time() + _TTL, ref, binding, raw, time.time())).rowcount
+                                 (updated, _UNOBSERVED_EXPIRY, ref, binding, raw, time.time())).rowcount
             if changed != 1:
                 raise ValueError('Direct receipt changed')
     return json.loads(updated)
 
 
 def retire_direct(domain, ref, parent_checkpoint):
-    binding, raw, _, data = _direct_row(domain, ref)
-    if data.get('status') not in ('closed_confirmed', 'declined_not_created', 'not_created') or data.get('parent_checkpoint') != parent_checkpoint:
-        raise ValueError('Direct receipt is not settled for this parent')
-    with _database(domain) as db:
-        with db:
-            changed = db.execute('DELETE FROM receipts WHERE ref = ? AND binding = ? AND data = ?', (ref, binding, raw)).rowcount
-            if changed != 1:
-                raise ValueError('Direct receipt changed')
+    for _ in range(4):
+        binding, raw, _, data = _direct_row(domain, ref)
+        status = data.get('status')
+        if status not in ('draining', 'closed_confirmed', 'declined_not_created', 'not_created') or data.get('parent_checkpoint') != parent_checkpoint:
+            raise ValueError('Direct receipt is not settled for this parent')
+        if status == 'draining':
+            try:
+                _DirectClaim(domain, ref, binding, raw, data).update({**data, 'parent_observed': True})
+                return
+            except ValueError as exc:
+                if str(exc) != 'Direct receipt changed or expired':
+                    raise
+                continue
+        with _database(domain) as db:
+            with db:
+                changed = db.execute('DELETE FROM receipts WHERE ref = ? AND binding = ? AND data = ?', (ref, binding, raw)).rowcount
+                if changed == 1:
+                    return
+    raise ValueError('Direct receipt changed')
 
 
 @contextlib.contextmanager

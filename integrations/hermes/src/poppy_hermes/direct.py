@@ -64,7 +64,7 @@ async def _read(conversation, receipt):
     page = await conversation.read_events(wait=10, allow_cursor_replay=False)
     _delivered(conversation, page)
     closed = bool(receipt.data.get('status') == 'draining' or getattr(page, 'closed', False))
-    if getattr(page, 'closed', False) and not getattr(page, 'has_more', False):
+    if getattr(page, 'closed', False) and not getattr(page, 'has_more', False) and not getattr(page, 'working', False):
         _save(receipt, status='closed_confirmed', intent=None)
         print('The company confirmed the direct conversation is closed.')
         return False
@@ -155,7 +155,7 @@ async def run_direct(domain, reference):
                             return
                         raise
                     _delivered(child, page)
-                    state = ('draining' if page.has_more else 'closed_confirmed') if page.closed else 'open'
+                    state = ('draining' if page.has_more or page.working else 'closed_confirmed') if page.closed else 'open'
                     _save(receipt, status=state, child_id=child.conversation_id,
                           child_checkpoint=child.export_checkpoint(), intent=None)
                     if state == 'closed_confirmed':
@@ -201,7 +201,7 @@ async def _loop(child, receipt, *, ready):
             _save(receipt, intent={'operation': 'send', 'id': request_id})
             page = await child.send_user(text, message_id=request_id)
             _delivered(child, page)
-            if page.closed and not page.has_more:
+            if page.closed and not page.has_more and not page.working:
                 _save(receipt, status='closed_confirmed', intent=None)
                 return
             _save(receipt, status='draining' if page.closed else 'open', child_checkpoint=child.export_checkpoint(), intent=None)

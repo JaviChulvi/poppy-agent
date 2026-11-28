@@ -319,12 +319,11 @@ class Host:
                                                                         'Ask the user whether they still want to join before preparing another reference.')
                         if status == 'draining':
                             conversation.direct_settlement['message'] = 'The child is closed; its private terminal may still have unread company messages.'
-                        else:
-                            try:
-                                from .continuation import retire_direct
-                                await asyncio.to_thread(retire_direct, conversation.domain, direct_ref, direct['parent_checkpoint'])
-                            except Exception:
-                                pass
+                        try:
+                            from .continuation import retire_direct
+                            await asyncio.to_thread(retire_direct, conversation.domain, direct_ref, direct['parent_checkpoint'])
+                        except Exception:
+                            pass
                     elif action == 'talk_directly':
                         return {'success': True, 'session': handle, 'reference': direct_ref,
                                 'command': 'poppy-hermes-auth direct-conversation ' + shlex.quote(conversation.domain) + ' --reference ' + direct_ref,

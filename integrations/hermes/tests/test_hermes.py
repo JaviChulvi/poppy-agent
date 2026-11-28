@@ -2650,7 +2650,8 @@ def test_direct_parent_reads_confirm_only_matching_child(monkeypatch):
         confirmations.append(child)
         data['status'] = 'draining'
     monkeypatch.setattr(store, 'confirm_direct_closed', confirm)
-    monkeypatch.setattr(store, 'retire_direct', lambda *args: pytest.fail('draining receipt must remain private and readable'))
+    acknowledgements = []
+    monkeypatch.setattr(store, 'retire_direct', lambda *args: acknowledgements.append(args))
     class Parent:
         domain = 'example.com'
         conversation_id = 'parent'
@@ -2674,6 +2675,7 @@ def test_direct_parent_reads_confirm_only_matching_child(monkeypatch):
         parent.event = 'child'
         assert host.call('read', session='handle')['success'] and confirmations == ['child']
         assert host.call('send', session='handle', text='hello')['error'] == 'direct_parent_refresh_required'
+        assert acknowledgements == [('example.com', 'reference', {'id': 'parent'})] and data['status'] == 'draining'
     finally:
         host.loop.call_soon_threadsafe(host.loop.stop)
         host.thread.join(timeout=2)

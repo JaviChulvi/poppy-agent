@@ -83,8 +83,9 @@ def test_oversized_response_never_acknowledged():
         direct._delivered(Conversation(), page)
 
 
+@pytest.mark.parametrize('working', [False, True])
 @pytest.mark.parametrize('retry,rejected', [(False, False), (True, False), (False, True), (True, True)])
-def test_invitation_opens_company_first_and_persists_before_send(monkeypatch, retry, rejected):
+def test_invitation_opens_company_first_and_persists_before_send(monkeypatch, retry, rejected, working):
     import contextlib
     from poppy_hermes import continuation
 
@@ -135,7 +136,7 @@ def test_invitation_opens_company_first_and_persists_before_send(monkeypatch, re
             if rejected:
                 raise direct.ProtocolError('rejected', status_code=400, code='invalid_request')
             self.conversation_id = 'child'
-            return SimpleNamespace(closed=False, has_more=False, working=False,
+            return SimpleNamespace(closed=working, has_more=False, working=working,
                                    model_dump=lambda **kw: {'events': []})
         def acknowledge_events(self): pass
         def export_checkpoint(self): return {'conversation_id': 'child'}
@@ -149,7 +150,7 @@ def test_invitation_opens_company_first_and_persists_before_send(monkeypatch, re
         if rejected:
             assert receipt.data['status'] == 'not_created' and receipt.data['rejection'] == 'invalid_request'
         else:
-            assert receipt.data['status'] == 'open' and receipt.data['intent'] is None
+            assert receipt.data['status'] == ('draining' if working else 'open') and receipt.data['intent'] is None
     assert len(calls) == 1
 
 
@@ -233,3 +234,40 @@ def test_empty_coverage_does_not_prompt_for_extra_approval(monkeypatch):
         def approve_task_coverage(self, authorize, *, task): assert authorize({'excluded_tasks': []})
     monkeypatch.setattr('builtins.input', lambda _: pytest.fail('unexpected extra approval'))
     assert asyncio.run(direct._review(Conversation(), 'hello'))
+
+
+def test_closed_but_working_send_keeps_cursor_for_followup(monkeypatch):
+    class Receipt:
+        data = {'status': 'open', 'intent': None}
+        def update(self, value): self.data = value
+    class Conversation:
+        async def task_coverage(self): return None
+        def approve_task_coverage(self, callback, *, task): assert callback(None)
+        async def send_user(self, text, *, message_id):
+            return SimpleNamespace(closed=True, has_more=False, working=True,
+                                   model_dump=lambda **kw: {'events': []})
+        def acknowledge_events(self): pass
+        def export_checkpoint(self): return {'cursor': 'next'}
+    answers = iter(['SEND', 'LEAVE'])
+    monkeypatch.setattr('builtins.input', lambda _: next(answers))
+    monkeypatch.setattr(direct, '_words', lambda: 'hello')
+    receipt = Receipt()
+    asyncio.run(direct._loop(Conversation(), receipt, ready=True))
+    assert receipt.data['status'] == 'draining'
+    assert receipt.data['child_checkpoint']['cursor'] == 'next'
+
+
+def test_closed_but_working_read_does_not_finish():
+    class Receipt:
+        data = {'status': 'open', 'intent': None}
+        def update(self, value): self.data = value
+    class Conversation:
+        async def read_events(self, *, wait, allow_cursor_replay):
+            return SimpleNamespace(closed=True, has_more=False, working=True,
+                                   model_dump=lambda **kw: {'events': []})
+        def acknowledge_events(self): pass
+        def export_checkpoint(self): return {'cursor': 'next'}
+    receipt = Receipt()
+    assert not asyncio.run(direct._read(Conversation(), receipt))
+    assert receipt.data['status'] == 'draining'
+    assert receipt.data['child_checkpoint']['cursor'] == 'next'

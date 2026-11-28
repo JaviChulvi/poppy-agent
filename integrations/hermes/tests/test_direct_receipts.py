@@ -108,14 +108,14 @@ def test_expired_open_remains_usable_until_confirmed_and_retired(state):
     with pytest.raises(ValueError): get_direct('example.com', ref)
 
 
-def test_expired_never_dispatched_compacts_and_settled_is_reclaimed(state):
+def test_expired_never_dispatched_compacts_and_settled_is_retained(state):
     pending = save_direct('example.com', PARENT, None)
     with sqlite3.connect(state / 'continuations.sqlite3') as db: db.execute('UPDATE receipts SET expires = 0')
     save('example.com', {}, {})
     assert get_direct('example.com', pending)['status'] == 'not_created'
     with sqlite3.connect(state / 'continuations.sqlite3') as db: db.execute('UPDATE receipts SET expires = 0 WHERE ref=?', (pending,))
-    save('example.com', {}, {})
-    with pytest.raises(ValueError): get_direct('example.com', pending)
+    for _ in range(3): save('example.com', {}, {})
+    assert get_direct('example.com', pending)['status'] == 'not_created'
 
 
 def test_terminal_lock_is_process_exclusive_but_not_global(state):
@@ -202,3 +202,67 @@ def test_empty_invitation_reason_and_opening_to_draining(state):
         assert item.data['status'] == 'draining'
         with pytest.raises(ValueError): item.update({**item.data, 'status':'open'})
         item.update({**item.data, 'status':'closed_confirmed'})
+
+
+@pytest.mark.parametrize('status', ['closed_confirmed', 'declined_not_created', 'not_created'])
+def test_unobserved_settled_receipts_survive_age_and_churn_without_active_quota(state, monkeypatch, status):
+    import poppy_hermes.continuation as module
+    ref = save_direct('example.com', PARENT, None)
+    with claim_direct('example.com', ref) as item:
+        if status == 'closed_confirmed':
+            item.update({**item.data, 'status':'opening', 'intent':{'operation':'open','id':'opening'}})
+            item.update({**item.data, 'status':'closed_confirmed', 'child_id':'child', 'intent':None})
+        else:
+            item.update({**item.data, 'status':status})
+    with sqlite3.connect(state / 'continuations.sqlite3') as db: db.execute('UPDATE receipts SET expires = 0 WHERE ref=?', (ref,))
+    monkeypatch.setattr(module, '_MAX', 2)
+    first = save_direct('example.com', PARENT, None)
+    second = save_direct('example.com', PARENT, None)
+    with pytest.raises(ValueError, match='limit'): save_direct('example.com', PARENT, None)
+    assert get_direct('example.com', ref)['status'] == status
+    with sqlite3.connect(state / 'continuations.sqlite3') as db:
+        assert db.execute('SELECT expires FROM receipts WHERE ref=?', (ref,)).fetchone()[0] > 1e11
+    assert get_direct('example.com', first)['status'] == get_direct('example.com', second)['status'] == 'pending'
+    # Account receipts have a separate quota.
+    assert save('example.com', {}, {})
+
+
+def test_parent_observation_during_drain_preserves_child_until_drained(state):
+    from poppy_hermes.continuation import retire_direct
+    ref = save_direct('example.com', PARENT, None)
+    with claim_direct('example.com', ref) as item:
+        item.update({**item.data, 'status':'opening', 'intent':{'operation':'open','id':'opening'}})
+        item.update({**item.data, 'status':'draining', 'intent':None, 'child_id':'child',
+                     'child_checkpoint':{**PARENT,'conversation_id':'child'}})
+    retire_direct('example.com', ref, PARENT)
+    assert get_direct('example.com', ref)['parent_observed'] is True
+    with claim_direct('example.com', ref) as item:
+        assert item.data['status'] == 'draining' and item.data['child_checkpoint']['conversation_id'] == 'child'
+        with pytest.raises(ValueError): item.update({**item.data, 'parent_observed':False})
+        item.update({**item.data, 'status':'closed_confirmed'})
+    with sqlite3.connect(state / 'continuations.sqlite3') as db: db.execute('UPDATE receipts SET expires=0 WHERE ref=?', (ref,))
+    save('example.com', {}, {})
+    with pytest.raises(ValueError): get_direct('example.com', ref)
+
+
+def test_parent_ack_retries_concurrent_draining_cursor_advance(state, monkeypatch):
+    import poppy_hermes.continuation as module
+    ref = save_direct('example.com', PARENT, None)
+    with claim_direct('example.com', ref) as item:
+        item.update({**item.data, 'status':'opening', 'intent':{'operation':'open','id':'opening'}})
+        item.update({**item.data, 'status':'draining', 'intent':None, 'child_id':'child',
+                     'child_checkpoint':{**PARENT, 'conversation_id':'child', 'cursor':'c1'}})
+    original = module._DirectClaim.update
+    injected = []
+    def racing_update(self, data):
+        if data.get('parent_observed') and not injected:
+            injected.append(True)
+            with claim_direct('example.com', ref) as other:
+                checkpoint = {**other.data['child_checkpoint'], 'cursor':'c2'}
+                original(other, {**other.data, 'child_checkpoint':checkpoint})
+        return original(self, data)
+    monkeypatch.setattr(module._DirectClaim, 'update', racing_update)
+    module.retire_direct('example.com', ref, PARENT)
+    latest = get_direct('example.com', ref)
+    assert injected and latest['parent_observed'] is True
+    assert latest['status'] == 'draining' and latest['child_checkpoint']['cursor'] == 'c2'
