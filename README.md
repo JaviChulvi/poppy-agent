@@ -24,6 +24,23 @@ Discovery returns `DiscoveryError` with `code="http_error"`, `status_code=429` a
 
 The SDK implements discovery of Poppy 1.0 and 0.4 and verifies issuer metadata before returning. It does not depend on another Poppy SDK; it uses HTTP and cryptography libraries. The HTTP transport currently pins httpx and httpcore to tested versions because public-address socket pinning uses an internal pool hook. It uses HTTPS, public-only DNS and pinned connections, bounded metadata responses and timeouts. Discovery checks identity and security-relevant fields but is not a complete conformance validator; for example, it accepts missing descriptive text. Metadata is untrusted and describes advertised capabilities; it does not establish a session, authorize account access or prove an interface works. Callers can pass `authorize_url=` (a synchronous callback returning exactly `True`) to approve each metadata URL before it is fetched, and `user_agent=` to identify requests. The callback runs on a worker thread outside the SDK network deadline so that policies can honor crawl delays. Callers must bound its runtime and secure any network requests it makes itself; a timed-out thread cannot be forcibly cancelled. Refusals raise `url_not_authorized`.
 
+## Optional hosted identity
+
+An operator may enroll with a trusted identity provider instead of publishing a client document and JWKS manually. The SDK generates and retains the P-256 private key locally; the provider receives only its public key. This optional file-backed client requires a POSIX system and protects its state with owner-only permissions. Secure and back up the state file: it contains the identity key and local user identifier.
+
+```python
+from poppy_agent.identity import HostedIdentityClient
+
+identity = HostedIdentityClient("https://identity.example", "/private/path/identity.json")
+registration = identity.enroll(invitation="YOUR_INVITATION", ask=False)
+client_id = registration["client_id"]
+signer = identity.signer()  # pass to the existing SDK conversation or OAuth APIs
+# Later: identity.rotate() or identity.retire()
+# Restart: HostedIdentityClient(None, "/private/path/identity.json")
+```
+
+The provider URL must be a trusted HTTPS base URL; a path prefix is supported. The host must still derive a distinct pairwise user ID per company from the stored local user ID. Rotation and retirement require the existing private key. The SDK saves pending completion requests before sending them: if a request fails or its result is uncertain, retry the same operation on the same state file. While an operation is pending, signing is disabled. The provider must support exact completion replay; a permanently unavailable provider or rejected/expired challenge can require operator intervention. Do not print or send the state file or invitation to a model.
+
 ## Search a company index
 
 The SDK can also query an operator-configured Poppy Search service without Hermes:

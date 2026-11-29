@@ -19,7 +19,7 @@ from poppy_agent.oauth import DeviceSignIn, DirectSignIn, OAuthError, Tokens, _u
 from poppy_agent.openapi import ReadOnlyAPI
 from poppy_agent.session import SignedOutSession
 from .continuation import DirectConsoleError
-from .host import _identity
+from .host import _identity, _identity_ids
 from .loopback import DirectLoopback
 
 
@@ -36,8 +36,7 @@ def _state(domain):
     info = root.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise ValueError('State directory is not private')
-    user = os.environ['POPPY_USER_ID']
-    client = os.environ['POPPY_CLIENT_ID']
+    user, client = _identity_ids()
     key = hashlib.sha256(json.dumps([domain.lower().rstrip('.'), user, client]).encode()).hexdigest()
     return root, root / ('oauth-' + key + '.json')
 
@@ -986,8 +985,8 @@ async def _feedback(root, domain):
     reference = input('Stable local task reference (reuse for this unmet task): ').strip()
     if not reference or len(reference) > 200 or any(ord(c) < 32 or ord(c) == 127 for c in reference):
         raise ValueError('Invalid task reference')
-    key = hashlib.sha256(json.dumps([domain.lower().rstrip('.'), os.environ['POPPY_USER_ID'],
-                                     os.environ['POPPY_CLIENT_ID'], reference], ensure_ascii=True).encode()).hexdigest()
+    user, client = _identity_ids()
+    key = hashlib.sha256(json.dumps([domain.lower().rstrip('.'), user, client, reference], ensure_ascii=True).encode()).hexdigest()
     marker = root / ('feedback-' + key + '.json')
     if os.path.lexists(marker):
         print('This task reference is already reserved; a prior report may have been sent. Do not resend.')

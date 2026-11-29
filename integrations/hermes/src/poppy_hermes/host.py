@@ -24,10 +24,47 @@ from poppy_agent.conversation import CloseOutcomeUnknown, HandoffOutcomeUnknown,
 _IDENTITY_VARIABLES = ("POPPY_CLIENT_ID", "POPPY_KEY_PATH", "POPPY_KEY_ID", "POPPY_USER_ID")
 
 
+def _hosted_identity():
+    from poppy_agent.identity import HostedIdentityClient
+    root = Path(os.environ.get("POPPY_STATE_DIR", str(Path.home() / ".local/state/poppy-agent")))
+    return HostedIdentityClient(None, root / "hosted-identity.json")
+
+
+def _identity_ids():
+    if any(os.environ.get(name) for name in _IDENTITY_VARIABLES):
+        user, client = os.environ.get("POPPY_USER_ID"), os.environ.get("POPPY_CLIENT_ID")
+    else:
+        from poppy_agent.identity import IdentityError
+        try:
+            status = _hosted_identity().status()
+        except (IdentityError, OSError) as exc:
+            raise ValueError("Identity not configured") from exc
+        user, client = status.get("user_id"), status.get("client_id")
+    if not all(isinstance(value, str) and value for value in (user, client)):
+        raise ValueError("Identity not configured")
+    return user, client
+
+
 def identity_configured():
-    return os.environ.get("POPPY_SINGLE_USER") == "1" and all(
-        os.environ.get(name) for name in _IDENTITY_VARIABLES
-    )
+    if os.environ.get("POPPY_SINGLE_USER") != "1":
+        return False
+    if any(os.environ.get(name) for name in _IDENTITY_VARIABLES):
+        return all(os.environ.get(name) for name in _IDENTITY_VARIABLES)
+    from poppy_agent.identity import IdentityError
+    try:
+        status = _hosted_identity().status()
+        return status.get("status") == "active" and not status.get("pending")
+    except (OSError, ValueError, IdentityError):
+        return False
+
+
+def _ask_profile():
+    profile = os.environ.get("POPPY_UCP_ASK_PROFILE_URL") or os.environ.get("POPPY_UCP_PROFILE_URL")
+    if profile or any(os.environ.get(name) for name in _IDENTITY_VARIABLES):
+        return profile
+    if identity_configured():
+        return _hosted_identity().status().get("ask_url")
+    return None
 
 
 def identity_error(*, catalog=False):
@@ -37,7 +74,7 @@ def identity_error(*, catalog=False):
     if catalog and not os.environ.get("POPPY_UCP_PROFILE_URL"):
         missing.append("POPPY_UCP_PROFILE_URL")
     return {"success": False, "error": "identity_not_configured", "missing_configuration": missing,
-            "message": "Ask the operator to configure these values in the Hermes process running the Poppy tools only if it serves one user. Do not enable single-user mode on a multi-user gateway. A chat client's shell environment may not reach the gateway. Do not provide private keys in chat."}
+            "message": "Ask the operator to configure the identity in the Hermes process running the Poppy tools only if it serves one user. A hosted identity or all listed bring-your-own values can be used. Do not enable single-user mode on a multi-user gateway. A chat client's shell environment may not reach the gateway. Do not provide invitations or private keys in chat."}
 
 
 def _handoff_authorized(conversation):
@@ -90,13 +127,15 @@ def _pairwise_user_id(path, user_id, issuer):
 
 
 def _identity(domain, *, destinations_env="POPPY_CONVERSATION_DESTINATIONS"):
-    client_id = os.environ.get("POPPY_CLIENT_ID")
-    key_path = os.environ.get("POPPY_KEY_PATH")
-    key_id = os.environ.get("POPPY_KEY_ID")
-    user_id = os.environ.get("POPPY_USER_ID")
-    if os.environ.get("POPPY_SINGLE_USER") != "1" or not all((client_id, key_path, key_id, user_id)):
+    if not identity_configured():
         raise ValueError("Identity not configured")
-    signer = Signer(load_pem_private_key(Path(key_path).read_bytes(), password=None), key_id)
+    if any(os.environ.get(name) for name in _IDENTITY_VARIABLES):
+        user_id, client_id = _identity_ids()
+        signer = Signer(load_pem_private_key(Path(os.environ["POPPY_KEY_PATH"]).read_bytes(), password=None), os.environ["POPPY_KEY_ID"])
+    else:
+        hosted = _hosted_identity()
+        user_id, client_id = _identity_ids()
+        signer = hosted.signer()
     root = Path(os.environ.get("POPPY_STATE_DIR", str(Path.home() / ".local/state/poppy-agent")))
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     root_stat = root.lstat()
@@ -192,7 +231,7 @@ class Host:
 
     async def _ask(self, domain, question, *, followup, origin):
         from .continuation import _TTL
-        profile_url = os.environ.get("POPPY_UCP_ASK_PROFILE_URL") or os.environ.get("POPPY_UCP_PROFILE_URL")
+        profile_url = _ask_profile()
         if not identity_configured() or not profile_url:
             error = identity_error()
             if not profile_url:
@@ -210,7 +249,8 @@ class Host:
             self.ask_sessions = {key: value for key, value in self.ask_sessions.items() if value[0] > now}
             client_id, signer, pairwise, authorize = _identity(domain, destinations_env="POPPY_ASK_DESTINATIONS")
             public_key = signer.key.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
-            config = tuple(os.environ.get(name) for name in (*_IDENTITY_VARIABLES, "POPPY_UCP_PROFILE_URL", "POPPY_UCP_ASK_PROFILE_URL", "POPPY_ASK_DESTINATIONS")) + (hashlib.sha256(public_key).digest(),)
+            user_id, _ = _identity_ids()
+            config = (user_id, client_id, profile_url, os.environ.get("POPPY_ASK_DESTINATIONS"), getattr(signer, "key_id", None), hashlib.sha256(public_key).digest())
             key = (origin, domain.lower().rstrip('.'), config) if origin is not None else None
             if key is not None and key in self.ask_busy:
                 key = None
