@@ -18,6 +18,8 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 
+_MAX_OPERATION_REVISIONS = 1024
+
 _ID = re.compile(r"^[A-Za-z0-9_-]{1,256}$")
 _POST_REJECTIONS = {
     (400, "invalid_session"), (400, "session_ended"),
@@ -177,6 +179,7 @@ class SignedOutConversation:
         self._operation_binding = None
         self._operation_revisions = {}
         self._completed_operations = set()
+        self._submitted_operations = set()
         self._uncertain_operations = set()
         self._operation_latest = {}
         self._approval_expiry = None
@@ -704,6 +707,14 @@ class SignedOutConversation:
             if acknowledged:
                 self._operation_delivered = True
                 self._operation_before_page = None
+                kind = self.uncertain_send_kind
+                if kind and len(kind) == 4:
+                    key = (kind[3]["operation_id"], kind[3]["revision"])
+                    if key in self._completed_operations and key in self._uncertain_operations:
+                        self.uncertain_message_id = self.uncertain_text = self.uncertain_cursor = self.uncertain_wait = None
+                        self.uncertain_endpoint = self._uncertain_path = self._uncertain_identity = None
+                        self.uncertain_send_kind = None
+                self._uncertain_operations.difference_update(self._completed_operations)
             else:
                 self._discard_operation_page()
             self._pending_events = None
@@ -731,6 +742,11 @@ class SignedOutConversation:
         return (self.endpoint, self.conversation_id, self.client_id, self.issuer, self.user_id,
                 self._account_key, self._account_tokens is not None, self.sid)
 
+    def _check_operation_capacity(self, key):
+        if (key not in self._operation_revisions and key not in self._completed_operations
+                and len(self._operation_revisions.keys() | self._completed_operations) >= _MAX_OPERATION_REVISIONS):
+            raise ProtocolError("Operation revision limit reached")
+
     def _capture_operation(self, message):
         extensions = message.get("extensions", {})
         data = extensions.get("operations") if isinstance(extensions, dict) else None
@@ -738,7 +754,9 @@ class SignedOutConversation:
             return
         decline = data.get("declined")
         if isinstance(decline, dict) and all(isinstance(decline.get(k), str) and _ID.fullmatch(decline[k]) for k in ("operation_id", "revision")):
-            self._completed_operations.add((decline["operation_id"], decline["revision"]))
+            key = (decline["operation_id"], decline["revision"])
+            self._check_operation_capacity(key)
+            self._completed_operations.add(key)
             if self._operation and (decline["operation_id"], decline["revision"]) == (self._operation["operation_id"], self._operation["revision"]):
                 self._operation = self._operation_binding = None
         operation = data.get("operation")
@@ -755,9 +773,10 @@ class SignedOutConversation:
         except ValueError as exc:
             raise ProtocolError("Invalid operation expiry") from exc
         key = (operation["operation_id"], operation["revision"])
-        if key in self._completed_operations:
+        if key in self._completed_operations or key in self._submitted_operations:
             return
-        terms = json.dumps([operation["terms"], operation["expires_at"]], sort_keys=True, allow_nan=False)
+        self._check_operation_capacity(key)
+        terms = hashlib.sha256(json.dumps([operation["terms"], operation["expires_at"]], sort_keys=True, allow_nan=False).encode()).digest()
         if key in self._operation_revisions and self._operation_revisions[key] != terms:
             raise ProtocolError("Operation revision changed terms")
         latest = self._operation_latest.get(operation["operation_id"])
@@ -774,6 +793,10 @@ class SignedOutConversation:
         if not self._active or self._lock.locked() or self.uncertain_message_id or self._operation_binding != self._operation_owner():
             return None
         if self._uncertain_operations or not self._operation_page_ready or not self._operation_delivered:
+            return None
+        if (self._operation is None
+                or (self._operation["operation_id"], self._operation["revision"]) in self._submitted_operations
+                or datetime.fromisoformat(self._operation["expires_at"].replace("Z", "+00:00")) <= datetime.now(timezone.utc)):
             return None
         return copy.deepcopy(self._operation)
 
@@ -896,7 +919,8 @@ class SignedOutConversation:
                 if retry and (kind[3]["operation_id"], kind[3]["revision"]) in self._completed_operations:
                     raise ValueError("Approval was declined; reconcile the outcome")
                 if not retry:
-                    if (not self._operation_page_ready or not self._operation_delivered or self._read_only or operation_preview != self._operation or self._operation_binding != self._operation_owner()
+                    if ((kind[3]["operation_id"], kind[3]["revision"]) in self._submitted_operations
+                            or not self._operation_page_ready or not self._operation_delivered or self._read_only or operation_preview != self._operation or self._operation_binding != self._operation_owner()
                             or datetime.fromisoformat(operation_preview["expires_at"].replace("Z", "+00:00")) <= datetime.now(timezone.utc)):
                         raise ValueError("Operation changed or expired")
                     self._approval_expiry = datetime.fromisoformat(operation_preview["expires_at"].replace("Z", "+00:00"))
@@ -931,7 +955,7 @@ class SignedOutConversation:
                         self.uncertain_send_kind = None
                     raise
                 if len(kind) == 4:
-                    self._uncertain_operations.add(kind[3]["operation_id"])
+                    self._uncertain_operations.add((kind[3]["operation_id"], kind[3]["revision"]))
                 self.uncertain_message_id, self.uncertain_text = message_id, text
                 self.uncertain_cursor, self.uncertain_wait = request_cursor, wait
                 self.uncertain_endpoint = self.endpoint
@@ -947,7 +971,7 @@ class SignedOutConversation:
             self._uncertain_identity = None
             self.uncertain_send_kind = None
             if len(kind) == 4:
-                self._completed_operations.add((kind[3]["operation_id"], kind[3]["revision"]))
+                self._submitted_operations.add((kind[3]["operation_id"], kind[3]["revision"]))
             if (len(kind) == 4 and self._operation and
                     (self._operation["operation_id"], self._operation["revision"]) ==
                     (kind[3]["operation_id"], kind[3]["revision"])):

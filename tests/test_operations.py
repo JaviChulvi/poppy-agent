@@ -23,6 +23,12 @@ def test_conversation_operation_user_consent_and_retry(monkeypatch):
     async def safe(url):
         pass
     async def handler(request):
+        if request.method == 'GET':
+            return httpx.Response(200, json={'conversation_id': 'conv', 'cursor': 'evt_2', 'has_more': False,
+                'working': False, 'closed': False, 'handoff': 'none', 'responder': 'agent', 'events': [
+                    {'id': 'evt_2', 'type': 'message', 'created_at': '2026-01-01T00:00:00Z',
+                     'message': {'id': 'msg_2', 'role': 'company', 'author': {'type': 'agent'},
+                        'extensions': {'operations': {'declined': {'operation_id': 'op_1', 'revision': 'rev_1'}}}}}]})
         body = json.loads(request.content)
         requests.append(body)
         assert request.headers['poppy-extensions'] == '"operations";v="3"'
@@ -66,6 +72,10 @@ def test_conversation_operation_user_consent_and_retry(monkeypatch):
             await conv.retry_operation()
             assert requests[1] == requests[2]
             assert requests[1]['message']['extensions']['operations']['approval']['approver'] == 'user'
+            conv.acknowledge_events()
+            assert conv._uncertain_operations
+            await conv.read_events(wait=0); conv.acknowledge_events()
+            assert not conv._uncertain_operations
     asyncio.run(run())
 
 
@@ -137,12 +147,21 @@ def test_operation_revision_pages_and_uncertain_decline(monkeypatch):
                 await conv.approve_operation('op', 'B', authorize=lambda _: True)
             with pytest.raises(OutcomeUnknown):
                 await conv.approve_operation('op', 'C', authorize=lambda _: True, wait=0)
+            pages.append(page([event(9, declined='other')]))
+            await conv.read_events(wait=0); conv.acknowledge_events()
+            assert conv._uncertain_operations and conv.uncertain_message_id
+            old_cursor = conv.cursor
             pages.append(page([event(6, declined='C')]))
-            await conv.read_events(wait=0)
-            conv.acknowledge_events()
-            with pytest.raises(ValueError, match='declined'):
+            await conv.read_events(wait=0); conv.discard_pending_events(); conv.cursor = old_cursor
+            assert conv._uncertain_operations and conv.uncertain_message_id
+            pages.append(page([event(6, declined='C')]))
+            await conv.read_events(wait=0); conv.acknowledge_events()
+            with pytest.raises(ValueError, match='No uncertain'):
                 await conv.retry_operation()
-            assert conv.pending_operation() is None
+            assert not conv._uncertain_operations and conv.uncertain_message_id is None
+            pages.append(page([event(10, 'D')]))
+            await conv.read_events(wait=0); conv.acknowledge_events()
+            assert conv.pending_operation()['revision'] == 'D'
     asyncio.run(run())
 
 
@@ -171,3 +190,71 @@ def test_operations_require_opt_in_and_are_not_declared_for_direct(monkeypatch):
             await conv.start_direct('parent', text='Hello', wait=0)
         assert headers == [None, None]
     asyncio.run(run())
+
+
+def test_accepted_operation_survives_discard_and_new_revision_is_reviewable(monkeypatch):
+    expiry = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+    def event(n, revision, expires=expiry):
+        return {'id': 'event_' + str(n), 'type': 'message', 'created_at': '2026-01-01T00:00:00Z',
+                'message': {'id': 'msg_' + str(n), 'role': 'company', 'author': {'type': 'agent'},
+                            'extensions': {'operations': {'operation': {'operation_id': 'op', 'revision': revision,
+                                'terms': {'amount': n}, 'expires_at': expires}}}}}
+    def page(events, cursor):
+        return {'conversation_id': 'conv', 'cursor': cursor, 'events': events, 'has_more': False,
+                'working': False, 'closed': False, 'handoff': 'none', 'responder': 'agent'}
+    replies = [page([event(1, 'A')], 'event_1'), page([], 'event_2'),
+               page([], 'event_2'), page([event(3, 'B')], 'event_3'),
+               page([event(4, 'C', (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat())], 'event_4')]
+    requests = []
+    async def discover(domain):
+        return SimpleNamespace(identifier='https://example.com', protocol_version='1.0', document={
+            'organization': {'name': 'Example', 'domain': 'example.com'},
+            'extensions': {'operations': [{'version': '3'}]},
+            'agent': {'protocols': [{'type': 'poppy', 'endpoint': 'https://example.com/conversations'}]}})
+    async def handler(request):
+        requests.append(request)
+        return httpx.Response(201 if len(requests) == 1 else (202 if request.method == 'POST' else 200), json=replies.pop(0))
+    async def safe(url): pass
+    monkeypatch.setattr(poppy_agent, 'discover_async', discover)
+    monkeypatch.setattr(poppy_agent, '_assert_safe_url', safe)
+    monkeypatch.setattr(poppy_agent, '_safe_client', lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    async def run():
+        signer = Signer(ec.generate_private_key(ec.SECP256R1()), 'key')
+        async with SignedOutConversation('example.com', client_id='https://agent.example/id', pairwise_user_id='user', signer=signer, enable_operations=True) as conv:
+            await conv.send('Request', wait=0); conv.acknowledge_events()
+            assert conv.pending_operation()['revision'] == 'A'
+            old_cursor = conv.cursor
+            await conv.approve_operation('op', 'A', authorize=lambda _: True, wait=0)
+            conv.discard_pending_events(); conv.cursor = old_cursor
+            await conv.read_events(wait=0); conv.acknowledge_events()
+            assert conv.pending_operation() is None
+            with pytest.raises(ValueError):
+                await conv.approve_operation('op', 'A', authorize=lambda _: pytest.fail('must not ask'))
+            await conv.read_events(wait=0); conv.acknowledge_events()
+            assert conv.pending_operation()['revision'] == 'B'
+            await conv.read_events(wait=0); conv.acknowledge_events()
+            assert conv.pending_operation() is None
+        assert len([request for request in requests if request.method == 'POST']) == 2
+    asyncio.run(run())
+
+
+def test_operation_metadata_is_bounded_and_hashes_terms(monkeypatch):
+    import poppy_agent.conversation as module
+    monkeypatch.setattr(module, '_MAX_OPERATION_REVISIONS', 3)
+    signer = Signer(ec.generate_private_key(ec.SECP256R1()), 'key')
+    conv = SignedOutConversation('example.com', client_id='https://agent.example/id', pairwise_user_id='user', signer=signer, enable_operations=True)
+    conv.endpoint, conv.conversation_id, conv.issuer, conv.user_id, conv.sid = 'https://example.com', 'conv', 'issuer', 'user', 'sid'
+    conv.company = SimpleNamespace(document={'organization': {'name': 'Example'}})
+    expiry = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+    def proposed(revision):
+        return {'extensions': {'operations': {'operation': {'operation_id': 'op', 'revision': revision,
+                    'terms': {'large': 'x' * 10000}, 'expires_at': expiry}}}}
+    conv._capture_operation(proposed('a'))
+    assert len(conv._operation_revisions[('op', 'a')]) == 32
+    for revision in ('b', 'c'):
+        conv._capture_operation({'extensions': {'operations': {'declined': {'operation_id': 'op', 'revision': revision}}}})
+    with pytest.raises(module.ProtocolError, match='limit'):
+        conv._capture_operation(proposed('d'))
+    with pytest.raises(module.ProtocolError, match='limit'):
+        conv._capture_operation({'extensions': {'operations': {'declined': {'operation_id': 'op', 'revision': 'e'}}}})
+    assert len(conv._operation_revisions.keys() | conv._completed_operations) == 3
