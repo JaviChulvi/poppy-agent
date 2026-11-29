@@ -1066,6 +1066,9 @@ def test_hermes_empty_search_guides_retry_and_unverified_sites(monkeypatch):
     assert result["success"] and not result["results"]
     assert "Retry once" in result["guidance"]
     assert "only" in result["guidance"].lower() and "unverified" in result["guidance"]
+    later_page = json.loads(ctx.search({"query": "lodging", "offset": 5}))
+    assert later_page["success"] and not later_page["results"]
+    assert "guidance" not in later_page
 
 
 def test_hermes_discovery_reports_protocol_and_api_types(monkeypatch):

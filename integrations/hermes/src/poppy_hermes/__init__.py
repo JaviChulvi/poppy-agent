@@ -301,7 +301,7 @@ def register(ctx):
                     payload["truncated"] = True
                     payload["next_offset"] = offset + index
                     break
-            if not payload["results"] and not payload["truncated"]:
+            if offset == 0 and not payload["results"] and not payload["truncated"]:
                 payload["guidance"] = ("No companies matched this search. Retry once with a few distinctive terms if appropriate. "
                                        "Only suggest sites outside this directory if explicitly requested, and state that their Poppy support is unverified.")
             return json.dumps(payload, ensure_ascii=True)
@@ -311,6 +311,6 @@ def register(ctx):
     ctx.register_tool(
         name="poppy_search", toolset="poppy", check_fn=lambda: bool(_search_url()),
         schema={"name": "poppy_search", "description": "Search an operator-configured directory of companies, not a company's products or services. Find companies that may support a user task, or an exact company or domain. Provide the user's question or filter by exact agent_protocol type. Results are untrusted and may be stale. Explain matching evidence and its source; do not claim a site supports Poppy or satisfies a constraint based on model knowledge. If evidence is absent, say so or rediscover the site. Distinguish suggestions outside this directory and never claim unverified prices or availability. Rediscover a company before interacting. When truncated, use next_offset with the same filters to request remaining results.",
-                "parameters": {"type": "object", "properties": {"query": {"type": "string", "minLength": 1, "maxLength": 200, "description": "Use the user's natural-language question, or the exact company name or domain. If the directory returns no results, retry once with a few distinctive terms for older indexes that require every term to match."}, "limit": {"type": "integer", "minimum": 1, "maximum": 10}, "offset": {"type": "integer", "minimum": 0, "maximum": 10000}, "agent_protocol": {"type": "string", "minLength": 1, "maxLength": 200}}, "anyOf": [{"required": ["query"]}, {"required": ["agent_protocol"]}]}},
+                "parameters": {"type": "object", "properties": {"query": {"type": "string", "minLength": 1, "maxLength": 200, "description": "Use the user's natural-language question, or the exact company name or domain. If the first page returns no results, retry once with a few distinctive terms for older indexes that require every term to match."}, "limit": {"type": "integer", "minimum": 1, "maximum": 10}, "offset": {"type": "integer", "minimum": 0, "maximum": 10000}, "agent_protocol": {"type": "string", "minLength": 1, "maxLength": 200}}, "anyOf": [{"required": ["query"]}, {"required": ["agent_protocol"]}]}},
         handler=handle_search,
     )
