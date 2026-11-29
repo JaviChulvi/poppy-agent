@@ -24,9 +24,8 @@ class DirectConsoleError(ValueError):
 def _binding(domain):
     if os.environ.get('POPPY_SINGLE_USER') != '1' or not isinstance(domain, str) or not re.fullmatch(r'(?=.{1,253}\Z)[a-zA-Z0-9.-]+', domain):
         raise ValueError('Single-user identity and company domain required')
-    user, client = (os.environ.get(name) for name in ('POPPY_USER_ID', 'POPPY_CLIENT_ID'))
-    if not user or not client:
-        raise ValueError('Identity not configured')
+    from .host import _identity_ids
+    user, client = _identity_ids()
     return hashlib.sha256(json.dumps([domain.lower().rstrip('.'), user, client], ensure_ascii=True).encode()).hexdigest()
 
 
@@ -115,10 +114,12 @@ def save(domain, checkpoint, authorization):
 
 
 def _signed_out_checkpoint(domain, checkpoint, *, allow_read_only=False):
+    from .host import _identity_ids
+    _, client = _identity_ids()
     keys = {'version', 'domain', 'client_id', 'issuer', 'endpoint', 'user_id', 'account_key', 'conversation_id', 'cursor', 'protocol_version'}
     return (isinstance(checkpoint, dict) and set(checkpoint) == keys
             and type(checkpoint.get('version')) is int and checkpoint['version'] in ((1, 2) if allow_read_only else (1,))
-            and checkpoint.get('domain') == domain and checkpoint.get('client_id') == os.environ.get('POPPY_CLIENT_ID')
+            and checkpoint.get('domain') == domain and checkpoint.get('client_id') == client
             and checkpoint.get('account_key') is None
             and all(isinstance(checkpoint.get(k), str) and checkpoint[k] for k in ('issuer', 'endpoint', 'user_id', 'conversation_id', 'protocol_version'))
             and (checkpoint.get('cursor') is None or isinstance(checkpoint['cursor'], str)))

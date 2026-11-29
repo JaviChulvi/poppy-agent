@@ -30,6 +30,21 @@ def _hosted_identity():
     return HostedIdentityClient(None, root / "hosted-identity.json")
 
 
+def _identity_ids():
+    if any(os.environ.get(name) for name in _IDENTITY_VARIABLES):
+        user, client = os.environ.get("POPPY_USER_ID"), os.environ.get("POPPY_CLIENT_ID")
+    else:
+        from poppy_agent.identity import IdentityError
+        try:
+            status = _hosted_identity().status()
+        except (IdentityError, OSError) as exc:
+            raise ValueError("Identity not configured") from exc
+        user, client = status.get("user_id"), status.get("client_id")
+    if not all(isinstance(value, str) and value for value in (user, client)):
+        raise ValueError("Identity not configured")
+    return user, client
+
+
 def identity_configured():
     if os.environ.get("POPPY_SINGLE_USER") != "1":
         return False
@@ -115,13 +130,11 @@ def _identity(domain, *, destinations_env="POPPY_CONVERSATION_DESTINATIONS"):
     if not identity_configured():
         raise ValueError("Identity not configured")
     if any(os.environ.get(name) for name in _IDENTITY_VARIABLES):
-        client_id = os.environ["POPPY_CLIENT_ID"]
-        user_id = os.environ["POPPY_USER_ID"]
+        user_id, client_id = _identity_ids()
         signer = Signer(load_pem_private_key(Path(os.environ["POPPY_KEY_PATH"]).read_bytes(), password=None), os.environ["POPPY_KEY_ID"])
     else:
         hosted = _hosted_identity()
-        status = hosted.status()
-        client_id, user_id = status["client_id"], status["user_id"]
+        user_id, client_id = _identity_ids()
         signer = hosted.signer()
     root = Path(os.environ.get("POPPY_STATE_DIR", str(Path.home() / ".local/state/poppy-agent")))
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -236,7 +249,8 @@ class Host:
             self.ask_sessions = {key: value for key, value in self.ask_sessions.items() if value[0] > now}
             client_id, signer, pairwise, authorize = _identity(domain, destinations_env="POPPY_ASK_DESTINATIONS")
             public_key = signer.key.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
-            config = tuple(os.environ.get(name) for name in (*_IDENTITY_VARIABLES, "POPPY_UCP_PROFILE_URL", "POPPY_UCP_ASK_PROFILE_URL", "POPPY_ASK_DESTINATIONS")) + (profile_url, hashlib.sha256(public_key).digest(),)
+            user_id, _ = _identity_ids()
+            config = (user_id, client_id, profile_url, os.environ.get("POPPY_ASK_DESTINATIONS"), getattr(signer, "key_id", None), hashlib.sha256(public_key).digest())
             key = (origin, domain.lower().rstrip('.'), config) if origin is not None else None
             if key is not None and key in self.ask_busy:
                 key = None
