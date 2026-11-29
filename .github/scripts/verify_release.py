@@ -27,10 +27,12 @@ def verify(host, directory):
             if error.code != 404:
                 raise
             files = []
+        if any(f["filename"] not in wanted or f["yanked"] for f in files):
+            raise ValueError(f"Unexpected or yanked release file for {name} {version} on {host}")
         actual = {f["filename"]: f["digests"]["sha256"] for f in files}
         if any(actual[file] != digest for file, digest in wanted.items() if file in actual):
             raise ValueError(f"Digest mismatch for {name} {version} on {host}")
-        if wanted.items() <= actual.items():
+        if wanted == actual:
             print(f"Verified {wheel.name} and {sdist.name} on {host}")
             return
         if attempt < 11:
