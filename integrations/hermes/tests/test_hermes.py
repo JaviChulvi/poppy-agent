@@ -53,7 +53,7 @@ def test_installed_hermes_requires_sdk_with_catalog():
     assert "0.1.21" not in dependency.specifier
     assert "0.1.22" not in dependency.specifier
     assert "0.1.23" not in dependency.specifier
-    assert version("poppy-hermes") == "0.1.38"
+    assert version("poppy-hermes") == "0.1.39"
     assert "0.1.24" not in dependency.specifier
     assert "0.1.26" not in dependency.specifier
     assert "0.1.27" not in dependency.specifier
@@ -1037,6 +1037,40 @@ def test_hermes_search_uses_only_configured_index(monkeypatch):
     assert calls[0][1]["base_url"] == "https://index.example"
 
 
+def test_hermes_search_uses_profile_scoped_configuration(monkeypatch):
+    import sys
+    import types
+    import poppy_hermes as module
+
+    scope = types.ModuleType("agent.secret_scope")
+    scope.get_secret = lambda name: "https://profile.example" if name == "POPPY_SEARCH_URL" else None
+    monkeypatch.setitem(sys.modules, "agent", types.ModuleType("agent"))
+    monkeypatch.setitem(sys.modules, "agent.secret_scope", scope)
+    monkeypatch.setenv("POPPY_SEARCH_URL", "https://other-profile.example")
+    assert module._search_url() == "https://profile.example"
+    scope.get_secret = lambda name: None
+    assert module._search_url() is None
+
+
+def test_hermes_empty_search_guides_retry_and_unverified_sites(monkeypatch):
+    import poppy_hermes as module
+    class Context:
+        def register_tool(self, **kwargs):
+            if kwargs["name"] == "poppy_search":
+                self.search = kwargs["handler"]
+    ctx = Context()
+    module.register(ctx)
+    monkeypatch.setenv("POPPY_SEARCH_URL", "http://localhost")
+    monkeypatch.setattr(module, "search", lambda *args, **kwargs: {"results": []})
+    result = json.loads(ctx.search({"query": "lodging"}))
+    assert result["success"] and not result["results"]
+    assert "Retry once" in result["guidance"]
+    assert "only" in result["guidance"].lower() and "unverified" in result["guidance"]
+    later_page = json.loads(ctx.search({"query": "lodging", "offset": 5}))
+    assert later_page["success"] and not later_page["results"]
+    assert "guidance" not in later_page
+
+
 def test_hermes_discovery_reports_protocol_and_api_types(monkeypatch):
     import json
     from types import SimpleNamespace
@@ -1527,6 +1561,8 @@ def test_tool_routing_hides_unconfigured_directory(monkeypatch):
     monkeypatch.setenv("POPPY_SEARCH_URL", "https://index.example")
     assert search_tool["check_fn"]() is True
     assert "not a company's products or services" in search_tool["schema"]["description"]
+    assert "do not claim a site supports Poppy" in search_tool["schema"]["description"]
+    assert "retry once with a few distinctive terms" in search_tool["schema"]["parameters"]["properties"]["query"]["description"]
     assert "poppy_catalog" in ctx.tools["poppy_discover"]["schema"]["description"]
     assert "poppy_catalog" in ctx.tools
     assert "UCP Ask and MCP are not supported" in ctx.tools["poppy_conversation"]["schema"]["description"]
