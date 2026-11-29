@@ -1092,6 +1092,7 @@ def test_hermes_discovery_reports_protocol_and_api_types(monkeypatch):
     assert data["apis"][0]["description"] == "Catalog"
     assert data["extensions"] == [{"name": "ucp", "versions": ["1"]}]
     assert data["poppy_conversation_supported"] is False
+    assert data["interface_access"] == "not_checked"
 
 
 @pytest.mark.parametrize(('version', 'tasks', 'expected'), [

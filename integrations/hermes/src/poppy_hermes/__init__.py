@@ -159,6 +159,7 @@ def register(ctx):
                                "name": name[:200] if isinstance(name, str) else None,
                                "protocol_version": result.protocol_version[:40],
                                "source_url": result.source_url,
+                               "interface_access": "not_checked",
                                "interfaces": {"conversation_protocols": types(protocols), "api_types": types(apis),
                                               "openapi": [{"index": i, "description": str(item.get("description", ""))[:500]} for i, item in enumerate([a for a in apis if isinstance(a, dict) and a.get("type") == "openapi"][:20])] if isinstance(apis, list) else [],
                                               "web_advertised": isinstance(web, dict),
@@ -179,7 +180,9 @@ def register(ctx):
             code = exc.code if isinstance(exc.code, str) and re.fullmatch(r"[a-z0-9_]{1,64}", exc.code) else "discovery_failed"
             return json.dumps({"success": False, "error": code, "message": "Discovery failed."})
 
-    discovery_guidance = "Discover the supplied domain and cite the returned source_url when available."
+    discovery_guidance = ("Discover the supplied domain and cite the returned source_url when available. "
+                          "Discovery does not test interface access. Describe a read as available only to the extent verified by its interface. "
+                          "Before suggesting a private account command, verify that discovery lists the interface that command uses.")
     if callable(register_skill):
         discovery_guidance += " For multi-step questions about interfaces, account access, or read operations, consult the bundled poppy:known-company guide with skill_view if useful."
 
