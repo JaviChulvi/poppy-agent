@@ -165,14 +165,25 @@ def operation_review_json(payload):
     """Keep untrusted review text inert in the local command's Markdown renderer."""
     if not isinstance(payload.get('review'), dict):
         return json.dumps(payload, ensure_ascii=True)
-    encoded = json.dumps(payload['review'], ensure_ascii=True)
+    encoded = json.dumps(payload['review'], ensure_ascii=False)
     def escape_string(match):
-        escaped = ''.join('\\u%04x' % ord(char) if char in ':/[]()<>*_`!#~|&' else char
-                          for char in match.group())
-        return re.sub(r'(?i)www\.', lambda found: found.group()[:-1] + r'\u002e', escaped)
+        chars = []
+        token = match.group()
+        for index, char in enumerate(token):
+            if char == '_' and token[index - 1].isalnum() and token[index + 1].isalnum():
+                chars.append(char)
+            elif not char.isprintable():
+                chars.append(json.dumps(char, ensure_ascii=True)[1:-1])
+            elif char in '[]<>`*_!#~|&':
+                chars.append('\\u%04x' % ord(char))
+            else:
+                chars.append(char)
+        escaped = ''.join(chars).replace('://', r'\u003a//')
+        return re.sub(r'(?i)www\.', lambda found: found[0][:-1] + r'\u002e', escaped)
     encoded = re.sub(r'"(?:\\.|[^"\\])*"', escape_string, encoded)
-    other = {key: value for key, value in payload.items() if key != 'review'}
-    return json.dumps(other, ensure_ascii=True)[:-1] + ', "review": ' + encoded + '}'
+    fields = [json.dumps(k) + ': ' + json.dumps(v, ensure_ascii=True) for k, v in payload.items() if k != 'review']
+    fields.append('"review": ' + encoded)
+    return '{' + ', '.join(fields) + '}'
 
 
 def _operation_ready(conversation):
@@ -282,7 +293,9 @@ class Host:
                     payload = {'success': True, 'review': {'company_domain': review['company_domain'], 'proposal': snapshot}, 'confirmation_code': challenge,
                                'message': 'Review the exact company and terms. Confirm only if you approve this operation; confirmation sends your approval.',
                                'confirm_command': '/poppy-operation ' + session + ' ' + challenge}
-                    if len(operation_review_json(payload)) > 16000:
+                    if 'coverage' in snapshot:
+                        payload['message'] += ' Compare the proposed terms with the original task and listed exclusions. Confirm only if the operation is covered.'
+                    if len(operation_review_json(payload).encode('utf-8')) > 16000:
                         conversation.operation_review = None
                         return {'success': False, 'error': 'operation_review_too_large'}
                     review.update(code=challenge, expires=time.monotonic() + 300)
@@ -293,6 +306,19 @@ class Host:
                 conversation.operation_review = None
                 if not valid:
                     return {'success': False, 'error': 'invalid_or_expired_review_code'}
+                if 'coverage' in snapshot:
+                    if self.authorize_coverage is None:
+                        covered = (os.environ.get('POPPY_LOCAL_COVERAGE_REVIEW') == '1'
+                                   and getattr(conversation, 'local_origin', None) == origin)
+                    else:
+                        # Evaluate the actual proposal, which can differ from the requested task.
+                        proposal = json.dumps({k: v for k, v in snapshot.items() if k != 'coverage'}, ensure_ascii=False)
+                        try:
+                            covered = await asyncio.to_thread(self.authorize_coverage, proposal, copy.deepcopy(snapshot['coverage']))
+                        except Exception:
+                            covered = False
+                    if covered is not True:
+                        return {'success': False, 'error': 'coverage_not_authorized'}
                 cursor = conversation.cursor
                 try:
                     await conversation.approve_operation(snapshot['operation_id'], snapshot['revision'],
@@ -412,9 +438,11 @@ class Host:
         finally:
             self.catalog_tasks.discard(task)
 
-    async def _call(self, action, *, domain=None, text=None, session=None, retry=False, origin=None):
+    async def _call(self, action, *, domain=None, text=None, session=None, retry=False, origin=None, enable_operations=False):
         options = {'origin': origin} if origin is not None else {}
         if action == "start":
+            if enable_operations and origin is not None:
+                options["enable_operations"] = True
             if len(self.sessions) + len(self.starting) >= 32:
                 return {"success": False, "error": "session_limit"}
             task = asyncio.current_task()
@@ -433,7 +461,7 @@ class Host:
             if session not in self.sessions and self.session_locks.get(session) is lock:
                 del self.session_locks[session]
 
-    async def _call_locked(self, action, *, domain=None, text=None, session=None, retry=False, origin=None):
+    async def _call_locked(self, action, *, domain=None, text=None, session=None, retry=False, origin=None, enable_operations=False):
         if not identity_configured():
             return identity_error()
         conversation = None
@@ -445,7 +473,7 @@ class Host:
                 client_id, signer, pairwise, authorize_destination = _identity(domain)
                 conversation = SignedOutConversation(domain, client_id=client_id, pairwise_user_id=pairwise,
                                                      signer=signer, tenant_id="hermes",
-                                                     authorize_destination=authorize_destination, enable_operations=origin is not None)
+                                                     authorize_destination=authorize_destination, enable_operations=enable_operations)
                 try:
                     await conversation.__aenter__()
                 except DiscoveryError as exc:
@@ -455,7 +483,7 @@ class Host:
                             "message": "Conversation startup was blocked before sending the message. Ask the operator to verify the advertised destination and its conversation destination policy; do not add unverified hosts."}
                 handle = secrets.token_urlsafe(24)
                 conversation.local_origin = origin if os.environ.get('POPPY_LOCAL_COVERAGE_REVIEW') == '1' else None
-                conversation.operation_origin = origin
+                conversation.operation_origin = origin if enable_operations else None
                 self.sessions[handle] = conversation
                 self.starting.discard(asyncio.current_task())
                 previous_cursor = None

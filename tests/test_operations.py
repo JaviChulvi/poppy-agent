@@ -14,7 +14,7 @@ import poppy_agent
 def test_conversation_operation_user_consent_and_retry(monkeypatch):
     expiry = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
     operation = {'operation_id': 'op_1', 'revision': 'rev_1', 'terms': {'amount': '70'}, 'summary': 'Pay 70', 'expires_at': expiry}
-    requests = []
+    requests, reads = [], []
     async def discover(domain):
         return SimpleNamespace(identifier='https://example.com', protocol_version='1.0', document={
             'organization': {'name': 'Example', 'domain': 'example.com'},
@@ -24,6 +24,12 @@ def test_conversation_operation_user_consent_and_retry(monkeypatch):
         pass
     async def handler(request):
         if request.method == 'GET':
+            reads.append(True)
+            if len(reads) == 1:
+                return httpx.Response(200, json={'conversation_id': 'conv', 'cursor': 'auth', 'has_more': False,
+                    'working': False, 'closed': False, 'handoff': 'none', 'responder': 'agent', 'events': [
+                        {'id': 'auth', 'type': 'authorization', 'created_at': '2026-01-01T00:00:00Z',
+                         'error': 'account_required', 'scope': 'account'}]})
             return httpx.Response(200, json={'conversation_id': 'conv', 'cursor': 'evt_2', 'has_more': False,
                 'working': False, 'closed': False, 'handoff': 'none', 'responder': 'agent', 'events': [
                     {'id': 'evt_2', 'type': 'message', 'created_at': '2026-01-01T00:00:00Z',
@@ -63,6 +69,7 @@ def test_conversation_operation_user_consent_and_retry(monkeypatch):
             with pytest.raises(OutcomeUnknown):
                 await conv.approve_operation('op_1', 'rev_1', authorize=lambda p: p['terms']['amount'] == '70', wait=0)
             assert conv.pending_operation() is None
+            await conv.read_events(wait=0); conv.acknowledge_events()
             import poppy_agent.conversation as conversation_module
             class Later(datetime):
                 @classmethod
@@ -250,7 +257,8 @@ def test_operation_metadata_is_bounded_and_hashes_terms(monkeypatch):
         return {'extensions': {'operations': {'operation': {'operation_id': 'op', 'revision': revision,
                     'terms': {'large': 'x' * 10000}, 'expires_at': expiry}}}}
     conv._capture_operation(proposed('a'))
-    assert len(conv._operation_revisions[('op', 'a')]) == 32
+    terms_hash, context_hash = conv._operation_revisions[('op', 'a')]
+    assert len(terms_hash) == len(context_hash) == 32
     for revision in ('b', 'c'):
         conv._capture_operation({'extensions': {'operations': {'declined': {'operation_id': 'op', 'revision': revision}}}})
     with pytest.raises(module.ProtocolError, match='limit'):
@@ -258,3 +266,148 @@ def test_operation_metadata_is_bounded_and_hashes_terms(monkeypatch):
     with pytest.raises(module.ProtocolError, match='limit'):
         conv._capture_operation({'extensions': {'operations': {'declined': {'operation_id': 'op', 'revision': 'e'}}}})
     assert len(conv._operation_revisions.keys() | conv._completed_operations) == 3
+
+
+def test_authorization_continuation_and_rejected_direct_start(monkeypatch):
+    expiry = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+    def proposal(n, op):
+        return {'id': f'evt_{n}', 'type': 'message', 'created_at': '2026-01-01T00:00:00Z',
+                'message': {'id': f'msg_{n}', 'role': 'company', 'author': {'type': 'agent'},
+                            'extensions': {'operations': {'operation': {'operation_id': op, 'revision': 'r',
+                                'terms': {'amount': n}, 'expires_at': expiry}}}}}
+    authorization = {'id': 'auth', 'type': 'authorization', 'created_at': '2026-01-01T00:00:00Z',
+                     'error': 'account_required', 'scope': 'account'}
+    pages = [[proposal(1, 'old'), authorization], [proposal(2, 'old')], [proposal(3, 'new')], []]
+    requests = []
+    async def discover(domain):
+        return SimpleNamespace(identifier='https://example.com', protocol_version='1.0', document={
+            'organization': {'name': 'Example', 'domain': 'example.com'},
+            'extensions': {'operations': [{'version': '3'}]},
+            'agent': {'protocols': [{'type': 'poppy', 'endpoint': 'https://example.com/conversations'}]}})
+    async def safe(url): pass
+    async def handler(request):
+        requests.append(request)
+        events = pages.pop(0)
+        return httpx.Response(201 if len(requests) == 1 else (202 if request.method == 'POST' else 200), json={
+            'conversation_id': 'conv', 'cursor': f'cursor_{len(requests)}', 'events': events,
+            'has_more': False, 'working': False, 'closed': False, 'handoff': 'none', 'responder': 'agent'})
+    monkeypatch.setattr(poppy_agent, 'discover_async', discover)
+    monkeypatch.setattr(poppy_agent, '_assert_safe_url', safe)
+    monkeypatch.setattr(poppy_agent, '_safe_client', lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    async def run():
+        signer = Signer(ec.generate_private_key(ec.SECP256R1()), 'key')
+        async with SignedOutConversation('example.com', client_id='https://agent.example/id', pairwise_user_id='user', signer=signer, enable_operations=True) as conv:
+            await conv.send('First task', wait=0); conv.acknowledge_events()
+            assert conv.pending_operation() is None
+            with pytest.raises(ValueError, match='new instance'):
+                await conv.start_direct('parent', text='Hello', wait=0)
+            await conv.send_user('Continue signed out', wait=0); conv.acknowledge_events()
+            assert conv.pending_operation() is None
+            await conv.read_events(wait=0); conv.acknowledge_events()
+            assert conv.pending_operation()['operation_id'] == 'new'
+            await conv.approve_operation('new', 'r', authorize=lambda _: True, wait=0)
+            assert all(r.headers.get('poppy-extensions') == '"operations";v="3"' for r in requests)
+    asyncio.run(run())
+
+
+def test_approval_expiring_during_preflight_is_not_retryable(monkeypatch):
+    import poppy_agent.conversation as module
+    expiry = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+    operation = {'operation_id': 'op', 'revision': 'r', 'terms': {}, 'expires_at': expiry}
+    calls = []
+    async def discover(domain):
+        return SimpleNamespace(identifier='https://example.com', protocol_version='1.0', document={
+            'organization': {'name': 'Example', 'domain': 'example.com'},
+            'extensions': {'operations': [{'version': '3'}]},
+            'agent': {'protocols': [{'type': 'poppy', 'endpoint': 'https://example.com/conversations'}]}})
+    async def safe(url):
+        if calls:
+            class Later(datetime):
+                @classmethod
+                def now(cls, tz=None): return datetime.now(tz) + timedelta(hours=2)
+            monkeypatch.setattr(module, 'datetime', Later)
+    async def handler(request):
+        calls.append(request)
+        return httpx.Response(201, json={'conversation_id': 'conv', 'cursor': 'evt', 'has_more': False,
+            'working': False, 'closed': False, 'handoff': 'none', 'responder': 'agent', 'events': [
+                {'id': 'evt', 'type': 'message', 'created_at': '2026-01-01T00:00:00Z',
+                 'message': {'id': 'msg', 'role': 'company', 'author': {'type': 'agent'},
+                             'extensions': {'operations': {'operation': operation}}}}]})
+    monkeypatch.setattr(poppy_agent, 'discover_async', discover)
+    monkeypatch.setattr(poppy_agent, '_assert_safe_url', safe)
+    monkeypatch.setattr(poppy_agent, '_safe_client', lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    async def run():
+        signer = Signer(ec.generate_private_key(ec.SECP256R1()), 'key')
+        async with SignedOutConversation('example.com', client_id='https://agent.example/id', pairwise_user_id='user', signer=signer, enable_operations=True) as conv:
+            await conv.send('Task', wait=0); conv.acknowledge_events()
+            with pytest.raises(ValueError, match='expired'):
+                await conv.approve_operation('op', 'r', authorize=lambda _: True, wait=0)
+            with pytest.raises(ValueError, match='No uncertain'):
+                await conv.retry_operation()
+            assert len(calls) == 1
+    asyncio.run(run())
+
+
+def test_operation_approval_binds_original_task_and_coverage(monkeypatch):
+    import poppy_agent.session as sessions
+    expiry = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+    exclusions = [{'task': 'Close account'}]
+    posts = []
+    async def discover(domain):
+        return SimpleNamespace(identifier='https://example.com', protocol_version='1.0', document={
+            'organization': {'name': 'Example', 'domain': 'example.com'},
+            'tasks': {'endpoint': 'https://example.com/tasks'},
+            'extensions': {'operations': [{'version': '3'}]},
+            'agent': {'protocols': [{'type': 'poppy', 'endpoint': 'https://example.com/conversations'}]}})
+    async def safe(url): pass
+    async def handler(request):
+        if request.url.path == '/tasks':
+            return httpx.Response(200, json={'excluded_tasks': exclusions})
+        posts.append(json.loads(request.content))
+        if len(posts) == 2:
+            raise httpx.ReadTimeout('unknown')
+        events = []
+        if len(posts) == 1:
+            events = [{'id': 'evt', 'type': 'message', 'created_at': '2026-01-01T00:00:00Z',
+                       'message': {'id': 'msg', 'role': 'company', 'author': {'type': 'agent'},
+                           'extensions': {'operations': {'operation': {'operation_id': 'op', 'revision': 'r',
+                               'terms': {'action': 'transfer'}, 'expires_at': expiry}}}}}]
+        return httpx.Response(201 if len(posts) == 1 else 202, json={'conversation_id': 'conv', 'cursor': 'evt',
+            'events': events, 'has_more': False, 'working': False, 'closed': False, 'handoff': 'none', 'responder': 'agent'})
+    monkeypatch.setattr(poppy_agent, 'discover_async', discover)
+    monkeypatch.setattr(poppy_agent, '_assert_safe_url', safe)
+    monkeypatch.setattr(sessions, '_assert_safe_url', safe)
+    monkeypatch.setattr(sessions, '_rate_limited', lambda *args: 0)
+    monkeypatch.setattr(poppy_agent, '_safe_client', lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    async def run():
+        signer = Signer(ec.generate_private_key(ec.SECP256R1()), 'key')
+        async with SignedOutConversation('example.com', client_id='https://agent.example/id', pairwise_user_id='user', signer=signer, enable_operations=True) as conv:
+            await conv.task_coverage()
+            conv.approve_task_coverage(lambda _: True, task='Transfer funds')
+            await conv.send('Transfer funds', wait=0); conv.acknowledge_events()
+            preview = conv.pending_operation()
+            assert preview['task'] == 'Transfer funds' and preview['coverage']['excluded_tasks'] == exclusions
+            preview['coverage']['excluded_tasks'].clear()
+            assert conv.pending_operation()['coverage']['excluded_tasks'] == exclusions
+            conv.approve_task_coverage(lambda _: True, task='Another task')
+            assert conv.pending_operation() is None
+            conv.approve_task_coverage(lambda _: True, task='Transfer funds')
+            await conv.task_coverage()
+            assert conv.pending_operation() is None
+            conv.approve_task_coverage(lambda _: True, task='Transfer funds')
+            exclusions.append({'task': 'Transfer'})
+            await conv.task_coverage()
+            conv.approve_task_coverage(lambda _: True, task='Transfer funds')
+            assert conv.pending_operation() is None
+            exclusions.pop()
+            await conv.task_coverage()
+            conv.approve_task_coverage(lambda _: True, task='Transfer funds')
+            with pytest.raises(OutcomeUnknown):
+                await conv.approve_operation('op', 'r', authorize=lambda p: p['task'] == 'Transfer funds' and p['coverage']['excluded_tasks'] == exclusions, wait=0)
+            conv.approve_task_coverage(lambda _: True, task='Another task')
+            with pytest.raises(Exception, match='host review'):
+                await conv.retry_operation()
+            conv.approve_task_coverage(lambda _: True, task='Transfer funds')
+            await conv.retry_operation()
+            assert posts[1] == posts[2]
+    asyncio.run(run())

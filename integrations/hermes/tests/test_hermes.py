@@ -3069,6 +3069,34 @@ def test_operation_human_review_sends_once_and_is_not_model_callable(local_opera
     assert not host.call('approve_operation', session='handle', origin=origin)['success']
 
 
+@pytest.mark.parametrize('decision', ['deny', 'allow', 'local', 'unconfigured'])
+def test_operation_confirmation_checks_coverage_of_actual_terms(local_operation_host, monkeypatch, decision):
+    host = local_operation_host
+    conversation = host.sessions['handle']
+    origin = conversation.operation_origin
+    coverage = {'excluded_tasks': [{'task': 'Cancel appointments'}]}
+    conversation.proposal.update(task='Check my appointment', coverage=coverage)
+    conversation.proposal['terms'] = {'action': 'reschedule', 'time': '16:30'}
+    calls = []
+    if decision in ('allow', 'deny'):
+        def policy(task, exclusions):
+            calls.append((json.loads(task), exclusions))
+            return decision == 'allow'
+        host.authorize_coverage = policy
+    elif decision == 'local':
+        conversation.local_origin = origin
+        monkeypatch.setenv('POPPY_LOCAL_COVERAGE_REVIEW', '1')
+    assert host.call('operation_preview', session='handle', origin=origin)['success']
+    review = host.operation_review('handle', None, origin=origin)
+    assert review['review']['proposal']['coverage'] == coverage
+    result = host.operation_review('handle', review['confirmation_code'], origin=origin)
+    assert result['success'] == (decision in ('allow', 'local'))
+    assert bool(conversation.sent) == result['success']
+    if calls:
+        [(actual, exclusions)] = calls
+        assert actual['terms'] == conversation.proposal['terms'] and exclusions == coverage
+
+
 @pytest.mark.parametrize('change', ['proposal', 'sid', 'cursor', 'conversation_id', 'company_host', 'origin'])
 def test_operation_review_rejects_changed_proposal_and_context(local_operation_host, change):
     host = local_operation_host
@@ -3126,12 +3154,14 @@ def test_operation_command_requires_trusted_local_human(local_operation_host, mo
     monkeypatch.setitem(sys.modules, 'hermes_cli.plugin_choices', SimpleNamespace(asker_bound=lambda: False))
     assert not json.loads(command('handle', **kwargs))['success']
     monkeypatch.setitem(sys.modules, 'hermes_cli.plugin_choices', SimpleNamespace(asker_bound=lambda: True))
-    local_operation_host.sessions['handle'].operation_review['snapshot']['terms']['display'] = '[click](https://evil.test/path) <https://evil.test> www.evil.test \x1b[31m'
-    local_operation_host.sessions['handle'].proposal['terms']['display'] = '[click](https://evil.test/path) <https://evil.test> www.evil.test \x1b[31m'
+    display = 'Cambiar la cita al miércoles a las 16:30, 25 € · 予約変更 [click](https://evil.test) www.evil.test \x1b[31m\u202e'
+    local_operation_host.sessions['handle'].operation_review['snapshot']['terms']['display'] = display
+    local_operation_host.sessions['handle'].proposal['terms']['display'] = display
     raw = command('handle', **kwargs)
-    assert '\x1b' not in raw and r'\u001b' in raw
+    assert 'miércoles a las 16:30, 25 € · 予約変更' in raw and '"company_domain"' in raw
+    assert '\x1b' not in raw and r'\u001b' in raw and '\u202e' not in raw
     assert 'https://' not in raw and '[click]' not in raw and 'www.evil.test' not in raw
-    assert json.loads(raw)['review']['proposal']['terms']['display'] == '[click](https://evil.test/path) <https://evil.test> www.evil.test \x1b[31m'
+    assert json.loads(raw)['review']['proposal']['terms']['display'] == display
     review = json.loads(raw)
     assert review['review']['proposal']['terms']['amount'] == 42
     assert json.loads(command('handle ' + review['confirmation_code'], **kwargs))['success']
@@ -3201,13 +3231,19 @@ def test_bundled_known_company_skill_only_when_supported(monkeypatch):
     old = OldContext()
     poppy_hermes.register(old)
     assert 'poppy:known-company' not in old.tools['poppy_discover']['schema']['description']
+    monkeypatch.setattr(poppy_hermes, '_local_origin', lambda _: ('key', 'session', 'profile'))
+    monkeypatch.setattr(poppy_hermes, 'identity_configured', lambda: True)
+    monkeypatch.setattr(poppy_hermes, 'converse', lambda action, **kwargs: kwargs)
+    start_args = json.loads(old.tools['poppy_conversation']['handler']({'action': 'start', 'domain': 'example.com', 'text': 'Help'}))
+    assert start_args['origin'] and not start_args.get('enable_operations')
     current = SkillContext()
     poppy_hermes.register(current)
     name, path = current.skill
     assert name == 'known-company' and Path(path).is_file()
-    assert "For a known-company task, first load the bundled guide with skill_view(name='poppy:known-company')." in current.tools['poppy_discover']['schema']['description']
-    description = current.tools['poppy_discover']['schema']['description']
-    assert "Skip the guide for disconnect or forget requests, or when skill_view is unavailable." in description
+    for context in (old, current):
+        assert 'cite the returned source_url' in context.tools['poppy_discover']['schema']['description']
+    assert 'skill_view if useful' in current.tools['poppy_discover']['schema']['description']
+    assert "For disconnect or forget instructions, do not call tools" in current.tools['poppy_discover']['schema']['description']
     # The skill is registered but skill_view is absent from this session's tools.
     assert 'skill_view' not in current.tools
     monkeypatch.setattr(poppy_hermes, 'discover', lambda domain: SimpleNamespace(
