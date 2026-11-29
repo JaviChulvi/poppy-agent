@@ -9,7 +9,7 @@ python -m pip install poppy-hermes
 hermes plugins enable poppy
 ```
 
-From a source checkout, install both packages with `python -m pip install . ./integrations/hermes`. Leave `POPPY_SEARCH_URL` unset in the active Hermes profile to keep directory search disabled.
+From a source checkout, install both packages with `python -m pip install . ./integrations/hermes`. To disable directory search even when the process supplies a URL, set `POPPY_SEARCH_URL=` in the active Hermes profile. Known-domain discovery still works.
 
 Use a Hermes version that supports the `hermes_agent.plugins` entry-point group. If a previous directory plugin is installed at `~/.hermes/plugins/poppy`, directory plugins take precedence over entry points; confirm that directory contains only the previous Poppy plugin before removing it.
 
