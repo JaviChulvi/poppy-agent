@@ -1542,6 +1542,8 @@ def test_tool_routing_hides_unconfigured_directory(monkeypatch):
     monkeypatch.setenv("POPPY_SEARCH_URL", "https://index.example")
     assert search_tool["check_fn"]() is True
     assert "not a company's products or services" in search_tool["schema"]["description"]
+    assert "do not claim a site supports Poppy" in search_tool["schema"]["description"]
+    assert "retry once with a few distinctive terms" in search_tool["schema"]["parameters"]["properties"]["query"]["description"]
     assert "poppy_catalog" in ctx.tools["poppy_discover"]["schema"]["description"]
     assert "poppy_catalog" in ctx.tools
     assert "UCP Ask and MCP are not supported" in ctx.tools["poppy_conversation"]["schema"]["description"]
