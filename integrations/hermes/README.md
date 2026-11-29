@@ -2,12 +2,14 @@
 
 A separately packaged Hermes plugin for the community [Poppy Python SDK](https://github.com/JaviChulvi/poppy-agent). It provides tools to discover known companies, search an operator-configured index, conduct signed-out conversations, search supported catalogs, and ask merchants questions through UCP. It is not an official Poppy implementation.
 
-Neither distribution has been published to PyPI yet. From a checkout, install both packages in the Python environment used by Hermes, enable the plugin, and restart Hermes:
+For a published release, install the plugin into the Python environment used by Hermes, enable it, and restart Hermes:
 
 ```bash
-python -m pip install . ./integrations/hermes
+python -m pip install poppy-hermes
 hermes plugins enable poppy
 ```
+
+From a source checkout, install both packages with `python -m pip install . ./integrations/hermes`. Leave `POPPY_SEARCH_URL` unset in the active Hermes profile to keep directory search disabled.
 
 Use a Hermes version that supports the `hermes_agent.plugins` entry-point group. If a previous directory plugin is installed at `~/.hermes/plugins/poppy`, directory plugins take precedence over entry points; confirm that directory contains only the previous Poppy plugin before removing it.
 

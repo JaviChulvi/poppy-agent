@@ -1,13 +1,19 @@
-# Release preparation
+# Publish the SDK and Hermes plugin
 
-This checklist prepares the independent `poppy-agent` SDK and `poppy-hermes` integration for release. It does not publish either package. The repository and both distributions use Apache 2.0; each project contains its own license file so that both source distributions and wheels include it.
+The SDK and Hermes plugin are separate Apache-2.0 distributions. The GitHub repository can stay private. Both TestPyPI and PyPI make uploaded wheels and source archives public.
 
-## Before building
+## First-time setup
 
-1. Choose and review the exact commit to release, including any pending changes. Run the distribution CI on that commit; the [distribution verification PR](https://github.com/JaviChulvi/poppy-agent/pull/19) adds wheel and source-install tests across Python versions. Ensure that it has been merged and its checks pass before relying on it.
-2. Check the current names and versions in both `pyproject.toml` files. Choose unused versions after deciding which changes to include. Ensure the Hermes dependency range includes the SDK version being released and any SDK features it uses. Update stale statements about publication in both READMEs as part of the release commit.
-3. Check name availability and ownership separately on [PyPI](https://pypi.org/) and [TestPyPI](https://test.pypi.org/). A name that is currently absent is not reserved. A TestPyPI project and account are separate from PyPI.
-4. Review the artifact contents and metadata, including both READMEs, the license files, Python requirements, dependency ranges, and `hermes_agent.plugins` entry point. Confirm the repository link will be accessible to the intended audience; publication and repository visibility are separate decisions.
+1. Set up a GitHub environment named `testpypi` and one named `pypi`, restricted to `main`. Enable required reviewers for production if your GitHub plan supports them.
+2. On **each** index, configure `poppy-agent` and `poppy-hermes` to trust owner `JaviChulvi`, repository `poppy-agent`, workflow `release.yml`, and the matching environment. Use a pending publisher for a new project. Check name availability and ownership separately on each index. A pending publisher does not reserve a name. [PyPI setup](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/)
+
+## Release from main
+
+1. Check the versions and the Hermes SDK dependency range in both `pyproject.toml` files. Confirm **Distribution tests** passed for the chosen main commit. Review the package contents, public descriptions and license files.
+2. Open **Actions → Publish Python packages → Run workflow** on `main`. Leave `staged_run` blank to upload to TestPyPI. The workflow builds and checks both wheels and source distributions, installs the wheels, uploads the SDK, verifies the hashes on the index, then uploads and verifies Hermes.
+3. Inspect the TestPyPI project pages and try the staged wheels. To use a fresh environment, install the SDK's declared third-party dependencies from PyPI, then install both explicitly versioned wheels using `--index-url https://test.pypi.org/simple/ --no-deps --only-binary=:all:`. Run `python -m pip check` and verify that Hermes can enable the plugin. Known-domain discovery requires no directory URL.
+4. To approve production publication, dispatch the same workflow on the same main commit and supply the successful staging **run ID** as `staged_run`. The job checks the run, retrieves its archived files, and compares them against TestPyPI before uploading those bytes to PyPI. Record the run IDs and verify a clean install from PyPI. If main moved or the artifact expired, select a new release candidate and stage it first, using fresh versions if the files changed.
+5. If an upload failed partway, use **Re-run failed jobs** to reuse the prepared artifacts. Existing files must match their SHA-256 hashes. PyPI filenames are immutable, including after deletion. Use a new version for corrected files.
 
 ## Build and check locally
 
@@ -24,24 +30,3 @@ release_python="$release_tmp/build-env/bin/python"
 ```
 
 Keep the two output directories separate and inspect them: each should contain one wheel and one source distribution for the intended version. Preserve the exact checked artifacts and their hashes for staging and release; do not rebuild between validation and upload. In addition to CI, test the built SDK alone in a clean environment outside the checkout, then install the built Hermes distribution against that SDK and verify its entry point and dependency resolution. Repeat for both wheel and source distribution. Simulated registration and local company tests do not establish interoperability with a real merchant.
-
-## TestPyPI and PyPI
-
-Use separate TestPyPI and PyPI accounts and publishing configurations. First stage the SDK on TestPyPI, verify it, and then stage the compatible Hermes distribution. For a TestPyPI installation, install third-party dependencies separately from PyPI, then install the explicitly versioned TestPyPI wheels. For example, in a clean environment, substitute the chosen versions and install the dependency versions declared by the release's SDK metadata before running:
-
-```sh
-python -m pip install --index-url https://test.pypi.org/simple/ --no-deps --only-binary=:all: 'poppy-agent==SDK_VERSION'
-python -m pip install --index-url https://test.pypi.org/simple/ --no-deps --only-binary=:all: 'poppy-hermes==HERMES_VERSION'
-python -m pip check
-```
-
-Install the SDK before Hermes. Do not combine the indexes with `--extra-index-url`: pip does not prioritize them. Follow the [TestPyPI guide](https://packaging.python.org/en/latest/guides/using-testpypi/) and confirm the expected project, version, files, hashes, metadata, and entry point.
-
-For production, publish the validated SDK first, verify it is available, then publish and verify Hermes. Use the same checked artifacts and versions; TestPyPI and PyPI are independent indexes. Verify installation from PyPI in a clean environment, and confirm the displayed project description and files. Record the release commit, versions, artifact hashes, and results.
-
-### Authentication options
-
-- **Trusted Publishing:** No publishing workflow exists in this repository yet. Before using this option, review and add a dedicated release workflow that uploads only the selected artifacts and requests `id-token: write` only in the publishing job. Configure TestPyPI and PyPI separately for each project. If a project does not yet exist on that index, add a pending publisher in the account's publishing settings; if it already exists, add a trusted publisher in that project's publishing settings. In either case, match the exact GitHub repository, workflow filename, and environment, using a protected production environment. A pending publisher neither reserves the name nor creates the project until its first successful upload. See [PyPI's pending-publisher setup](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/), [existing-project setup](https://docs.pypi.org/trusted-publishers/adding-a-publisher/), and [publishing guidance](https://packaging.python.org/en/latest/guides/publishing-package-distribution-releases-using-github-actions-ci-cd-workflows/).
-- **Manual upload:** If chosen, use separate scoped credentials for each index and project, keep them in a secure credential store or prompt, and use Twine with the appropriate repository. After authorization, upload each checked directory separately, confirming SDK availability before Hermes. For TestPyPI, use `"$release_python" -m twine upload --repository testpypi "$release_tmp"/sdk/*` and then the same command with `"$release_tmp"/hermes/*`. For production, use `--repository pypi` instead, again SDK first. Never put tokens in source, shell history, logs, PRs, or package artifacts. Do not upload unless the release has been authorized.
-
-PyPI distribution filenames cannot be reused after upload, even if deleted. Do not delete a release to replace its files. If a release is defective, assess whether to yank the affected release and publish a new version with the correction; a yank does not erase files already downloaded. See [PyPI's deletion and yanking guidance](https://pypi.org/help/#deleting).

@@ -2,9 +2,7 @@
 
 A community Python SDK for the [Personal Agent Protocol](https://personalagentprotocol.org/docs/1.0/spec) (Poppy). It discovers known companies and starts signed-out conversations using an operator-provisioned identity. A separately packaged Hermes integration adds tools for discovery, configured-index search, conversations, and experimental catalog search.
 
-```bash
-python -m pip install .
-```
+For a published release, install the standalone SDK with `python -m pip install poppy-agent`. To try the SDK from a source checkout, run `python -m pip install .`. Known-domain discovery works with Poppy Search disabled.
 
 ```python
 from poppy_agent import discover, DiscoveryError
@@ -87,12 +85,14 @@ Call `await conversation.close()` to request remote closure before exiting the c
 
 ## Hermes
 
-The independent `poppy-hermes` distribution depends on the `poppy-agent` SDK and registers with Hermes through its Python plugin entry point. Neither package has been published to PyPI. From this checkout, install both into Hermes's Python environment, enable the plugin, and restart Hermes:
+The independent `poppy-hermes` distribution depends on the `poppy-agent` SDK and registers with Hermes through its Python plugin entry point. For a published release, install the plugin into the Python environment used by Hermes and enable it:
 
 ```bash
-python -m pip install . ./integrations/hermes
+python -m pip install poppy-hermes
 hermes plugins enable poppy
 ```
+
+From a source checkout, install both packages with `python -m pip install . ./integrations/hermes`. Restart Hermes after enabling the plugin. Leave `POPPY_SEARCH_URL` unset in the active Hermes profile to keep directory search disabled.
 
 Use a Hermes version that supports the `hermes_agent.plugins` entry-point group. If you installed the previous directory plugin, remove `~/.hermes/plugins/poppy` after installing the new package: directory plugins with the same name take precedence over entry points. Confirm the old directory contains only the previous Poppy plugin before removing it.
 
