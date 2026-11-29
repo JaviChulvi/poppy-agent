@@ -301,6 +301,9 @@ def register(ctx):
                     payload["truncated"] = True
                     payload["next_offset"] = offset + index
                     break
+            if not payload["results"] and not payload["truncated"]:
+                payload["guidance"] = ("No companies matched this search. Retry once with a few distinctive terms if appropriate. "
+                                       "Only suggest sites outside this directory if explicitly requested, and state that their Poppy support is unverified.")
             return json.dumps(payload, ensure_ascii=True)
         except SearchError as exc:
             return json.dumps({"success": False, "error": "search_failed", "message": str(exc)})

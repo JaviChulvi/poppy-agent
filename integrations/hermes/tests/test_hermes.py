@@ -1052,6 +1052,22 @@ def test_hermes_search_uses_profile_scoped_configuration(monkeypatch):
     assert module._search_url() is None
 
 
+def test_hermes_empty_search_guides_retry_and_unverified_sites(monkeypatch):
+    import poppy_hermes as module
+    class Context:
+        def register_tool(self, **kwargs):
+            if kwargs["name"] == "poppy_search":
+                self.search = kwargs["handler"]
+    ctx = Context()
+    module.register(ctx)
+    monkeypatch.setenv("POPPY_SEARCH_URL", "http://localhost")
+    monkeypatch.setattr(module, "search", lambda *args, **kwargs: {"results": []})
+    result = json.loads(ctx.search({"query": "lodging"}))
+    assert result["success"] and not result["results"]
+    assert "Retry once" in result["guidance"]
+    assert "only" in result["guidance"].lower() and "unverified" in result["guidance"]
+
+
 def test_hermes_discovery_reports_protocol_and_api_types(monkeypatch):
     import json
     from types import SimpleNamespace
