@@ -3181,3 +3181,27 @@ def test_operation_waits_for_all_events_and_blocks_changed_state(local_operation
     setattr(conversation, field, value)
     assert not host.operation_review('handle', code, origin=origin)['success']
     assert not conversation.sent
+
+
+def test_bundled_known_company_skill_only_when_supported():
+    from pathlib import Path
+    import poppy_hermes
+
+    class OldContext:
+        def __init__(self):
+            self.tools = {}
+        def register_tool(self, **kwargs):
+            self.tools[kwargs['name']] = kwargs
+
+    class SkillContext(OldContext):
+        def register_skill(self, name, path):
+            self.skill = (name, path)
+
+    old = OldContext()
+    poppy_hermes.register(old)
+    assert 'poppy:known-company' not in old.tools['poppy_discover']['schema']['description']
+    current = SkillContext()
+    poppy_hermes.register(current)
+    name, path = current.skill
+    assert name == 'known-company' and Path(path).is_file()
+    assert "For a known-company task, first load the bundled guide with skill_view(name='poppy:known-company')." in current.tools['poppy_discover']['schema']['description']
