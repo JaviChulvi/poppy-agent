@@ -2,13 +2,14 @@
 
 import asyncio
 import base64
+import copy
 import hashlib
 import json
 import math
 import re
 import secrets
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
@@ -171,6 +172,11 @@ class SignedOutConversation:
         self._read_only = False
         self._active = False
         self._retry_after = 0.0
+        self._operation = None
+        self._operation_binding = None
+        self._operation_revisions = {}
+        self._completed_operations = set()
+        self._uncertain_operations = set()
 
     async def __aenter__(self):
         # Discovery and transport are shared with the public discovery entry point.
@@ -437,7 +443,7 @@ class SignedOutConversation:
                 and (self._coverage_approved_sid != self.sid or (task is not None and task != self._coverage_approved_task))):
             raise ProtocolError('Task coverage requires host review', status_code=400, code='coverage_required')
 
-    async def _request(self, method, path, *, params, body=None, pinned_endpoint=None, task=None):
+    async def _request(self, method, path, *, params, body=None, pinned_endpoint=None, task=None, recover=True):
         self._check_resume_owner()
         self._require_bound_account()
         if pinned_endpoint is not None and self.endpoint != pinned_endpoint:
@@ -445,6 +451,8 @@ class SignedOutConversation:
         try:
             return await self._request_once(method, path, params=params, body=body)
         except ProtocolError as exc:
+            if not recover:
+                raise
             if (exc.status_code, exc.code) == (400, "version_unsupported"):
                 from . import discover_async
                 try:
@@ -513,6 +521,8 @@ class SignedOutConversation:
             result = {"Accept-Encoding": "identity", "Poppy-Version": self.version,
                       "Poppy-Session": self.delegation.session(self.client_id, self.issuer, self.sid, self.user_id,
                                                                method, url, tokens.access_token if tokens else None)}
+            if self._operations_supported():
+                result["Poppy-Extensions"] = '"operations";v="3"'
             if tokens:
                 result["Authorization"] = tokens.token_type + " " + tokens.access_token
                 if tokens.token_type.lower() == "dpop":
@@ -622,6 +632,7 @@ class SignedOutConversation:
                         or not isinstance(message["author"].get("type"), str)):
                     raise ProtocolError("Invalid message event")
                 if message["role"] not in ("user", "company"):
+                    message.pop("extensions", None)
                     message["role"] = "company"
                 if message["author"]["type"] not in ("agent", "human"):
                     message["author"]["type"] = "agent"
@@ -643,6 +654,10 @@ class SignedOutConversation:
             if event_type in required and event_id not in self._seen_events and event_id not in page_ids:
                 accepted.append(event)
             page_ids.add(event_id)
+        if self._operations_supported():
+            for event in accepted:
+                if event.get("type") == "message" and event["message"].get("role") == "company":
+                    self._capture_operation(event["message"])
         data["events"] = accepted
         self._pending_events = (data.get("cursor"), page_ids)
         self._checkpoint_complete = False
@@ -664,6 +679,76 @@ class SignedOutConversation:
         """Discard a page the host could not deliver before restoring its cursor."""
         self._pending_events = None
 
+    def _operations_supported(self):
+        extensions = self.company.document.get("extensions", {})
+        entries = extensions.get("operations", []) if isinstance(extensions, dict) else []
+        return isinstance(entries, list) and any(isinstance(item, dict) and item.get("version") == "3" for item in entries)
+
+    def _operation_owner(self):
+        return (self.endpoint, self.conversation_id, self.client_id, self.issuer, self.user_id,
+                self._account_key, self._account_tokens is not None, self.sid)
+
+    def _capture_operation(self, message):
+        extensions = message.get("extensions", {})
+        data = extensions.get("operations") if isinstance(extensions, dict) else None
+        if not isinstance(data, dict):
+            return
+        decline = data.get("declined")
+        if isinstance(decline, dict) and self._operation and (decline.get("operation_id"), decline.get("revision")) == (self._operation["operation_id"], self._operation["revision"]):
+            self._completed_operations.add((decline["operation_id"], decline["revision"]))
+            self._operation = self._operation_binding = None
+        operation = data.get("operation")
+        if operation is None:
+            return
+        if (not isinstance(operation, dict) or any(not isinstance(operation.get(k), str) or not _ID.fullmatch(operation[k]) for k in ("operation_id", "revision"))
+                or not isinstance(operation.get("terms"), dict) or not isinstance(operation.get("expires_at"), str)
+                or ("summary" in operation and not isinstance(operation["summary"], str))):
+            raise ProtocolError("Invalid operation")
+        try:
+            expiry = datetime.fromisoformat(operation["expires_at"].replace("Z", "+00:00"))
+            if expiry.tzinfo is None:
+                raise ValueError
+        except ValueError as exc:
+            raise ProtocolError("Invalid operation expiry") from exc
+        key = (operation["operation_id"], operation["revision"])
+        if key in self._completed_operations:
+            return
+        terms = json.dumps([operation["terms"], operation["expires_at"]], sort_keys=True, allow_nan=False)
+        if key in self._operation_revisions and self._operation_revisions[key] != terms:
+            raise ProtocolError("Operation revision changed terms")
+        self._operation_revisions[key] = terms
+        self._operation = {k: copy.deepcopy(operation[k]) for k in ("operation_id", "revision", "summary", "terms", "expires_at") if k in operation}
+        self._operation["company"] = self.company.document["organization"]["name"]
+        self._operation_binding = self._operation_owner()
+
+    def pending_operation(self):
+        """Return untrusted terms for host review, detached from the live preview."""
+        if not self._active or self._lock.locked() or self.uncertain_message_id or self._operation_binding != self._operation_owner():
+            return None
+        if self._operation and self._operation["operation_id"] in self._uncertain_operations:
+            return None
+        return copy.deepcopy(self._operation)
+
+    async def approve_operation(self, operation_id, revision, *, authorize, input_type="typed", wait=10):
+        """Send a user approval only after the host authenticates and displays the terms."""
+        preview = self.pending_operation()
+        if (preview is None or (operation_id, revision) != (preview["operation_id"], preview["revision"])
+                or not callable(authorize) or input_type not in ("typed", "tap", "voice")):
+            raise ValueError("Operation preview or approval is invalid")
+        if await asyncio.to_thread(authorize, copy.deepcopy(preview)) is not True:
+            raise ValueError("Operation was not approved")
+        approval = {"operation_id": operation_id, "revision": revision, "approver": "user",
+                    "approved_at": int(time.time()), "input_type": input_type}
+        return await self._send("The user approved the operation.", wait=wait, message_id=None,
+                                kind=("agent", None, None, approval), operation_preview=preview)
+
+    async def retry_operation(self):
+        """Retry the same uncertain signed-out approval message, never a new approval."""
+        kind = self.uncertain_send_kind
+        if not kind or len(kind) != 4:
+            raise ValueError("No uncertain operation approval")
+        return await self._send(None, wait=0, message_id=None, kind=kind, retry=True)
+
     async def send(self, text, *, wait=10, message_id=None):
         """Send agent-authored text."""
         return await self._send(text, wait=wait, message_id=message_id, kind=("agent", None, None))
@@ -672,14 +757,14 @@ class SignedOutConversation:
         """Retry the last uncertain signed-out agent message with its original request."""
         return await self._send(None, wait=0, message_id=None, kind=("agent", None, None), retry=True)
 
-    def _retryable_message(self):
+    def _retryable_message(self, *, operation=False):
         if self.uncertain_close_id:
             raise CloseOutcomeUnknown(self.uncertain_close_id)
         if self.uncertain_handoff:
             raise HandoffOutcomeUnknown(*self.uncertain_handoff)
         if self._close_accepted:
             raise ValueError("Close was accepted; no further messages can be sent")
-        if not self.uncertain_message_id or self.uncertain_send_kind != ("agent", None, None):
+        if not self.uncertain_message_id or (self.uncertain_send_kind != ("agent", None, None) and not (operation and len(self.uncertain_send_kind or ()) == 4)):
             raise ValueError("No uncertain agent message to retry")
         if self._uncertain_identity is None or self._account_tokens is not None or self._uncertain_identity[-1]:
             raise ValueError("Only signed-out messages can be retried this way")
@@ -718,7 +803,7 @@ class SignedOutConversation:
         return await self._send(text, wait=wait, message_id=request_id,
                                 kind=("human", parent_conversation_id, user_requested_event_id))
 
-    async def _send(self, text, *, wait, message_id, kind, retry=False):
+    async def _send(self, text, *, wait, message_id, kind, retry=False, operation_preview=None):
         async with self._lock:
             self._require_bound_account()
             if self._direct_parent is not None and self.conversation_id is None and kind[1] != self._direct_parent:
@@ -731,7 +816,7 @@ class SignedOutConversation:
                 raise ValueError("Close was accepted; no further messages can be sent")
             identity = (self.client_id, self.issuer, self.user_id, self._account_key, self._account_tokens is not None)
             if retry:
-                self._retryable_message()
+                self._retryable_message(operation=len(kind) == 4)
                 text, wait, message_id = self.uncertain_text, self.uncertain_wait, self.uncertain_message_id
             self._commit_events()
             if not isinstance(wait, int) or isinstance(wait, bool) or not 0 <= wait <= 10:
@@ -756,6 +841,12 @@ class SignedOutConversation:
                 if request_cursor and kind[0] == "agent":
                     message["as_of_cursor"] = request_cursor
                 body["message"] = message
+            if len(kind) == 4:
+                if not retry:
+                    if (self._read_only or operation_preview != self._operation or self._operation_binding != self._operation_owner()
+                            or datetime.fromisoformat(operation_preview["expires_at"].replace("Z", "+00:00")) <= datetime.now(timezone.utc)):
+                        raise ValueError("Operation changed or expired")
+                message["extensions"] = {"operations": {"approval": copy.deepcopy(kind[3])}}
             if kind[1]:
                 body["parent_conversation_id"] = kind[1]
                 if kind[2]:
@@ -766,10 +857,12 @@ class SignedOutConversation:
             path = "/" + self.conversation_id + "/messages" if self.conversation_id else ""
             if was_uncertain and path != self._uncertain_path:
                 raise ProtocolError("Cannot retry after conversation path changed", status_code=400, code="retry_identity_changed")
-            await self._ensure_coverage(text)
+            await self._ensure_coverage(None if len(kind) == 4 else text)
+            if len(kind) == 4 and not retry and self._operation_binding != self._operation_owner():
+                raise ValueError("Operation session changed")
             try:
                 response = await self._request("POST", path, params=params, body=body,
-                                               pinned_endpoint=self.uncertain_endpoint if was_uncertain else None, task=text)
+                                               pinned_endpoint=self.uncertain_endpoint if was_uncertain else None, task=text, recover=len(kind) != 4)
             except BaseException as exc:
                 if isinstance(exc, RetryLater):
                     raise
@@ -781,6 +874,8 @@ class SignedOutConversation:
                         self._uncertain_identity = None
                         self.uncertain_send_kind = None
                     raise
+                if len(kind) == 4:
+                    self._uncertain_operations.add(kind[3]["operation_id"])
                 self.uncertain_message_id, self.uncertain_text = message_id, text
                 self.uncertain_cursor, self.uncertain_wait = request_cursor, wait
                 self.uncertain_endpoint = self.endpoint
@@ -795,7 +890,16 @@ class SignedOutConversation:
             self._uncertain_path = None
             self._uncertain_identity = None
             self.uncertain_send_kind = None
+            if len(kind) == 4:
+                self._completed_operations.add((kind[3]["operation_id"], kind[3]["revision"]))
+            if (len(kind) == 4 and self._operation and
+                    (self._operation["operation_id"], self._operation["revision"]) ==
+                    (kind[3]["operation_id"], kind[3]["revision"])):
+                self._operation = self._operation_binding = None
+            old_owner = self._operation_owner()
             self.conversation_id = response.conversation_id
+            if self._operation_binding == old_owner:
+                self._operation_binding = self._operation_owner()
             if not was_uncertain or latest_cursor == request_cursor:
                 self.cursor = getattr(response, "cursor", None) or self.cursor
             if self._pending_events is not None:
