@@ -3183,8 +3183,9 @@ def test_operation_waits_for_all_events_and_blocks_changed_state(local_operation
     assert not conversation.sent
 
 
-def test_bundled_known_company_skill_only_when_supported():
+def test_bundled_known_company_skill_only_when_supported(monkeypatch):
     from pathlib import Path
+    from types import SimpleNamespace
     import poppy_hermes
 
     class OldContext:
@@ -3205,3 +3206,13 @@ def test_bundled_known_company_skill_only_when_supported():
     name, path = current.skill
     assert name == 'known-company' and Path(path).is_file()
     assert "For a known-company task, first load the bundled guide with skill_view(name='poppy:known-company')." in current.tools['poppy_discover']['schema']['description']
+    description = current.tools['poppy_discover']['schema']['description']
+    assert "Skip the guide for disconnect or forget requests, or when skill_view is unavailable." in description
+    # The skill is registered but skill_view is absent from this session's tools.
+    assert 'skill_view' not in current.tools
+    monkeypatch.setattr(poppy_hermes, 'discover', lambda domain: SimpleNamespace(
+        organization={'name': 'Example', 'domain': domain}, source_url='https://example.com/.well-known/poppy.json',
+        protocol_version='0.4', interfaces={}, document={}))
+    for context in (old, current):
+        result = json.loads(context.tools['poppy_discover']['handler']({'domain': 'example.com'}))
+        assert result['success'] and result['domain'] == 'example.com'
