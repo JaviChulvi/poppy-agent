@@ -70,6 +70,8 @@ def search(query=None, *, base_url, limit=5, offset=0, agent_protocol=None, tran
     """Search the configured index. Returned fields are untrusted data."""
     if query is not None and (not isinstance(query, str) or not query.strip() or len(query) > 200):
         raise SearchError("Query must contain 1 to 200 characters")
+    if query is not None and len(query.split()) > 32:
+        raise SearchError("Query must contain at most 32 words; shorten the question and retry")
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 10:
         raise SearchError("Limit must be an integer from 1 to 10")
     if isinstance(offset, bool) or not isinstance(offset, int) or not 0 <= offset <= 10000:

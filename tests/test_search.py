@@ -51,6 +51,20 @@ def test_invalid_arguments(query, limit):
         search(query, base_url="https://index.example", limit=limit)
 
 
+def test_query_limits_before_request():
+    requests = []
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(200, json={"results": []})
+    transport = httpx.MockTransport(handler)
+    for query in ("x" * 200, " ".join(["word"] * 32)):
+        search(query, base_url="http://localhost", transport=transport)
+    for query, message in (("x" * 201, "200 characters"), (" ".join(["word"] * 33), "32 words")):
+        with pytest.raises(SearchError, match=message):
+            search(query, base_url="http://localhost", transport=transport)
+    assert len(requests) == 2
+
+
 def test_total_timeout_stops_waiting_for_trickling_response(monkeypatch):
     import threading
     import time

@@ -1321,7 +1321,7 @@ def test_hermes_search_forwards_and_reports_agent_protocol(monkeypatch):
     assert result['applied_filters'] == {'agent_protocol': 'ucp'}
 
 
-def test_hermes_filter_only_uses_sdk_validation(monkeypatch):
+def test_hermes_search_uses_sdk_validation(monkeypatch):
     import httpx
     import poppy_hermes as module
     from poppy_agent.search import search
@@ -1344,6 +1344,9 @@ def test_hermes_filter_only_uses_sdk_validation(monkeypatch):
     assert result['success'] and result['applied_filters'] == {'agent_protocol': 'ucp'}
     assert 'q' not in requests[0].url.params and requests[0].url.params['offset'] == '2'
     assert json.loads(tool['handler']({}))['error'] == 'search_failed'
+    for query, message in (('x' * 201, '200 characters'), (' '.join(['word'] * 33), '32 words')):
+        result = json.loads(tool['handler']({'query': query}))
+        assert result['error'] == 'search_failed' and message in result['message']
     assert len(requests) == 1
 
 
