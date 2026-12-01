@@ -71,6 +71,16 @@ Attaching or detaching preserves the Session and conversation when the Company a
 
 A trusted host can continue an established conversation in a fresh Session. After actually delivering a complete response page, call `conversation.acknowledge_events()` and store `conversation.export_checkpoint()` in a confidential, integrity-protected host store. The JSON-friendly checkpoint contains owner and account binding identifiers, the company endpoint, conversation ID and last delivered cursor; it contains no tokens, Session JWTs, message text or private keys. Export fails on undelivered pages, unresolved mutations or a pending close. In a newly entered conversation, `conversation.resume_checkpoint(checkpoint)` validates the host-supplied owner binding against fresh discovery and restores the cursor without making a request; the checkpoint must come from trusted host storage, not company or model content. Check coverage again. If account access is needed, `await conversation.account_resource()` resolves the service resource and `attach_account` requires the same previously verified account key and the existing authorization callback. Use `read_events(allow_cursor_replay=False)` for account continuation: an expired cursor then raises instead of automatically returning earlier history. Persisted cursors and event IDs remain private, and applications that opt into replay must handle duplicate historical events.
 
+Use `read_pages()` when an interaction returns a backlog or the company is still working. Deliver and acknowledge the initial response from `send`, then consume one page at a time:
+
+```python
+async for page in conversation.read_pages(max_reads=12, wait=5):
+    await deliver_to_user(page)
+    conversation.acknowledge_events()
+```
+
+The first read and queued pages return immediately when the company supports immediate reads. After catching up to a working company, the iterator uses the requested wait on subsequent reads. It stops when the company reports no pending pages or work. Use one consumer and serialize other conversation operations while iterating. Breaking the loop makes no further requests. An expired cursor, a backlog with no cursor progress, or exhausting the caller's read budget raises `ProtocolError`. The caller can persist an acknowledged checkpoint and decide when to resume. Treat a terminal state as current only once the backlog is drained.
+
 After the company accepts a close, its final events can span several pages. Deliver and acknowledge each page before saving `conversation.export_read_checkpoint()`. A freshly entered conversation can resume that checkpoint for strict reads with `read_events(allow_cursor_replay=False)`. For an account-bound checkpoint, reattach credentials for the same verified account before reading. The restored conversation rejects writes. Existing version 1 checkpoints remain supported.
 
 `request_handoff()` and `cancel_handoff()` ask the company to find a person or withdraw the request. Acceptance does not establish whether a person joined or a withdrawal took effect: read the `handoff` and `responder` state. If `HandoffOutcomeUnknown` is raised, retry only its same action and request ID on the same object; reads remain available, and other mutations are blocked until resolved.

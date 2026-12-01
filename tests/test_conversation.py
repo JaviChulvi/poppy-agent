@@ -2071,3 +2071,70 @@ def test_account_read_checkpoint_drains_with_matching_authorized_token(monkeypat
         assert requests[-1].method == 'GET' and requests[-1].url.params['cursor'] == 'c1'
         assert all(request.headers.get('authorization') == 'Bearer private-access' for request in requests)
     asyncio.run(run())
+
+
+def test_read_pages_delivers_before_advancing_and_polls_working(monkeypatch):
+    waits = []
+    responses = iter([dict(_page(cursor='c2'), has_more=True),
+                      dict(_page(cursor='c3'), working=True), _page(cursor='c4')])
+
+    async def handler(request):
+        if request.method == 'POST':
+            return httpx.Response(201, json=_page(cursor='c1'))
+        waits.append((request.url.params['cursor'], request.url.params['wait']))
+        return httpx.Response(200, json=next(responses))
+
+    _install_company(monkeypatch, handler)
+    async def run():
+        async with _conversation(ec.generate_private_key(ec.SECP256R1())) as c:
+            await c.send('hello', wait=0)
+            with pytest.raises(ValueError, match='acknowledge'):
+                await anext(c.read_pages())
+            c.acknowledge_events()
+            pages = []
+            async for page in c.read_pages(wait=3):
+                pages.append(page.cursor)
+                c.acknowledge_events()
+            assert pages == ['c2', 'c3', 'c4']
+            assert c.export_checkpoint()['cursor'] == 'c4'
+    asyncio.run(run())
+    assert waits == [('c1', '0'), ('c2', '0'), ('c3', '3')]
+
+
+@pytest.mark.parametrize('mode', ['stop', 'unacknowledged', 'limit', 'stalled', 'expired'])
+def test_read_pages_stops_without_replay_or_extra_requests(monkeypatch, mode):
+    reads = []
+    async def handler(request):
+        if request.method == 'POST':
+            return httpx.Response(201, json=_page(cursor='c1'))
+        reads.append(request.url.params.get('cursor'))
+        if mode == 'expired':
+            return httpx.Response(410, json={'error': 'cursor_expired'})
+        return httpx.Response(200, json=dict(_page(cursor='c1' if mode == 'stalled' else 'c2'), has_more=True))
+
+    _install_company(monkeypatch, handler)
+    async def run():
+        async with _conversation(ec.generate_private_key(ec.SECP256R1())) as c:
+            await c.send('hello', wait=0)
+            c.acknowledge_events()
+            pages = c.read_pages(max_reads=1 if mode == 'limit' else 3)
+            if mode == 'expired':
+                with pytest.raises(ProtocolError) as err:
+                    await anext(pages)
+                assert err.value.code == 'cursor_expired'
+                return
+            await anext(pages)
+            if mode == 'stop':
+                await pages.aclose()
+                with pytest.raises(ValueError, match='checkpoint'):
+                    c.export_checkpoint()
+            elif mode == 'unacknowledged':
+                with pytest.raises(ValueError, match='acknowledge'):
+                    await anext(pages)
+            else:
+                c.acknowledge_events()
+                with pytest.raises(ProtocolError) as err:
+                    await anext(pages)
+                assert err.value.code == ('cursor_not_advanced' if mode == 'stalled' else 'read_limit_reached')
+    asyncio.run(run())
+    assert reads == ['c1']
