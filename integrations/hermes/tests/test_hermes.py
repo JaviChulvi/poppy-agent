@@ -58,7 +58,8 @@ def test_installed_hermes_requires_sdk_with_catalog():
     assert "0.1.26" not in dependency.specifier
     assert "0.1.27" not in dependency.specifier
     assert "0.1.28" not in dependency.specifier
-    assert "0.1.29" in dependency.specifier
+    assert "0.1.29" not in dependency.specifier
+    assert "0.1.30" in dependency.specifier
     assert version("poppy-agent") in dependency.specifier
 
 
@@ -3272,3 +3273,24 @@ def test_bundled_known_company_skill_only_when_supported(monkeypatch):
     for context in (old, current):
         result = json.loads(context.tools['poppy_discover']['handler']({'domain': 'example.com'}))
         assert result['success'] and result['domain'] == 'example.com'
+
+
+def test_hermes_search_projects_legacy_results_and_keeps_next_page(monkeypatch):
+    import poppy_hermes as module
+    class Context:
+        def __init__(self): self.tools = {}
+        def register_tool(self, **kwargs): self.tools[kwargs['name']] = kwargs['handler']
+    ctx = Context()
+    module.register(ctx)
+    monkeypatch.setenv('POPPY_SEARCH_URL', 'http://localhost')
+    def search(*args, **kwargs):
+        assert kwargs['view'] == 'simple'
+        return {'results': [{'domain': 'example.com', 'organization': {'name': 'Example'},
+                             'homepage': {'description': 'Coffee', 'source_url': 'https://example.com/'},
+                             'discovery_source_url': 'https://example.com/.well-known/poppy.json',
+                             'match_evidence': ['internal']}], 'next_offset': 5}
+    monkeypatch.setattr(module, 'search', search)
+    result = json.loads(ctx.tools['poppy_search']({'query': 'coffee'}))
+    assert result == {'success': True, 'results': [{'name': 'Example', 'domain': 'example.com',
+        'url': 'https://example.com/', 'description': 'Coffee',
+        'poppy_url': 'https://example.com/.well-known/poppy.json'}], 'truncated': True, 'next_offset': 5}

@@ -66,7 +66,7 @@ def _clean(value, depth=0, path=()):
     return None
 
 
-def search(query=None, *, base_url, limit=5, offset=0, agent_protocol=None, transport=None):
+def search(query=None, *, base_url, limit=5, offset=0, agent_protocol=None, view="compact", transport=None):
     """Search the configured index. Returned fields are untrusted data."""
     if query is not None and (not isinstance(query, str) or not query.strip() or len(query) > 200):
         raise SearchError("Query must contain 1 to 200 characters")
@@ -80,6 +80,8 @@ def search(query=None, *, base_url, limit=5, offset=0, agent_protocol=None, tran
         raise SearchError("Agent protocol must contain 1 to 200 characters")
     if query is None and agent_protocol is None:
         raise SearchError("A query or agent protocol is required")
+    if view not in ("compact", "simple"):
+        raise SearchError("View must be compact or simple")
     endpoint = _endpoint(base_url)
     if transport is None:
         if not _WORKERS.acquire(blocking=False):
@@ -87,7 +89,7 @@ def search(query=None, *, base_url, limit=5, offset=0, agent_protocol=None, tran
         try:
             completed = subprocess.run(
                 [sys.executable, "-m", "poppy_agent.search", "--worker"],
-                input=json.dumps({"endpoint": endpoint, "query": query, "limit": limit, "offset": offset, "agent_protocol": agent_protocol}),
+                input=json.dumps({"endpoint": endpoint, "query": query, "limit": limit, "offset": offset, "agent_protocol": agent_protocol, "view": view}),
                 capture_output=True, text=True, timeout=_TOTAL_TIMEOUT, check=False,
             )
             if completed.returncode != 0:
@@ -105,7 +107,7 @@ def search(query=None, *, base_url, limit=5, offset=0, agent_protocol=None, tran
 
     def run():
         try:
-            result.put((True, _fetch(endpoint, query, limit, offset, agent_protocol, transport)))
+            result.put((True, _fetch(endpoint, query, limit, offset, agent_protocol, transport, view)))
         except Exception:
             result.put((False, None))
         finally:
@@ -125,25 +127,28 @@ def search(query=None, *, base_url, limit=5, offset=0, agent_protocol=None, tran
     return payload
 
 
-def _fetch(endpoint, query, limit, offset, agent_protocol, transport):
+def _fetch(endpoint, query, limit, offset, agent_protocol, transport, view="compact"):
     try:
         with httpx.Client(timeout=5.0, follow_redirects=False, trust_env=False, transport=transport) as client:
-            params = {"limit": limit, "view": "compact"}
+            params = {"limit": limit, "view": view}
             if query is not None:
                 params = {"q": query, **params}
             if agent_protocol is not None:
                 params["agent_protocol"] = agent_protocol
             if offset:
                 params["offset"] = offset
-            with client.stream("GET", endpoint, params=params, headers={"Accept-Encoding": "identity"}) as response:
-                response.raise_for_status()
-                if response.headers.get("content-encoding", "identity").lower() != "identity":
-                    raise SearchError("Search service returned unsupported encoding")
-                body = bytearray()
-                for chunk in response.iter_bytes():
-                    body.extend(chunk)
-                    if len(body) > 256 * 1024:
-                        raise SearchError("Search response is too large")
+            # Older services can reject the newer simple view; retain their compact response.
+            if view == "simple":
+                with client.stream("GET", endpoint, params=params, headers={"Accept-Encoding": "identity"}) as response:
+                    if response.status_code == 400 and response.reason_phrase == "invalid search view":
+                        params["view"] = "compact"
+                    else:
+                        response.raise_for_status()
+                        body = _read_body(response)
+            if view != "simple" or params["view"] == "compact":
+                with client.stream("GET", endpoint, params=params, headers={"Accept-Encoding": "identity"}) as response:
+                    response.raise_for_status()
+                    body = _read_body(response)
         data = json.loads(body, parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
         if not isinstance(data, dict) or not isinstance(data.get("results"), list):
             raise ValueError
@@ -154,17 +159,28 @@ def _fetch(endpoint, query, limit, offset, agent_protocol, transport):
             result["applied_filters"] = {"agent_protocol": agent_protocol}
         if data.get("truncated") is True:
             result["truncated"] = True
-            if isinstance(data.get("next_offset"), int) and not isinstance(data["next_offset"], bool) and data["next_offset"] >= 0:
-                result["next_offset"] = data["next_offset"]
+        if isinstance(data.get("next_offset"), int) and not isinstance(data["next_offset"], bool) and data["next_offset"] >= 0:
+            result["next_offset"] = data["next_offset"]
         return result
     except (httpx.HTTPError, httpx.InvalidURL, ValueError, UnicodeDecodeError, RecursionError):
         raise SearchError("Search service request failed or returned invalid data") from None
 
 
+def _read_body(response):
+    if response.headers.get("content-encoding", "identity").lower() != "identity":
+        raise SearchError("Search service returned unsupported encoding")
+    body = bytearray()
+    for chunk in response.iter_bytes():
+        body.extend(chunk)
+        if len(body) > 256 * 1024:
+            raise SearchError("Search response is too large")
+    return body
+
+
 def _worker():
     try:
         request = json.load(sys.stdin)
-        result = _fetch(request["endpoint"], request["query"], request["limit"], request["offset"], request["agent_protocol"], None)
+        result = _fetch(request["endpoint"], request["query"], request["limit"], request["offset"], request["agent_protocol"], None, request["view"])
         sys.stdout.write(json.dumps(result, ensure_ascii=True))
     except Exception:
         raise SystemExit(1) from None

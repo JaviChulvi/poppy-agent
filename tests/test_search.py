@@ -187,3 +187,25 @@ def test_filter_only_requires_acknowledgement_and_preserves_pagination():
 def test_invalid_agent_protocol(value):
     with pytest.raises(SearchError):
         search('coffee', base_url='http://localhost', agent_protocol=value)
+
+
+def test_simple_view_falls_back_only_for_older_service_and_preserves_pagination():
+    seen = []
+    def handler(request):
+        seen.append(request.url.params['view'])
+        if len(seen) == 1:
+            return httpx.Response(400, extensions={'reason_phrase': b'invalid search view'})
+        return httpx.Response(200, json={'results': [{'domain': 'example.com'}], 'next_offset': 5})
+    result = search('coffee', base_url='http://localhost:8080', view='simple', transport=httpx.MockTransport(handler))
+    assert seen == ['simple', 'compact']
+    assert result == {'results': [{'domain': 'example.com'}], 'next_offset': 5}
+
+
+def test_simple_view_returns_service_descriptions_and_filters():
+    def handler(request):
+        assert request.url.params['view'] == 'simple'
+        return httpx.Response(200, json={'results': [{'name': 'Example', 'description': 'Coffee'}],
+                                         'applied_filters': {'agent_protocol': 'poppy'}, 'next_offset': 1})
+    result = search('coffee', base_url='http://localhost:8080', agent_protocol='poppy', view='simple', transport=httpx.MockTransport(handler))
+    assert result == {'results': [{'name': 'Example', 'description': 'Coffee'}],
+                      'applied_filters': {'agent_protocol': 'poppy'}, 'next_offset': 1}
