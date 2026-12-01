@@ -140,7 +140,7 @@ def _fetch(endpoint, query, limit, offset, agent_protocol, transport, view="comp
             # Older services can reject the newer simple view; retain their compact response.
             if view == "simple":
                 with client.stream("GET", endpoint, params=params, headers={"Accept-Encoding": "identity"}) as response:
-                    if response.status_code == 400 and response.reason_phrase == "invalid search view":
+                    if response.status_code == 400 and _unsupported_view(response):
                         params["view"] = "compact"
                     else:
                         response.raise_for_status()
@@ -164,6 +164,20 @@ def _fetch(endpoint, query, limit, offset, agent_protocol, transport, view="comp
         return result
     except (httpx.HTTPError, httpx.InvalidURL, ValueError, UnicodeDecodeError, RecursionError):
         raise SearchError("Search service request failed or returned invalid data") from None
+
+
+def _unsupported_view(response):
+    if response.reason_phrase == "invalid search view":
+        return True
+    if (response.headers.get("content-encoding", "identity").lower() != "identity"
+            or not response.headers.get("content-type", "").lower().startswith("text/html")):
+        return False
+    body = bytearray()
+    for chunk in response.iter_bytes():
+        if len(body) + len(chunk) > 4096:
+            return False
+        body.extend(chunk)
+    return b"<p>Message: invalid search view.</p>" in body
 
 
 def _read_body(response):
