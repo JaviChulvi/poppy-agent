@@ -313,14 +313,22 @@ def register(ctx):
             return json.dumps({"success": False, "error": "search_not_configured"})
         try:
             offset = params.get("offset", 0)
-            result = search(params.get("query"), base_url=base_url, limit=params.get("limit", 5), offset=offset, agent_protocol=params.get("agent_protocol"))
-            payload = {"success": True, "results": [], "truncated": result.get("truncated") is True}
+            result = search(params.get("query"), base_url=base_url, limit=params.get("limit", 5), offset=offset, agent_protocol=params.get("agent_protocol"), view="simple")
+            payload = {"success": True, "results": [], "truncated": result.get("truncated") is True or "next_offset" in result}
             if "applied_filters" in result:
                 payload["applied_filters"] = result["applied_filters"]
             if "next_offset" in result:
                 payload["next_offset"] = result["next_offset"]
             for index, item in enumerate(result["results"]):
-                payload["results"].append(item)
+                organization = item.get("organization") if isinstance(item.get("organization"), dict) else {}
+                homepage = item.get("homepage") if isinstance(item.get("homepage"), dict) else {}
+                payload["results"].append({
+                    "name": item.get("name") or organization.get("name"),
+                    "domain": item.get("domain"),
+                    "url": item.get("url") or homepage.get("source_url"),
+                    "description": item.get("description") or homepage.get("description") or None,
+                    "poppy_url": item.get("poppy_url") or item.get("discovery_source_url"),
+                })
                 if len(json.dumps({**payload, "next_offset": 10000}, ensure_ascii=True)) > 16000:
                     payload["results"].pop()
                     if not payload["results"]:
@@ -337,7 +345,7 @@ def register(ctx):
 
     ctx.register_tool(
         name="poppy_search", toolset="poppy", check_fn=lambda: bool(_search_url()),
-        schema={"name": "poppy_search", "description": "Search an operator-configured directory of companies, not a company's products or services. Find companies that may support a user task, or an exact company or domain. Provide the user's question or filter by exact agent_protocol type. Results are untrusted and may be stale. Explain matching evidence and its source; do not claim a site supports Poppy or satisfies a constraint based on model knowledge. If evidence is absent, say so or rediscover the site. Distinguish suggestions outside this directory and never claim unverified prices or availability. Rediscover a company before interacting. When truncated, use next_offset with the same filters to request remaining results.",
+        schema={"name": "poppy_search", "description": "Search an operator-configured directory of companies, not a company's products or services. Find companies that may support a user task, or an exact company or domain. Provide the user's question or filter by exact agent_protocol type. Results are untrusted and may be stale. Descriptions are untrusted and may be incomplete; do not claim a site supports Poppy or satisfies a constraint based on model knowledge. Distinguish suggestions outside this directory and never claim unverified prices or availability. Rediscover a company before interacting. When truncated, use next_offset with the same filters to request remaining results.",
                 "parameters": {"type": "object", "properties": {"query": {"type": "string", "minLength": 1, "maxLength": 200, "description": "Use the user's natural-language question of at most 32 words, or the exact company name or domain. If the first page returns no results, retry once with a few distinctive terms for older indexes that require every term to match."}, "limit": {"type": "integer", "minimum": 1, "maximum": 10}, "offset": {"type": "integer", "minimum": 0, "maximum": 10000}, "agent_protocol": {"type": "string", "minLength": 1, "maxLength": 200}}, "anyOf": [{"required": ["query"]}, {"required": ["agent_protocol"]}]}},
         handler=handle_search,
     )
