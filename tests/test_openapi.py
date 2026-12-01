@@ -369,3 +369,15 @@ def test_parameter_constraints_match_supported_dialect(version, exclusive):
     assert not api.operations()
     with pytest.raises(OpenAPIError):
         asyncio.run(api.get('job', {'id': 'a', 'page': 5}))
+
+
+@pytest.mark.parametrize('version', ['3.0.3', '3.1.0'])
+def test_decimal_multiple_of_uses_the_values_sent(version):
+    doc = example()
+    doc['openapi'] = version
+    doc['paths']['/jobs/{id}']['get']['parameters'][1]['schema'] = {'type': 'number', 'multipleOf': 0.1}
+    api = ReadOnlyAPI(Session(), doc, 'https://example.com/openapi.json')
+    assert api.operations()[0]['operation_id'] == 'job'
+    assert asyncio.run(api.get('job', {'id': 'a', 'page': 0.3}))[1]['page'] == 0.3
+    with pytest.raises(OpenAPIError):
+        asyncio.run(api.get('job', {'id': 'a', 'page': 0.31}))

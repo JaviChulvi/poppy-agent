@@ -2,6 +2,7 @@
 import json
 import math
 import re
+from fractions import Fraction
 import httpx
 import jsonschema
 from urllib.parse import quote, urljoin, urlsplit
@@ -67,6 +68,10 @@ def _challenge_supported(document, security):
     return session_branch and bearer_branch
 
 
+def _validator(document):
+    return jsonschema.Draft4Validator if document["openapi"].startswith("3.0.") else jsonschema.Draft202012Validator
+
+
 def _parameters(document, path, operation, version="1.0"):
     params = []
     for item in path.get("parameters", []) + operation.get("parameters", []):
@@ -92,18 +97,19 @@ def _parameters(document, path, operation, version="1.0"):
         if not isinstance(item, dict) or "$ref" in item or item.get("in") not in ("path", "query"):
             raise OpenAPIError("Unsupported parameter")
         name, schema = item.get("name"), item.get("schema")
-        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", name) or not isinstance(schema, dict) or schema.get("type") not in ("string", "integer", "number", "boolean") or any(k in schema for k in ("pattern", "$ref", "oneOf", "anyOf", "allOf")):
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", name) or not isinstance(schema, dict) or schema.get("type") not in ("string", "integer", "number", "boolean"):
             raise OpenAPIError("Unsupported parameter")
         allowed = {"type", "enum", "default", "description", "example", "title", "deprecated",
                    "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf",
                    "minLength", "maxLength"}
-        validator = jsonschema.Draft4Validator if document["openapi"].startswith("3.0.") else jsonschema.Draft202012Validator
         if set(schema) - allowed:
             raise OpenAPIError("Unsupported parameter constraint")
         try:
-            validator.check_schema(schema)
+            _validator(document).check_schema(schema)
         except jsonschema.exceptions.SchemaError as exc:
             raise OpenAPIError("Unsupported parameter constraint") from exc
+        if isinstance(schema.get("multipleOf"), float) and not math.isfinite(schema["multipleOf"]):
+            raise OpenAPIError("Unsupported parameter constraint")
         if item.get("style", "simple" if item["in"] == "path" else "form") != ("simple" if item["in"] == "path" else "form") or item.get("allowReserved", False):
             raise OpenAPIError("Unsupported parameter serialization")
         if any(p["name"] == name for p in params):
@@ -332,8 +338,10 @@ class ReadOnlyAPI:
                 (kind == "integer" and (isinstance(value, bool) or not isinstance(value, int))) or
                 (kind == "number" and (isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value)))):
                 raise OpenAPIError("Invalid parameter value")
-            validator = jsonschema.Draft4Validator if self.document["openapi"].startswith("3.0.") else jsonschema.Draft202012Validator
-            if not validator(schema).is_valid(value):
+            constraints = {key: val for key, val in schema.items() if key != "multipleOf"}
+            if (not _validator(self.document)(constraints).is_valid(value) or
+                    "multipleOf" in schema and kind in ("integer", "number") and
+                    (Fraction(str(value)) / Fraction(str(schema["multipleOf"]))).denominator != 1):
                 raise OpenAPIError("Invalid parameter value")
             if param["in"] == "path":
                 if str(value) in (".", "..") or not re.fullmatch(r"[A-Za-z0-9_.~-]{1,200}", str(value)):
