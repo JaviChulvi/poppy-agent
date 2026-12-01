@@ -1225,3 +1225,33 @@ def test_direct_open_requires_settled_parent_except_opening_retry(monkeypatch, t
         with pytest.raises(ValueError, match='completed, open parent read'):
             asyncio.run(auth._continue_locked(tmp_path, tmp_path, 'example.com', 'reference', False, 0, direct='open'))
         assert not calls
+
+
+@pytest.mark.parametrize('failure', [False, True])
+def test_account_refresh_transaction_preserves_recovery_state(tmp_path, failure):
+    token = Tokens('access', 'Bearer', 'refresh', frozenset({'read'}), None,
+                   expires_in=60, issuer='issuer', client_id='client', user_id='user')
+    path = tmp_path / 'credential.json'
+    stored = auth._pack(token, 'example.com', issued_at=100)
+    stored.update(cleanup_pending={'refresh_token': 'old'}, grant_instance='grant')
+    auth._write(tmp_path, path, stored)
+    class Flow:
+        async def refresh(self, value, *, scopes, resource):
+            assert auth._read(path)['refresh_status'] == 'unknown'
+            assert scopes == ['read'] and resource == 'https://example.com'
+            if failure:
+                value.refresh_status = 'unknown'
+                raise OAuthError('invalid_grant')
+            return Tokens('new', 'Bearer', 'rotated', value.scopes, None, expires_in=60,
+                          issuer='issuer', client_id='client', user_id='user')
+    async def run():
+        return await auth._refresh_and_save(Flow(), token, stored, tmp_path, path, 'example.com',
+                                            scopes=['read'], resource='https://example.com')
+    if failure:
+        with pytest.raises(OAuthError): asyncio.run(run())
+    else:
+        asyncio.run(run())
+    saved = auth._read(path)
+    assert saved['cleanup_pending'] == {'refresh_token': 'old'} and saved['grant_instance'] == 'grant'
+    assert saved['refresh_status'] == ('unknown' if failure else 'ready')
+    assert saved['access_expires_at'] == 160 if failure else saved['access_expires_at'] > 160

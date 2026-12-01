@@ -11,7 +11,7 @@ from urllib.parse import urlencode, urlsplit, parse_qsl
 
 from poppy_agent.conversation import ProtocolError, RetryLater, SignedOutConversation
 from poppy_agent.oauth import DeviceSignIn, _scopes
-from .auth import _identity, _read, _write, _unpack, _pack, _keep_cleanup
+from .auth import _identity, _read, _write, _unpack, _refresh_and_save
 from .continuation import DirectConsoleError, claim
 from .direct import _words, _show, _delivered
 
@@ -145,17 +145,8 @@ async def run_account_direct(domain, operation, receipt, root, path, lock_fd):
         token = check_credential(stored)
         flow = DeviceSignIn(child.company, client, signer, authorize_destination=auth_authorize)
         try:
-            stored['refresh_status'] = 'unknown'
-            _write(root, path, stored)
-            refreshed = False
-            issued_at = time.time()
-            try:
-                token = await flow.refresh(token, scopes=sorted(required), resource=resource)
-                refreshed = True
-            finally:
-                saved = _pack(token, domain, issued_at=issued_at if refreshed else None)
-                if not refreshed: saved['access_expires_at'] = stored.get('access_expires_at')
-                _write(root, path, _keep_cleanup(saved, stored))
+            token = await _refresh_and_save(flow, token, stored, root, path, domain,
+                                            scopes=sorted(required), resource=resource)
             if token.resource != resource or not required <= token.scopes:
                 raise ValueError('Refreshed token does not cover the approved request')
             expected = urlsplit(target)
