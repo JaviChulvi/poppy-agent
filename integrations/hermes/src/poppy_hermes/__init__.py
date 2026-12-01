@@ -323,6 +323,8 @@ def register(ctx):
                 payload["results"].append(item)
                 if len(json.dumps({**payload, "next_offset": 10000}, ensure_ascii=True)) > 16000:
                     payload["results"].pop()
+                    if not payload["results"]:
+                        return json.dumps({"success": False, "error": "search_result_too_large", "message": "A directory result exceeds the tool size limit; contact the directory operator."})
                     payload["truncated"] = True
                     payload["next_offset"] = offset + index
                     break

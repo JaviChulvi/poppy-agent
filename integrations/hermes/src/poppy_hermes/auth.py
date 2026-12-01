@@ -93,7 +93,7 @@ def _unpack(data):
                   user_id=data.get('user_id'))
 
 
-async def _direct_sign_in(company, client_id, signer, pairwise, authorize, root, path, domain, scopes, port, *, persist=True):
+async def _direct_sign_in(company, client_id, signer, authorize, scopes, port):
     if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
         raise ValueError('An explicit loopback port is required')
     async with _safe_client() as http:
@@ -122,10 +122,6 @@ async def _direct_sign_in(company, client_id, signer, pairwise, authorize, root,
         listener.complete = complete
         print('Open this local URL in your own browser:', listener.launch_url, flush=True)
         tokens, issued_at = await asyncio.wait_for(listener.callback, timeout=min(180, details['expires_in'] or 180))
-        tokens.bind_user(await pairwise(company.identifier))
-        if persist:
-            _write(root, path, _pack(tokens, domain, issued_at=issued_at))
-            print('Connected')
         return tokens, issued_at
     finally:
         await listener.close()
@@ -139,6 +135,22 @@ def _keep_cleanup(saved, previous):
     if previous and previous.get('grant_instance') and saved.get('refresh_status') != 'revoked':
         saved['grant_instance'] = previous['grant_instance']
     return saved
+
+
+async def _refresh_and_save(flow, token, stored, root, path, domain, *, scopes, resource):
+    stored['refresh_status'] = 'unknown'
+    _write(root, path, stored)
+    refreshed = False
+    issued_at = time.time()
+    try:
+        token = await flow.refresh(token, scopes=scopes, resource=resource)
+        refreshed = True
+        return token
+    finally:
+        saved = _pack(token, domain, issued_at=issued_at if refreshed else None)
+        if not refreshed:
+            saved['access_expires_at'] = stored.get('access_expires_at')
+        _write(root, path, _keep_cleanup(saved, stored))
 
 
 class _CleanupFailed(Exception):
@@ -321,6 +333,8 @@ async def run(action, domain, scopes, *, operation=None, api_index=0, port=None,
             fresh_snapshot = json.dumps(fresh_receipt, sort_keys=True, ensure_ascii=True)
         if action == 'status':
             print('Not connected' if stored is None else 'Credential status: ' + _display(stored['refresh_status']))
+            if stored and stored.get('refresh_status') == 'unknown':
+                print('Refresh outcome is unknown. Run disconnect with the same domain, then status. If revocation cannot be confirmed, contact the company; forget only deletes local state.')
             if stored and stored.get('cleanup_pending') is not None:
                 print('Pending cleanup:', _display(stored['cleanup_pending'].get('cleanup_role', 'previous credential')))
             return
@@ -378,7 +392,7 @@ async def run(action, domain, scopes, *, operation=None, api_index=0, port=None,
                 await _cleanup(root, path, stored, flow, domain, pairwise_user_id)
             elif action in ('sign-in', 'direct-sign-in'):
                 if action == 'direct-sign-in':
-                    result = await _direct_sign_in(company, client_id, signer, pairwise_user_id, authorize, root, path, domain, scopes, port, persist=False)
+                    result = await _direct_sign_in(company, client_id, signer, authorize, scopes, port)
                     if result is None:
                         return
                     tokens, issued_at = result
@@ -494,18 +508,8 @@ async def run(action, domain, scopes, *, operation=None, api_index=0, port=None,
                         print('Read cancelled')
                         return
                     token.bind_user(session.user_id)
-                    stored['refresh_status'] = 'unknown'
-                    _write(root, path, stored)
-                    refreshed = False
-                    issued_at = time.time()
-                    try:
-                        token = await flow.refresh(token, scopes=sorted(required), resource=resource)
-                        refreshed = True
-                    finally:
-                        saved = _pack(token, domain, issued_at=issued_at if refreshed else None)
-                        if not refreshed:
-                            saved['access_expires_at'] = stored.get('access_expires_at')
-                        _write(root, path, _keep_cleanup(saved, stored))
+                    token = await _refresh_and_save(flow, token, stored, root, path, domain,
+                                                    scopes=sorted(required), resource=resource)
                     if token.scopes != required:
                         raise ValueError('Refreshed token scopes changed; no account request was sent')
                     def approve_account(method, url, approved_scopes):
@@ -577,18 +581,8 @@ async def run(action, domain, scopes, *, operation=None, api_index=0, port=None,
                         print('Read cancelled')
                         return
                     token.bind_user(session.user_id)
-                    stored['refresh_status'] = 'unknown'
-                    _write(root, path, stored)
-                    refreshed = False
-                    issued_at = time.time()
-                    try:
-                        token = await flow.refresh(token, scopes=selected_scopes or None, resource=resource)
-                        refreshed = True
-                    finally:
-                        saved = _pack(token, domain, issued_at=issued_at if refreshed else None)
-                        if not refreshed:
-                            saved['access_expires_at'] = stored.get('access_expires_at')
-                        _write(root, path, _keep_cleanup(saved, stored))
+                    token = await _refresh_and_save(flow, token, stored, root, path, domain,
+                                                    scopes=selected_scopes or None, resource=resource)
                     if challenge and token.scopes != frozenset(selected_scopes):
                         raise ValueError('Refreshed token scopes changed; no account read was sent')
                     def approve(url, challenge_scopes=None):
@@ -757,7 +751,7 @@ async def _continue_locked(root, path, domain, reference, complete, lock_fd, sen
                 print('Credential cleanup is pending. Run cleanup for this domain before continuing.')
                 return
             if stored is not None and stored.get('refresh_status') == 'unknown':
-                print('The stored credential has an unknown refresh outcome; resolve it privately before continuing.')
+                print('The stored credential has an unknown refresh outcome. In this private terminal, run poppy-hermes-auth disconnect DOMAIN using the same domain, then status DOMAIN. If revocation cannot be confirmed, contact the company; forget only removes local state and does not revoke access.')
                 return
             if stored is None or stored.get('refresh_status') != 'ready':
                 if bound:
@@ -856,18 +850,8 @@ async def _continue_locked(root, path, domain, reference, complete, lock_fd, sen
                 receipt.update(data)
             flow = DeviceSignIn(conversation.company, client_id, signer, authorize_destination=auth_authorize)
             try:
-                stored['refresh_status'] = 'unknown'
-                _write(root, path, stored)
-                refreshed = False
-                issued_at = time.time()
-                try:
-                    token = await flow.refresh(token, scopes=sorted(required), resource=resource)
-                    refreshed = True
-                finally:
-                    saved = _pack(token, domain, issued_at=issued_at if refreshed else None)
-                    if not refreshed:
-                        saved['access_expires_at'] = stored.get('access_expires_at')
-                    _write(root, path, _keep_cleanup(saved, stored))
+                token = await _refresh_and_save(flow, token, stored, root, path, domain,
+                                                scopes=sorted(required), resource=resource)
                 if token.resource != resource or not required <= token.scopes:
                     raise ValueError('Refreshed token does not cover the approved request')
                 data['checkpoint']['account_key'] = grant
@@ -1117,4 +1101,5 @@ def main():
         label = ('Feedback operation failed:' if args.action == 'feedback' else
                  'Conversation continuation failed:' if args.action in ('continue-conversation', 'direct-conversation') else 'Sign-in operation failed:')
         print(label, exc.code if isinstance(exc, OAuthError) else 'configuration or state error')
+        print('Check the command arguments and private configuration. For credential recovery, run poppy-hermes-auth status DOMAIN with the same domain in this terminal.')
         raise SystemExit(1)

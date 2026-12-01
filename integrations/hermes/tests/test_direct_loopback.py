@@ -60,7 +60,7 @@ def test_genuine_direct_flow_with_loopback_browser(monkeypatch, tmp_path, capsys
     root = tmp_path
     path = root / 'credential.json'
     async def run():
-        task = asyncio.create_task(auth._direct_sign_in(company, client_id, Signer(key, 'key'), pairwise, None, root, path, 'merchant.example', ['read'], port))
+        task = asyncio.create_task(auth._direct_sign_in(company, client_id, Signer(key, 'key'), None, ['read'], port))
         while not instance or not instance[0].authorization_url:
             await asyncio.sleep(0)
         server = instance[0]
@@ -87,16 +87,14 @@ def test_genuine_direct_flow_with_loopback_browser(monkeypatch, tmp_path, capsys
                 with pytest.raises(oauth.OAuthError, match='access_denied'):
                     await task
             else:
-                await task
+                tokens, _ = await task
+                assert tokens.refresh_token == 'fixture-refresh-secret'
         if declined:
             assert not path.exists() and not exchanges
         else:
-            saved = auth._read(path)
-            assert saved['refresh_token'] == 'fixture-refresh-secret' and saved['user_id'] == 'pairwise-user'
-            assert path.stat().st_mode & 0o077 == 0 and len(exchanges) == 1
+            assert not path.exists() and len(exchanges) == 1
     asyncio.run(run())
     output = capsys.readouterr().out
-    assert ('Connected' in output) is not declined
     assert 'fixture-access-secret' not in output and 'fixture-refresh-secret' not in output and 'fixture-code' not in output
 
 
@@ -124,8 +122,7 @@ def test_unregistered_redirect_never_opens_issuer(monkeypatch, tmp_path):
     async def pairwise(_): return 'u'
     async def run():
         with pytest.raises(ValueError, match='redirect URI'):
-            await auth._direct_sign_in(company, 'https://agent.example/client', Signer(key, 'k'), pairwise, None,
-                                       tmp_path, tmp_path / 'credential', 'merchant.example', ['read'], free_port())
+            await auth._direct_sign_in(company, 'https://agent.example/client', Signer(key, 'k'), None, ['read'], free_port())
     asyncio.run(run())
     assert not (tmp_path / 'credential').exists()
 
@@ -227,7 +224,7 @@ def test_terminal_interrupt_cancels_token_exchange_without_saving(monkeypatch, t
     path = tmp_path / 'credential.json'
     async def run():
         task = asyncio.create_task(auth._direct_sign_in(company, client_id, Signer(ec.generate_private_key(ec.SECP256R1()), 'k'),
-                                   pairwise, None, tmp_path, path, 'merchant.example', ['read'], port))
+                                   None, ['read'], port))
         while not instance or not instance[0].authorization_url:
             await asyncio.sleep(0)
         server = instance[0]

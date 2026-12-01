@@ -1190,6 +1190,22 @@ def test_hermes_search_returns_bounded_complete_results(monkeypatch):
     assert result["next_offset"] == 1
 
 
+@pytest.mark.parametrize('limit', [1, 2])
+def test_hermes_search_rejects_oversized_first_result(monkeypatch, limit):
+    import poppy_hermes as module
+    class Context:
+        def __init__(self): self.tools = {}
+        def register_tool(self, **kwargs): self.tools[kwargs['name']] = kwargs['handler']
+    ctx = Context()
+    module.register(ctx)
+    monkeypatch.setenv('POPPY_SEARCH_URL', 'http://localhost')
+    monkeypatch.setattr(module, 'search', lambda *a, **kw: {'results': [
+        {'domain': 'large.example', 'description': 'x' * 17000}, {'domain': 'small.example'}][:limit]})
+    result = json.loads(ctx.tools['poppy_search']({'query': 'coffee', 'limit': limit}))
+    assert result['error'] == 'search_result_too_large' and not result['success']
+    assert 'next_offset' not in result
+
+
 def test_catalog_uses_operator_identity_and_separate_destination_policy(monkeypatch, tmp_path):
     from cryptography.hazmat.primitives import serialization
     import poppy_hermes.host as hermes
