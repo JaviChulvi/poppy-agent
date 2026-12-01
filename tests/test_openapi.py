@@ -348,3 +348,24 @@ def test_account_support_flags_distinguish_legacy_advertisements(monkeypatch):
         assert account['account_read_supported'] is supported
         assert account['scope_options'] == [['orders:read']]
         assert inspected['anonymous_operations'][0]['other_auth_options_present']
+
+
+@pytest.mark.parametrize(('version', 'exclusive'), [('3.0.3', True), ('3.1.0', 5)])
+def test_parameter_constraints_match_supported_dialect(version, exclusive):
+    doc = example()
+    doc['openapi'] = version
+    schema = doc['paths']['/jobs/{id}']['get']['parameters'][1]['schema']
+    schema.update(minimum=5, exclusiveMinimum=exclusive, multipleOf=5)
+    api = ReadOnlyAPI(Session(), doc, 'https://example.com/openapi.json')
+    assert [op['operation_id'] for op in api.operations()] == ['job']
+    assert asyncio.run(api.get('job', {'id': 'a'}))[1] == {}
+    assert asyncio.run(api.get('job', {'id': 'a', 'page': 10}))[1] == {'page': 10}
+    for value in (3, 5):
+        with pytest.raises(OpenAPIError):
+            asyncio.run(api.get('job', {'id': 'a', 'page': value}))
+    schema.pop('exclusiveMinimum')
+    assert asyncio.run(api.get('job', {'id': 'a', 'page': 5}))[1] == {'page': 5}
+    schema['format'] = 'int32'
+    assert not api.operations()
+    with pytest.raises(OpenAPIError):
+        asyncio.run(api.get('job', {'id': 'a', 'page': 5}))

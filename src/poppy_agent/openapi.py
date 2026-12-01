@@ -94,6 +94,16 @@ def _parameters(document, path, operation, version="1.0"):
         name, schema = item.get("name"), item.get("schema")
         if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", name) or not isinstance(schema, dict) or schema.get("type") not in ("string", "integer", "number", "boolean") or any(k in schema for k in ("pattern", "$ref", "oneOf", "anyOf", "allOf")):
             raise OpenAPIError("Unsupported parameter")
+        allowed = {"type", "enum", "default", "description", "example", "title", "deprecated",
+                   "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf",
+                   "minLength", "maxLength"}
+        validator = jsonschema.Draft4Validator if document["openapi"].startswith("3.0.") else jsonschema.Draft202012Validator
+        if set(schema) - allowed:
+            raise OpenAPIError("Unsupported parameter constraint")
+        try:
+            validator.check_schema(schema)
+        except jsonschema.exceptions.SchemaError as exc:
+            raise OpenAPIError("Unsupported parameter constraint") from exc
         if item.get("style", "simple" if item["in"] == "path" else "form") != ("simple" if item["in"] == "path" else "form") or item.get("allowReserved", False):
             raise OpenAPIError("Unsupported parameter serialization")
         if any(p["name"] == name for p in params):
@@ -294,9 +304,9 @@ class ReadOnlyAPI:
                     raise OpenAPIError('Unsupported Bearer alternative')
                 if not tokens.scopes <= tokens.grant_scopes:
                     raise OpenAPIError('Token exceeds its grant')
-                binding = (tokens.access_token, tokens.token_type, frozenset(tokens.scopes), frozenset(tokens.grant_scopes),
-                           tokens.issuer, tokens.client_id, tokens.user_id, tokens.resource, tokens.refresh_status,
-                           self.session.company.identifier, self.session.client_id, self.session.user_id, self.session.sid)
+            binding = (tokens.access_token, tokens.token_type, tokens.dpop_key, frozenset(tokens.scopes), frozenset(tokens.grant_scopes),
+                       tokens.issuer, tokens.client_id, tokens.user_id, tokens.resource, tokens.refresh_status,
+                       self.session.company.identifier, self.session.client_id, self.session.user_id, self.session.sid)
             if (tokens.issuer != self.session.company.identifier or tokens.client_id != self.session.client_id
                     or not tokens.user_id or tokens.user_id != self.session.user_id
                     or tokens.refresh_status != 'ready'):
@@ -322,11 +332,8 @@ class ReadOnlyAPI:
                 (kind == "integer" and (isinstance(value, bool) or not isinstance(value, int))) or
                 (kind == "number" and (isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value)))):
                 raise OpenAPIError("Invalid parameter value")
-            if "enum" in schema and value not in schema["enum"]:
-                raise OpenAPIError("Invalid parameter value")
-            if kind == "string" and (len(value) < schema.get("minLength", 0) or len(value) > schema.get("maxLength", 1000)):
-                raise OpenAPIError("Invalid parameter value")
-            if kind in ("integer", "number") and (value < schema.get("minimum", -math.inf) or value > schema.get("maximum", math.inf)):
+            validator = jsonschema.Draft4Validator if self.document["openapi"].startswith("3.0.") else jsonschema.Draft202012Validator
+            if not validator(schema).is_valid(value):
                 raise OpenAPIError("Invalid parameter value")
             if param["in"] == "path":
                 if str(value) in (".", "..") or not re.fullmatch(r"[A-Za-z0-9_.~-]{1,200}", str(value)):
@@ -357,17 +364,15 @@ class ReadOnlyAPI:
             resource = await self._resource_for_server(server)
             if tokens.resource != resource:
                 raise OpenAPIError('Account token is for a different resource')
-            if challenge:
-                def validate_binding():
-                    if binding != (tokens.access_token, tokens.token_type, frozenset(tokens.scopes), frozenset(tokens.grant_scopes),
-                                   tokens.issuer, tokens.client_id, tokens.user_id, tokens.resource, tokens.refresh_status,
-                                   self.session.company.identifier, self.session.client_id, self.session.user_id, self.session.sid):
-                        raise OpenAPIError('Account token changed during authorization')
+            def validate_binding():
+                if binding != (tokens.access_token, tokens.token_type, tokens.dpop_key, frozenset(tokens.scopes), frozenset(tokens.grant_scopes),
+                               tokens.issuer, tokens.client_id, tokens.user_id, tokens.resource, tokens.refresh_status,
+                               self.session.company.identifier, self.session.client_id, self.session.user_id, self.session.sid):
+                    raise OpenAPIError('Account token changed during authorization')
+            async with tokens._refresh_lock:
                 validate_binding()
                 return await self.session._request('GET', url, params=query,
                     authorize_url=lambda candidate: candidate == target, tokens=tokens, validate_binding=validate_binding)
-            return await self.session._request('GET', url, params=query,
-                                               authorize_url=lambda candidate: candidate == target, tokens=tokens)
         if self.version == "0.4":
             return await self.session._request("GET", url, params=query, authorize_url=lambda candidate: candidate == target, legacy_openapi=True)
         return await self.session.request("GET", url, params=query, authorize_url=lambda candidate: candidate == target)
