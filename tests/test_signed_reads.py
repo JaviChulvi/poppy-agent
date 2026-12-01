@@ -264,7 +264,7 @@ def test_challenge_requires_declared_branches_and_stable_approved_binding():
     assert len(session.calls) == 1
 
 
-@pytest.mark.parametrize('change', ['revoked', 'replaced', 'unchanged'])
+@pytest.mark.parametrize('change', ['revoked', 'replaced', 'unchanged', 'cancelled'])
 def test_account_binding_during_resource_resolution(change):
     company = SimpleNamespace(identifier='issuer', source_url='https://example.com/.well-known/poppy.json')
     class Session:
@@ -289,6 +289,11 @@ def test_account_binding_during_resource_resolution(change):
         api._resource_for_server = resource
         task = asyncio.create_task(api.signed_in_get('activity', token, authorize_account=lambda _: True))
         await entered.wait()
+        if change == 'cancelled':
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            return
         async with token._refresh_lock:
             if change == 'revoked': token.refresh_status = 'revoked'
             if change == 'replaced': token.access_token = 'new-access'
