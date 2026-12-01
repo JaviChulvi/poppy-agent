@@ -1134,3 +1134,30 @@ class SignedOutConversation:
             if self._pending_events is not None:
                 self._pending_events = (self.cursor, self._pending_events[1])
             return page
+
+    async def read_pages(self, *, max_reads=20, wait=10):
+        """Yield pages until the company has caught up, using strict cursor reads.
+
+        Deliver each yielded page and call acknowledge_events before advancing.
+        Use one consumer per conversation. Breaking the loop performs no more I/O.
+        """
+        if type(max_reads) is not int or max_reads < 1:
+            raise ValueError("max_reads must be a positive integer")
+        if type(wait) is not int or not 0 <= wait <= 10:
+            raise ValueError("wait must be between 0 and 10 seconds")
+        next_wait = 0
+        for _ in range(max_reads):
+            if self._pending_events is not None:
+                raise ValueError("Deliver and acknowledge the previous event page first")
+            previous = self.cursor
+            page = await self.read_events(wait=next_wait, allow_cursor_replay=False)
+            more, working, cursor = page.has_more, page.working, page.cursor
+            yield page
+            if not more and not working:
+                return
+            if more and (cursor is None or cursor == previous):
+                raise ProtocolError("Company returned more pages without advancing its cursor",
+                                    code="cursor_not_advanced")
+            next_wait = 0 if more else wait
+        raise ProtocolError("Conversation has pending events or work after max_reads",
+                            code="read_limit_reached")
