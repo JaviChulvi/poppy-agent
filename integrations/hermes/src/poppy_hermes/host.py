@@ -126,6 +126,15 @@ def _pairwise_user_id(path, user_id, issuer):
         return db.execute("SELECT value FROM pairwise_ids WHERE user_id = ? AND issuer = ?", (user_id, issuer)).fetchone()[0]
 
 
+def _private_state_dir():
+    root = Path(os.environ.get("POPPY_STATE_DIR", str(Path.home() / ".local/state/poppy-agent")))
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = root.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError("State directory is not private")
+    return root
+
+
 def _identity(domain, *, destinations_env="POPPY_CONVERSATION_DESTINATIONS"):
     if not identity_configured():
         raise ValueError("Identity not configured")
@@ -136,11 +145,7 @@ def _identity(domain, *, destinations_env="POPPY_CONVERSATION_DESTINATIONS"):
         hosted = _hosted_identity()
         user_id, client_id = _identity_ids()
         signer = hosted.signer()
-    root = Path(os.environ.get("POPPY_STATE_DIR", str(Path.home() / ".local/state/poppy-agent")))
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    root_stat = root.lstat()
-    if not stat.S_ISDIR(root_stat.st_mode) or root_stat.st_uid != os.getuid() or root_stat.st_mode & 0o077:
-        raise ValueError("State directory is not private")
+    root = _private_state_dir()
     db = root / "pairwise.sqlite3"
     descriptor = os.open(db, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
     try:

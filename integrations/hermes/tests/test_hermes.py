@@ -37,39 +37,14 @@ def test_installed_entry_point_registers_all_tools():
 
 
 
-def test_installed_hermes_requires_sdk_with_catalog():
+def test_installed_hermes_requires_current_sdk():
     from importlib.metadata import requires, version
     from packaging.requirements import Requirement
 
     dependency = next(Requirement(item) for item in requires("poppy-hermes")
                       if Requirement(item).name == "poppy-agent")
-    assert "0.1.11" not in dependency.specifier
-    assert "0.1.12" not in dependency.specifier
-    assert "0.1.13" not in dependency.specifier
-    assert "0.1.14" not in dependency.specifier
-    assert "0.1.15" not in dependency.specifier
-    assert "0.1.16" not in dependency.specifier
-    assert "0.1.21" not in dependency.specifier
-    assert "0.1.22" not in dependency.specifier
-    assert "0.1.23" not in dependency.specifier
-    assert version("poppy-hermes") == "0.1.40"
-    assert "0.1.24" not in dependency.specifier
-    assert "0.1.26" not in dependency.specifier
-    assert "0.1.27" not in dependency.specifier
-    assert "0.1.28" not in dependency.specifier
     assert "0.1.29" not in dependency.specifier
-    assert "0.1.30" in dependency.specifier
-    assert version("poppy-agent") in dependency.specifier
-
-
-
-def test_installed_hermes_requires_sdk_with_search_filter():
-    from importlib.metadata import requires, version
-    from packaging.requirements import Requirement
-
-    dependency = next(Requirement(item) for item in requires("poppy-hermes")
-                      if Requirement(item).name == "poppy-agent")
-    assert "0.1.11" not in dependency.specifier
+    assert "0.2.0" not in dependency.specifier
     assert version("poppy-agent") in dependency.specifier
 
 

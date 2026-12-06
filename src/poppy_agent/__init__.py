@@ -287,6 +287,18 @@ def _version(value):
         raise DiscoveryError("invalid_document", "Invalid protocol version") from exc
 
 
+def _is_https_url(value: Any, *, allow_query: bool = True) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        parsed = urlsplit(value)
+        return (parsed.scheme == "https" and bool(parsed.hostname) and parsed.username is None
+                and parsed.password is None and parsed.port in (None, 443) and not parsed.fragment
+                and (allow_query or not parsed.query))
+    except ValueError:
+        return False
+
+
 def _validate_document(document, host):
     _version(document.get("protocol_version"))
     org = document.get("organization")
@@ -300,16 +312,6 @@ def _validate_document(document, host):
         if key in document and not isinstance(document[key], expected):
             raise DiscoveryError("invalid_document", "Invalid discovery field")
 
-    def https_url(value):
-        if not isinstance(value, str):
-            return False
-        try:
-            parsed = urlsplit(value)
-            return (parsed.scheme == "https" and bool(parsed.hostname) and parsed.username is None
-                    and parsed.password is None and parsed.port in (None, 443) and not parsed.fragment)
-        except ValueError:
-            return False
-
     agent = document.get("agent", {})
     protocols = agent.get("protocols", [])
     if not isinstance(protocols, list):
@@ -317,23 +319,23 @@ def _validate_document(document, host):
     for entry in protocols:
         if (not isinstance(entry, dict) or not isinstance(entry.get("type"), str)
                 or ("description" in entry and not isinstance(entry["description"], str))
-                or not https_url(entry.get("endpoint"))):
+                or not _is_https_url(entry.get("endpoint"))):
             raise DiscoveryError("invalid_document", "Invalid conversation protocol")
     for entry in document.get("apis", []):
         if (not isinstance(entry, dict) or not isinstance(entry.get("type"), str)
                 or ("description" in entry and not isinstance(entry["description"], str))
-                or not https_url(entry.get("url"))):
+                or not _is_https_url(entry.get("url"))):
             raise DiscoveryError("invalid_document", "Invalid API")
     web = document.get("web", {})
     for field in ("disabled", "unscoped"):
         if field in web and not isinstance(web[field], bool):
             raise DiscoveryError("invalid_document", "Invalid web field")
-    if "browser_session_endpoint" in web and not https_url(web["browser_session_endpoint"]):
+    if "browser_session_endpoint" in web and not _is_https_url(web["browser_session_endpoint"]):
         raise DiscoveryError("invalid_document", "Invalid browser endpoint")
     if web.get("disabled") is True and ("browser_session_endpoint" in web or not (protocols or document.get("apis"))):
         raise DiscoveryError("invalid_document", "Disabled web requires another interface")
     auth = document.get("auth", {})
-    if "issuer" in auth and not https_url(auth["issuer"]):
+    if "issuer" in auth and not _is_https_url(auth["issuer"]):
         raise DiscoveryError("invalid_document", "Invalid issuer")
     if "disabled" in auth and not isinstance(auth["disabled"], bool):
         raise DiscoveryError("invalid_document", "Invalid auth field")
@@ -392,14 +394,7 @@ async def discover_async(domain: str, *, authorize_url: Callable[[str], bool] | 
             if metadata.get("resource") != resource or not isinstance(servers, list) or any(not isinstance(x, str) for x in servers):
                 raise DiscoveryError("invalid_metadata", "Invalid protected resource metadata")
             for server in servers:
-                try:
-                    parts = urlsplit(server)
-                    valid = (parts.scheme == "https" and parts.hostname and parts.username is None
-                             and parts.password is None and parts.port in (None, 443)
-                             and not parts.query and not parts.fragment)
-                except ValueError:
-                    valid = False
-                if not valid:
+                if not _is_https_url(server, allow_query=False):
                     raise DiscoveryError("invalid_metadata", "Invalid issuer")
             if len(servers) > 1 and initial_issuer is None:
                 raise DiscoveryError("invalid_metadata", "Initial document must select an issuer")
@@ -430,15 +425,7 @@ async def discover_async(domain: str, *, authorize_url: Callable[[str], bool] | 
                 if "urn:ietf:params:oauth:grant-type:device_code" in grants:
                     required.append("device_authorization_endpoint")
                 for field in required:
-                    endpoint = issuer_metadata.get(field)
-                    try:
-                        endpoint_parts = urlsplit(endpoint) if isinstance(endpoint, str) else None
-                        valid = (endpoint_parts and endpoint_parts.scheme == "https" and endpoint_parts.hostname
-                                 and endpoint_parts.username is None and endpoint_parts.password is None
-                                 and endpoint_parts.port in (None, 443) and not endpoint_parts.fragment)
-                    except ValueError:
-                        valid = False
-                    if not valid:
+                    if not _is_https_url(issuer_metadata.get(field)):
                         raise DiscoveryError("invalid_metadata", "Invalid issuer metadata")
         if initial_issuer is not None and initial_issuer != issuer:
             raise DiscoveryError("invalid_metadata", "Version documents select different issuers")
