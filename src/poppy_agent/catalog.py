@@ -1,4 +1,5 @@
 """A narrowly negotiated, signed-out UCP catalog search."""
+from __future__ import annotations
 
 import asyncio
 import concurrent.futures
@@ -10,7 +11,9 @@ import re
 import secrets
 import sys
 import time
+from collections.abc import Awaitable, Callable
 import threading
+from typing import Any
 import uuid
 from urllib.parse import unquote, urldefrag, urljoin, urlsplit
 
@@ -20,7 +23,7 @@ from jsonschema import Draft202012Validator, ValidationError
 from referencing import Registry, Resource
 
 from . import _assert_safe_url, _authorize_url, _fetch, _rate_limited, _retry_delay, _safe_client, _ucp_profile, discover_async
-from .conversation import ProtocolError, RetryLater, _json
+from .conversation import ProtocolError, RetryLater, Signer, _json
 from .session import _SSE_LINE_END
 
 VERSION = "2026-08-25"
@@ -101,8 +104,8 @@ async def _schema_registry(client, roots):
     return registry, seen
 
 
-_registry_cache = {}
-_registry_pending = {}
+_registry_cache: dict[tuple[str, ...], Any] = {}
+_registry_pending: dict[tuple[str, ...], Any] = {}
 _registry_guard = threading.Lock()
 
 
@@ -169,7 +172,16 @@ async def _validate_endpoint(endpoint, company, company_host, authorize_destinat
     return url
 
 
-async def search_catalog(domain, query, *, platform_profile_url, client_id, pairwise_user_id, signer, authorize_destination=None):
+async def search_catalog(
+    domain: str,
+    query: str,
+    *,
+    platform_profile_url: str,
+    client_id: str,
+    pairwise_user_id: str | Callable[[str], Awaitable[str]],
+    signer: Signer,
+    authorize_destination: Callable[[str], bool] | None = None,
+) -> dict[str, Any]:
     """Search one business using its advertised 2026-08-25 Shopify MCP catalog capability.
 
     The host publishes a profile with catalog search, its Shopify extension and optionally Ask, and supplies its Poppy identity.
@@ -243,6 +255,8 @@ async def search_catalog(domain, query, *, platform_profile_url, client_id, pair
         body = {"query": query}
         Draft202012Validator({"$ref": EXTENSION_SCHEMA + "#/$defs/dev.ucp.shopping.catalog.search/$defs/search_request"}, registry=registry).validate(body)
         await _assert_safe_url(url)
+        if not company.identifier:
+            raise ProtocolError("Missing company identifier")
         user_id = await pairwise_user_id(company.identifier) if callable(pairwise_user_id) else pairwise_user_id
         if not isinstance(user_id, str) or not user_id:
             raise ValueError("Pairwise user ID is required")

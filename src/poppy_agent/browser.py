@@ -4,13 +4,34 @@ The host's browser adapter is trusted infrastructure, never a model tool. It mus
 perform the navigation, extract the code and submit the form in the same private
 browser context and document; see ``join_browser`` for the required contract.
 """
+from __future__ import annotations
+
 import asyncio
+from typing import Any, Protocol
 from urllib.parse import urlsplit
 
 import httpx
 
 from . import _assert_safe_url
 from .conversation import ProtocolError
+from .session import SignedOutSession
+
+
+class BrowserJoinPage(Protocol):
+    """Single-document page returned by ``BrowserJoin.open_join``."""
+
+    @property
+    def url(self) -> str: ...
+    async def read_code(self) -> str: ...
+    async def submit(self) -> Any: ...
+    async def aclose(self) -> None: ...
+
+
+class BrowserJoin(Protocol):
+    """Host-owned browser adapter protocol for ``join_browser``."""
+
+    async def open_join(self, endpoint: str) -> BrowserJoinPage: ...
+    async def discard(self) -> None: ...
 
 
 class BrowserJoinError(Exception):
@@ -33,7 +54,7 @@ def _browser_url(page):
         raise BrowserJoinError('Browser operation failed') from None
 
 
-async def join_browser(session, browser):
+async def join_browser(session: SignedOutSession, browser: BrowserJoin) -> None:
     """Join an agent-controlled browser to this signed-out session.
 
     ``browser`` is explicitly trusted host infrastructure, never model-provided
@@ -73,7 +94,7 @@ async def join_browser(session, browser):
             if parts.query or parts.fragment:
                 raise ValueError
             await _assert_safe_url(endpoint)
-            if parts.hostname.lower().rstrip('.') != session.company_host:
+            if not parts.hostname or parts.hostname.lower().rstrip('.') != session.company_host:
                 if session.authorize_destination is None:
                     raise ValueError
                 from . import _authorize_url

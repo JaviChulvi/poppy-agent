@@ -96,7 +96,7 @@ class DiscoveryResult:
 async def _resolve_addresses(host: str) -> list[str]:
     try:
         records = await asyncio.get_running_loop().getaddrinfo(host, None, type=socket.SOCK_STREAM)
-        addresses = list(dict.fromkeys(record[4][0] for record in records))
+        addresses = list(dict.fromkeys(str(record[4][0]) for record in records))
         if not addresses or any(not ipaddress.ip_address(address).is_global for address in addresses):
             raise DiscoveryError("unsafe_address", "URL resolves to a non-public address")
         return addresses
@@ -432,10 +432,10 @@ async def discover_async(domain: str, *, authorize_url: Callable[[str], bool] | 
                 for field in required:
                     endpoint = issuer_metadata.get(field)
                     try:
-                        parts = urlsplit(endpoint) if isinstance(endpoint, str) else None
-                        valid = (parts and parts.scheme == "https" and parts.hostname
-                                 and parts.username is None and parts.password is None
-                                 and parts.port in (None, 443) and not parts.fragment)
+                        endpoint_parts = urlsplit(endpoint) if isinstance(endpoint, str) else None
+                        valid = (endpoint_parts and endpoint_parts.scheme == "https" and endpoint_parts.hostname
+                                 and endpoint_parts.username is None and endpoint_parts.password is None
+                                 and endpoint_parts.port in (None, 443) and not endpoint_parts.fragment)
                     except ValueError:
                         valid = False
                     if not valid:

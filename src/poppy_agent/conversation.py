@@ -587,19 +587,19 @@ class SignedOutConversation:
         match = re.search(r'\berror\s*=\s*"(invalid_token|insufficient_scope)"', challenge)
         if (status == 401 and re.search(r'\b(?:Bearer|DPoP)\b', challenge, re.IGNORECASE)) or (status == 403 and match and match.group(1) == "insufficient_scope"):
             code = match.group(1) if match else "insufficient_scope"
-            exc = ProtocolError("Company requires account authorization", status_code=status, code=code)
+            auth_exc = ProtocolError("Company requires account authorization", status_code=status, code=code)
             scopes = re.search(r'\bscope\s*=\s*"([\x21\x23-\x5b\x5d-\x7e ]{1,512})"', challenge)
-            exc.required_scope = scopes.group(1) if scopes else None
-            exc.resource_metadata = None
+            auth_exc.required_scope = scopes.group(1) if scopes else None
+            auth_exc.resource_metadata = None
             metadata = re.search(r'\bresource_metadata\s*=\s*"([^"\s]{1,1024})"', challenge)
             if metadata:
                 try:
                     parsed = urlsplit(metadata.group(1))
                     if parsed.scheme == "https" and parsed.hostname and parsed.username is None and parsed.password is None and parsed.port in (None, 443) and not parsed.fragment:
-                        exc.resource_metadata = metadata.group(1)
+                        auth_exc.resource_metadata = metadata.group(1)
                 except ValueError:
                     pass
-            raise exc
+            raise auth_exc
         try:
             data = json.loads(content)
         except (ValueError, UnicodeDecodeError) as exc:

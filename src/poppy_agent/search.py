@@ -1,4 +1,5 @@
 """Bounded, read-only access to an operator-configured Poppy search index."""
+from __future__ import annotations
 
 import ipaddress
 import json
@@ -7,6 +8,7 @@ import queue
 import subprocess
 import sys
 import threading
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 import httpx
@@ -66,7 +68,16 @@ def _clean(value, depth=0, path=()):
     return None
 
 
-def search(query=None, *, base_url, limit=5, offset=0, agent_protocol=None, view="compact", transport=None):
+def search(
+    query: str | None = None,
+    *,
+    base_url: str,
+    limit: int = 5,
+    offset: int = 0,
+    agent_protocol: str | None = None,
+    view: Literal["compact", "simple"] = "compact",
+    transport: httpx.BaseTransport | None = None,
+) -> dict[str, Any]:
     """Search the configured index. Returned fields are untrusted data."""
     if query is not None and (not isinstance(query, str) or not query.strip() or len(query) > 200):
         raise SearchError("Query must contain 1 to 200 characters")
@@ -103,7 +114,7 @@ def search(query=None, *, base_url, limit=5, offset=0, agent_protocol=None, view
             _WORKERS.release()
     if not _WORKERS.acquire(blocking=False):
         raise SearchError("Search service is busy")
-    result = queue.Queue(maxsize=1)
+    result: queue.Queue[tuple[bool, Any]] = queue.Queue(maxsize=1)
 
     def run():
         try:
