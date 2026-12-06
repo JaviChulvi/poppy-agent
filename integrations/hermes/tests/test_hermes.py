@@ -19,22 +19,21 @@ def test_installed_entry_point_registers_all_tools():
 
     entry.load()(Context())
     assert set(tools) == {"poppy_discover", "poppy_search", "poppy_conversation", "poppy_catalog", "poppy_api", "poppy_mcp", "poppy_ask"}
-    for name, prefix in {
-        'poppy_discover': "Find Poppy channels, task guides, and local account disconnect help.",
-        'poppy_api': "Read a company's public pages and guides or use its read-only APIs.",
-    }.items():
-        description = tools[name]['schema']['description']
-        assert len(prefix) <= 80 and description.startswith(prefix + ' ')
-
     description = tools["poppy_discover"]["schema"]["description"]
-    guidance = description[:500]
-    for text in ("For disconnect or forget instructions, do not call tools or look up companies",
-                 "private terminal with the original identity", "DOMAIN is the user-supplied hostname",
-                 "To revoke this credential, run `poppy-hermes-auth disconnect DOMAIN` then `poppy-hermes-auth status DOMAIN`",
-                 "Issuer acceptance covers only that credential; other grants may remain",
-                 "revoked with pending cleanup; if pending, retry disconnect"):
-        assert text in guidance
-    assert "To erase only local state, run `poppy-hermes-auth forget DOMAIN`; this also deletes pending cleanup and never revokes at the company" in description
+    for text in ("do NOT call tools",
+                 "poppy-hermes-auth disconnect DOMAIN",
+                 "poppy-hermes-auth status DOMAIN",
+                 "retry disconnect if cleanup pending",
+                 "poppy-hermes-auth forget DOMAIN",
+                 "cite source_url"):
+        assert text in description
+    # Enforce runtime context-window budget on Hermes tool descriptions.
+    total_desc_bytes = sum(
+        len(t["schema"]["description"].encode())
+        + sum(len(v.get("description", "").encode()) for v in t["schema"]["parameters"]["properties"].values())
+        for t in tools.values()
+    )
+    assert total_desc_bytes <= 3200, f"Hermes tool descriptions grew to {total_desc_bytes}B (budget 3200B)"
 
 
 
@@ -1582,12 +1581,12 @@ def test_tool_routing_hides_unconfigured_directory(monkeypatch):
     assert search_tool["check_fn"]() is False
     monkeypatch.setenv("POPPY_SEARCH_URL", "https://index.example")
     assert search_tool["check_fn"]() is True
-    assert "not a company's products or services" in search_tool["schema"]["description"]
-    assert "do not claim a site supports Poppy" in search_tool["schema"]["description"]
+    assert "not products" in search_tool["schema"]["description"]
+    assert "do not claim Poppy support" in search_tool["schema"]["description"]
     assert "retry once with a few distinctive terms" in search_tool["schema"]["parameters"]["properties"]["query"]["description"]
     assert "poppy_catalog" in ctx.tools["poppy_discover"]["schema"]["description"]
     assert "poppy_catalog" in ctx.tools
-    assert "UCP Ask and MCP are not supported" in ctx.tools["poppy_conversation"]["schema"]["description"]
+    assert "not UCP Ask or MCP" in ctx.tools["poppy_conversation"]["schema"]["description"]
 
 
 @pytest.mark.parametrize('kind,expected,calls', [('supported', None, 1), ('ucp', 'unsupported_conversation', 1), ('limit', 'session_limit', 0)])
@@ -1882,7 +1881,7 @@ def test_api_inspection_tool_returns_published_scopes_without_identity(monkeypat
     result = json.loads(raw)
     assert result['success'] and result['sign_in']['account_authorization'] == 'not_checked'
     assert result['lookup_status'] == 'matched'
-    assert 'missing operation is inconclusive' in context.tools['poppy_api']['schema']['description']
+    assert 'inconclusive' in context.tools['poppy_api']['schema']['description']
     assert result['inspection']['account_operations'][0]['scope_options'] == [['sites:read']]
     assert result['inspection']['account_operations'][0]['other_auth_options_present']
     assert not result['inspection']['truncated'] and not host.sessions
@@ -3262,9 +3261,9 @@ def test_bundled_known_company_skill_only_when_supported(monkeypatch):
     name, path = current.skill
     assert name == 'known-company' and Path(path).is_file()
     for context in (old, current):
-        assert 'cite the returned source_url' in context.tools['poppy_discover']['schema']['description']
-    assert 'skill_view if useful' in current.tools['poppy_discover']['schema']['description']
-    assert "For disconnect or forget instructions, do not call tools" in current.tools['poppy_discover']['schema']['description']
+        assert 'cite source_url' in context.tools['poppy_discover']['schema']['description']
+    assert 'skill_view on poppy:known-company' in current.tools['poppy_discover']['schema']['description']
+    assert "do NOT call tools" in current.tools['poppy_discover']['schema']['description']
     # The skill is registered but skill_view is absent from this session's tools.
     assert 'skill_view' not in current.tools
     monkeypatch.setattr(poppy_hermes, 'discover', lambda domain: SimpleNamespace(
