@@ -17,3 +17,6 @@ Repository = "https://github.com/JaviChulvi/poppy-agent"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+poppy_agent = ["py.typed"]

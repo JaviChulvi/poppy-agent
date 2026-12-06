@@ -87,7 +87,6 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setattr(console, 'claim', claim)
     monkeypatch.setattr(console, '_identity', lambda *a, **k: ('client', None, None, None))
     monkeypatch.setattr(console, '_read', lambda p: copy.deepcopy(changes['credential']))
-    monkeypatch.setattr(console, '_write', lambda root, path, value: changes.update(credential=copy.deepcopy(value)))
     monkeypatch.setattr(console, '_unpack', lambda value: token)
     monkeypatch.setattr('poppy_hermes.auth._write', lambda root, path, value: changes.update(credential=copy.deepcopy(value)))
     monkeypatch.setattr('poppy_hermes.auth._pack', lambda t, d, **kw: dict(stored, refresh_status=t.refresh_status))

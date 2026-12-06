@@ -26,4 +26,4 @@ poppy = "poppy_hermes:register"
 where = ["src"]
 
 [tool.setuptools.package-data]
-poppy_hermes = ["skills/known-company/SKILL.md"]
+poppy_hermes = ["py.typed", "skills/known-company/SKILL.md"]

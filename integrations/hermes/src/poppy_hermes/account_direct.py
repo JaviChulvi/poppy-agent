@@ -11,7 +11,7 @@ from urllib.parse import urlencode, urlsplit, parse_qsl
 
 from poppy_agent.conversation import ProtocolError, RetryLater, SignedOutConversation
 from poppy_agent.oauth import DeviceSignIn, _scopes
-from .auth import _identity, _read, _write, _unpack, _refresh_and_save
+from .auth import _identity, _read, _unpack, _refresh_and_save
 from .continuation import DirectConsoleError, claim
 from .direct import _words, _show, _delivered
 
