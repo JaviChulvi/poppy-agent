@@ -593,12 +593,9 @@ class SignedOutConversation:
             auth_exc.resource_metadata = None
             metadata = re.search(r'\bresource_metadata\s*=\s*"([^"\s]{1,1024})"', challenge)
             if metadata:
-                try:
-                    parsed = urlsplit(metadata.group(1))
-                    if parsed.scheme == "https" and parsed.hostname and parsed.username is None and parsed.password is None and parsed.port in (None, 443) and not parsed.fragment:
-                        auth_exc.resource_metadata = metadata.group(1)
-                except ValueError:
-                    pass
+                from . import _is_https_url
+                if _is_https_url(metadata.group(1)):
+                    auth_exc.resource_metadata = metadata.group(1)
             raise auth_exc
         try:
             data = json.loads(content)

@@ -13,7 +13,7 @@ from urllib.parse import unquote, urljoin, urlsplit
 import httpx
 from cryptography.hazmat.primitives.asymmetric import ec
 
-from . import FeedbackNotSent, FeedbackOutcomeUnknown, _AddressLookupFailed, _assert_safe_url, _authorize_url, _rate_limited, _retry_delay, _safe_client, discover_async
+from . import FeedbackNotSent, FeedbackOutcomeUnknown, _AddressLookupFailed, _assert_safe_url, _authorize_url, _is_https_url, _rate_limited, _retry_delay, _safe_client, discover_async
 from .conversation import ProtocolError, RetryLater
 
 
@@ -464,13 +464,8 @@ class SignedOutSession:
                     metadata = re.search(r'\bresource_metadata\s*=\s*"([^"\s]{1,1024})"', challenge)
                     error = match.group(1) if match else None
                     required_scope = scope.group(1) if scope else None
-                    if metadata:
-                        try:
-                            parsed = urlsplit(metadata.group(1))
-                            if parsed.scheme == 'https' and parsed.hostname and parsed.username is None and parsed.password is None and parsed.port in (None, 443) and not parsed.fragment:
-                                metadata_url = metadata.group(1)
-                        except ValueError:
-                            pass
+                    if metadata and _is_https_url(metadata.group(1)):
+                        metadata_url = metadata.group(1)
                     if not content:
                         return SessionResponse(response.status_code, None, None, error, required_scope, metadata_url)
                 try:

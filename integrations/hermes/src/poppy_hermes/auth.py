@@ -11,7 +11,6 @@ import stat
 import tempfile
 import time
 import unicodedata
-from pathlib import Path
 
 from cryptography.hazmat.primitives import serialization
 from poppy_agent import DiscoveryError, discover_async, _assert_safe_url, _authorize_url, _fetch, _safe_client
@@ -19,7 +18,7 @@ from poppy_agent.oauth import DeviceSignIn, DirectSignIn, OAuthError, Tokens, _u
 from poppy_agent.openapi import ReadOnlyAPI
 from poppy_agent.session import SignedOutSession
 from .continuation import DirectConsoleError
-from .host import _identity, _identity_ids
+from .host import _identity, _identity_ids, _private_state_dir
 from .loopback import DirectLoopback
 
 
@@ -31,11 +30,7 @@ def _display(value):
 
 
 def _state(domain):
-    root = Path(os.environ.get('POPPY_STATE_DIR', str(Path.home() / '.local/state/poppy-agent')))
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    info = root.lstat()
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-        raise ValueError('State directory is not private')
+    root = _private_state_dir()
     user, client = _identity_ids()
     key = hashlib.sha256(json.dumps([domain.lower().rstrip('.'), user, client]).encode()).hexdigest()
     return root, root / ('oauth-' + key + '.json')
