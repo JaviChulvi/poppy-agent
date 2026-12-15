@@ -1,6 +1,7 @@
 import asyncio
 from unittest.mock import patch
 
+import httpcore
 import httpx
 import pytest
 
@@ -378,6 +379,91 @@ def test_transport_pins_public_dns_at_connection(monkeypatch, connection_address
         assert error.value.code == ("network_error" if expected_dials else "unsafe_address")
         assert lookups == ["example.com", "example.com"]
         assert dials == expected_dials
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("raised,expected", [
+    (httpcore.ConnectTimeout("dial timeout"), httpx.ConnectTimeout),
+    (httpcore.ReadTimeout("read timeout"), httpx.ReadTimeout),
+    (httpcore.ConnectError("dial failed"), httpx.ConnectError),
+    (httpcore.RemoteProtocolError("bad http"), httpx.RemoteProtocolError),
+])
+def test_public_transport_maps_httpcore_exceptions(raised, expected):
+    from poppy_agent import _PublicTransport
+
+    class FailingPool:
+        async def handle_async_request(self, request):
+            raise raised
+
+        async def aclose(self):
+            pass
+
+    async def run():
+        transport = _PublicTransport()
+        await transport.aclose()
+        transport.pool = FailingPool()
+        async with httpx.AsyncClient(transport=transport, trust_env=False) as client:
+            with pytest.raises(expected):
+                await client.get("https://example.com/")
+
+    asyncio.run(run())
+
+
+def test_public_transport_maps_stream_exceptions_and_closes():
+    from poppy_agent import _PublicTransport
+
+    closed = False
+
+    class FailingStream:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            raise httpcore.ReadTimeout("stream stalled")
+
+        async def aclose(self):
+            nonlocal closed
+            closed = True
+
+    class StreamPool:
+        async def handle_async_request(self, request):
+            return httpcore.Response(200, content=FailingStream())
+
+        async def aclose(self):
+            pass
+
+    async def run():
+        transport = _PublicTransport()
+        await transport.aclose()
+        transport.pool = StreamPool()
+        async with httpx.AsyncClient(transport=transport, trust_env=False) as client:
+            with pytest.raises(httpx.ReadTimeout):
+                async with client.stream("GET", "https://example.com/") as response:
+                    async for _ in response.aiter_bytes():
+                        pass
+
+    asyncio.run(run())
+    assert closed
+
+
+def test_public_transport_maps_pool_shutdown_exceptions():
+    from poppy_agent import _PublicTransport
+
+    class FailingClosePool:
+        async def handle_async_request(self, request):
+            return httpcore.Response(200, content=b"ok")
+
+        async def aclose(self):
+            raise httpcore.ReadError("close failed")
+
+    async def run():
+        transport = _PublicTransport()
+        await transport.aclose()
+        transport.pool = FailingClosePool()
+        with pytest.raises(httpx.ReadError):
+            async with httpx.AsyncClient(transport=transport, trust_env=False):
+                pass
+
     asyncio.run(run())
 
 

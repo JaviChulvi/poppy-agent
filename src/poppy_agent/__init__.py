@@ -1,18 +1,20 @@
 """Discover companies through the Personal Agent Protocol."""
 
 import asyncio
+import contextlib
 import ipaddress
 import json
 import math
 import re
 import socket
+import ssl
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from typing import Any, Callable
+from typing import Any, AsyncIterator, Callable
 from urllib.parse import urljoin, urlsplit
 
 import httpcore
@@ -201,11 +203,106 @@ class _PublicBackend(httpcore.AsyncNetworkBackend):
         await self.backend.sleep(seconds)
 
 
+_HTTPCORE_EXCEPTIONS: tuple[tuple[type[BaseException], type[httpx.HTTPError]], ...] = (
+    (httpcore.ConnectTimeout, httpx.ConnectTimeout),
+    (httpcore.ReadTimeout, httpx.ReadTimeout),
+    (httpcore.WriteTimeout, httpx.WriteTimeout),
+    (httpcore.PoolTimeout, httpx.PoolTimeout),
+    (httpcore.TimeoutException, httpx.TimeoutException),
+    (httpcore.ConnectError, httpx.ConnectError),
+    (httpcore.ReadError, httpx.ReadError),
+    (httpcore.WriteError, httpx.WriteError),
+    (httpcore.NetworkError, httpx.NetworkError),
+    (httpcore.LocalProtocolError, httpx.LocalProtocolError),
+    (httpcore.RemoteProtocolError, httpx.RemoteProtocolError),
+    (httpcore.ProtocolError, httpx.ProtocolError),
+    (httpcore.ProxyError, httpx.ProxyError),
+    (httpcore.UnsupportedProtocol, httpx.UnsupportedProtocol),
+)
+
+
+@contextlib.contextmanager
+def _map_httpcore_exceptions():
+    try:
+        yield
+    except Exception as exc:
+        for source_exc, target_exc in _HTTPCORE_EXCEPTIONS:
+            if isinstance(exc, source_exc):
+                raise target_exc(str(exc)) from exc
+        raise
+
+
+class _PublicResponseStream(httpx.AsyncByteStream):
+    def __init__(self, stream: Any) -> None:
+        self.stream = stream
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        with _map_httpcore_exceptions():
+            async for chunk in self.stream:
+                yield chunk
+
+    async def aclose(self) -> None:
+        aclose = getattr(self.stream, "aclose", None)
+        if callable(aclose):
+            with _map_httpcore_exceptions():
+                await aclose()
+
+
+class _PublicTransport(httpx.AsyncBaseTransport):
+    def __init__(
+        self,
+        *,
+        backend: httpcore.AsyncNetworkBackend | None = None,
+        ssl_context: ssl.SSLContext | None = None,
+    ) -> None:
+        self.pool = httpcore.AsyncConnectionPool(
+            ssl_context=ssl_context or httpx.create_ssl_context(trust_env=False),
+            max_connections=100,
+            max_keepalive_connections=20,
+            keepalive_expiry=5.0,
+            http1=True,
+            http2=False,
+            retries=0,
+            network_backend=backend or _PublicBackend(),
+        )
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if not isinstance(request.stream, httpx.AsyncByteStream):
+            raise TypeError("Expected an async request stream")
+        req = httpcore.Request(
+            method=request.method,
+            url=httpcore.URL(
+                scheme=request.url.raw_scheme,
+                host=request.url.raw_host,
+                port=request.url.port,
+                target=request.url.raw_path,
+            ),
+            headers=request.headers.raw,
+            content=request.stream,
+            extensions=request.extensions,
+        )
+        with _map_httpcore_exceptions():
+            resp = await self.pool.handle_async_request(req)
+        return httpx.Response(
+            status_code=resp.status,
+            headers=resp.headers,
+            stream=_PublicResponseStream(resp.stream),
+            extensions=resp.extensions,
+        )
+
+    async def aclose(self) -> None:
+        with _map_httpcore_exceptions():
+            await self.pool.aclose()
+
+
 def _safe_client(*, user_agent: str | None = None) -> httpx.AsyncClient:
-    transport = httpx.AsyncHTTPTransport(retries=0, trust_env=False)
-    transport._pool._network_backend = _PublicBackend()
-    return httpx.AsyncClient(transport=transport, trust_env=False, follow_redirects=False,
-                             timeout=10, headers={"User-Agent": user_agent} if user_agent else {})
+    return httpx.AsyncClient(
+        transport=_PublicTransport(),
+        trust_env=False,
+        follow_redirects=False,
+        timeout=10,
+        headers={"User-Agent": user_agent} if user_agent else {},
+    )
 
 
 async def _fetch(client, url, authorize_url, *, redirects=False, optional=False):

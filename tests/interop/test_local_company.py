@@ -139,8 +139,7 @@ def test_signed_out_conversation_over_tls(monkeypatch, tmp_path, wait):
                 await self.backend.sleep(seconds)
 
         def local_client(**kwargs):
-            transport = httpx.AsyncHTTPTransport(verify=client_ssl, trust_env=False)
-            transport._pool._network_backend = LocalBackend()
+            transport = poppy_agent._PublicTransport(backend=LocalBackend(), ssl_context=client_ssl)
             return httpx.AsyncClient(transport=transport, trust_env=False)
 
         async def local_resolution(host):
