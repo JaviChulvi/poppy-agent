@@ -3268,3 +3268,68 @@ def test_hermes_search_projects_legacy_results_and_keeps_next_page(monkeypatch):
     assert result == {'success': True, 'results': [{'name': 'Example', 'domain': 'example.com',
         'url': 'https://example.com/', 'description': 'Coffee',
         'poppy_url': 'https://example.com/.well-known/poppy.json'}], 'truncated': True, 'next_offset': 5}
+
+
+def test_hermes_local_origin_prefers_public_bound_session_env(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    import poppy_hermes as module
+
+    values = {
+        'HERMES_SESSION_PLATFORM': 'local',
+        'HERMES_SESSION_ID': 'session-1',
+        'HERMES_SESSION_PROFILE': 'work',
+    }
+    state = SimpleNamespace(
+        bound_session_key=lambda: 'local:session-1',
+        bound_session_env=lambda name: values.get(name, ''),
+    )
+    monkeypatch.setitem(sys.modules, 'gateway', SimpleNamespace(session_context=state))
+    assert module._local_origin('session-1') == ('local:session-1', 'session-1', 'work')
+    assert module._local_origin('other-session') is None
+    values['HERMES_SESSION_PLATFORM'] = 'telegram'
+    assert module._local_origin('session-1') is None
+
+
+def test_hermes_search_url_fails_closed_on_unscoped_multiplex_secret(monkeypatch):
+    import sys
+    import types
+    import poppy_hermes as module
+
+    class UnscopedSecretError(RuntimeError):
+        pass
+
+    scope = types.ModuleType('agent.secret_scope')
+    scope.UnscopedSecretError = UnscopedSecretError
+
+    def raise_unscoped(_name):
+        raise UnscopedSecretError('no secret scope')
+
+    scope.get_secret = raise_unscoped
+    monkeypatch.setitem(sys.modules, 'agent', types.ModuleType('agent'))
+    monkeypatch.setitem(sys.modules, 'agent.secret_scope', scope)
+    monkeypatch.setenv('POPPY_SEARCH_URL', 'https://must-not-leak.example')
+    assert module._search_url() is None
+
+
+def test_hermes_review_and_operation_commands_expose_explicit_dispatch_signatures():
+    import inspect
+    import poppy_hermes as module
+
+    class Context:
+        def __init__(self):
+            self.commands = {}
+
+        def register_tool(self, **kwargs):
+            pass
+
+        def register_command(self, name, handler, **kwargs):
+            self.commands[name] = handler
+
+    ctx = Context()
+    module.register(ctx)
+    expected = {'raw_args', 'source', 'session_id', 'session_key', 'platform'}
+    for name in ('poppy-review', 'poppy-operation'):
+        params = inspect.signature(ctx.commands[name]).parameters
+        assert set(params) == expected
+        assert all(p.kind is not inspect.Parameter.VAR_KEYWORD for p in params.values())
