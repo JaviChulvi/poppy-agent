@@ -13,19 +13,34 @@ from poppy_agent import DiscoveryError, discover
 
 def _search_url():
     try:
-        from agent.secret_scope import get_secret
+        from agent import secret_scope
+        get_secret = secret_scope.get_secret
     except ImportError:
         return os.environ.get("POPPY_SEARCH_URL")
-    return get_secret("POPPY_SEARCH_URL")
+    except AttributeError:
+        return None
+    unscoped = getattr(secret_scope, "UnscopedSecretError", None)
+    try:
+        return get_secret("POPPY_SEARCH_URL")
+    except Exception as exc:
+        if isinstance(unscoped, type) and issubclass(unscoped, BaseException) and isinstance(exc, unscoped):
+            return None
+        raise
 
 
 def _local_origin(session_id=None):
     try:
         from gateway import session_context
         key = session_context.bound_session_key()
-        platform = session_context._SESSION_PLATFORM.get()
-        bound_id = session_context._SESSION_ID.get()
-        profile = session_context._SESSION_PROFILE.get()
+        bound_env = getattr(session_context, 'bound_session_env', None)
+        if callable(bound_env):
+            platform = bound_env('HERMES_SESSION_PLATFORM')
+            bound_id = bound_env('HERMES_SESSION_ID')
+            profile = bound_env('HERMES_SESSION_PROFILE')
+        else:
+            platform = session_context._SESSION_PLATFORM.get()
+            bound_id = session_context._SESSION_ID.get()
+            profile = session_context._SESSION_PROFILE.get()
         if (platform != 'local' or not isinstance(key, str) or not key
                 or not isinstance(bound_id, str) or not bound_id or not isinstance(profile, str)
                 or (session_id and session_id != bound_id)):
@@ -97,7 +112,7 @@ def register(ctx):
     register_skill = getattr(ctx, "register_skill", None)
     if callable(register_skill):
         register_skill("known-company", Path(__file__).parent / "skills" / "known-company" / "SKILL.md")
-    def review_command(raw_args, *, source=None, session_id='', session_key='', platform='', operation=False):
+    def _run_review_command(raw_args, *, source=None, session_id='', session_key='', platform='', operation=False):
         try:
             from hermes_cli.plugin_choices import asker_bound
             if not asker_bound() or platform != 'local' or getattr(getattr(source, 'platform', None), 'value', None) != 'local':
@@ -115,6 +130,10 @@ def register(ctx):
         result = review(args[0], args[1] if len(args) == 2 else None, origin=origin)
         return operation_review_json(result) if operation else json.dumps(result, ensure_ascii=True)
 
+    def review_command(raw_args, *, source=None, session_id='', session_key='', platform=''):
+        return _run_review_command(raw_args, source=source, session_id=session_id,
+                                   session_key=session_key, platform=platform, operation=False)
+
     register_command = getattr(ctx, 'register_command', None)
     if callable(register_command):
         try:
@@ -123,8 +142,9 @@ def register(ctx):
         except TypeError:
             register_command('poppy-review', review_command, description='Review one held Poppy action',
                              args_hint='SESSION [CODE]')
-    def operation_command(raw_args, **kwargs):
-        return review_command(raw_args, operation=True, **kwargs)
+    def operation_command(raw_args, *, source=None, session_id='', session_key='', platform=''):
+        return _run_review_command(raw_args, source=source, session_id=session_id,
+                                   session_key=session_key, platform=platform, operation=True)
 
     if callable(register_command):
         try:
