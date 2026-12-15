@@ -64,7 +64,7 @@ def test_signed_operation_preserves_session_and_binds_proofs(monkeypatch, kind):
 
 def test_signed_operation_refuses_wrong_scope_issuer_and_resource(monkeypatch):
     company = SimpleNamespace(identifier='https://issuer.example', source_url='https://example.com/.well-known/poppy.json')
-    session = SimpleNamespace(company=company, company_host='example.com', client_id='client', user_id='u')
+    session = SimpleNamespace(company=company, company_host='example.com', client_id='client', user_id='u', sid='session')
     doc = {'openapi': '3.1.0', 'servers': [{'url': 'https://example.com/service'}],
            'components': {'securitySchemes': {'oauth': {'type': 'oauth2'}}},
            'paths': {'/activity': {'get': {'operationId': 'activity', 'security': [{'oauth': ['read']}]}}}}
@@ -80,7 +80,7 @@ def test_signed_operation_refuses_wrong_scope_issuer_and_resource(monkeypatch):
 
 def test_resource_selection_fails_closed_and_rechecks_metadata(monkeypatch):
     company = SimpleNamespace(identifier='https://issuer.example', source_url='https://example.com/.well-known/poppy.json')
-    session = SimpleNamespace(company=company, company_host='example.com', client_id='client', user_id='u')
+    session = SimpleNamespace(company=company, company_host='example.com', client_id='client', user_id='u', sid='session')
     doc = {'openapi': '3.1.0', 'servers': [{'url': 'https://example.com/service'}], 'paths': {'/x': {'get': {'operationId': 'x'}}}}
     api = ReadOnlyAPI(session, doc, 'https://example.com/openapi.json')
     seen = []
@@ -98,7 +98,7 @@ def test_resource_selection_fails_closed_and_rechecks_metadata(monkeypatch):
 
 def test_explicit_account_authorization_refuses_before_metadata_or_network(monkeypatch):
     company = SimpleNamespace(identifier='issuer', source_url='https://example.com/.well-known/poppy.json')
-    session = SimpleNamespace(company=company, company_host='example.com', client_id='client', user_id='u')
+    session = SimpleNamespace(company=company, company_host='example.com', client_id='client', user_id='u', sid='session')
     doc = {'openapi': '3.1.0', 'servers': [{'url': 'https://example.com'}],
            'components': {'securitySchemes': {'oauth': {'type': 'oauth2'}}},
            'paths': {'/activity': {'get': {'operationId': 'activity', 'security': [{'oauth': ['read']}]}}}}
@@ -112,7 +112,7 @@ def test_explicit_account_authorization_refuses_before_metadata_or_network(monke
 
 def test_user_binding_cannot_be_changed_and_must_match_session():
     company = SimpleNamespace(identifier='issuer', source_url='https://example.com/.well-known/poppy.json')
-    session = SimpleNamespace(company=company, company_host='example.com', client_id='client', user_id='one')
+    session = SimpleNamespace(company=company, company_host='example.com', client_id='client', user_id='one', sid='session')
     doc = {'openapi': '3.1.0', 'paths': {'/x': {'get': {'operationId': 'x', 'security': [{'oauth': ['read']}]}}},
            'components': {'securitySchemes': {'oauth': {'type': 'oauth2'}}}}
     token = Tokens('a', 'Bearer', 'r', frozenset({'read'}), None, issuer='issuer', client_id='client')
@@ -262,3 +262,46 @@ def test_challenge_requires_declared_branches_and_stable_approved_binding():
     with pytest.raises(OpenAPIError, match='Unsupported Bearer'):
         asyncio.run(api.challenge_signed_in_get('x', token, authorize_account=lambda *_: True))
     assert len(session.calls) == 1
+
+
+@pytest.mark.parametrize('change', ['revoked', 'replaced', 'unchanged', 'cancelled'])
+def test_account_binding_during_resource_resolution(change):
+    company = SimpleNamespace(identifier='issuer', source_url='https://example.com/.well-known/poppy.json')
+    class Session:
+        client_id, user_id, sid = 'client', 'user', 'session'
+        def __init__(self): self.company, self.calls = company, []
+        async def _request(self, method, url, **kwargs):
+            kwargs['validate_binding']()
+            self.calls.append(kwargs['tokens'].access_token)
+    doc = {'openapi': '3.1.0', 'servers': [{'url': 'https://example.com'}],
+           'components': {'securitySchemes': {'oauth': {'type': 'oauth2'}}},
+           'paths': {'/activity': {'get': {'operationId': 'activity', 'security': [{'oauth': ['read']}]}}}}
+    session = Session()
+    api = ReadOnlyAPI(session, doc, 'https://example.com/openapi.json')
+    token = Tokens('access', 'Bearer', 'refresh', frozenset({'read'}), None, issuer='issuer',
+                   client_id='client', user_id='user', resource='https://example.com/')
+    async def run():
+        entered, resume = asyncio.Event(), asyncio.Event()
+        async def resource(_):
+            entered.set()
+            await resume.wait()
+            return 'https://example.com/'
+        api._resource_for_server = resource
+        task = asyncio.create_task(api.signed_in_get('activity', token, authorize_account=lambda _: True))
+        await entered.wait()
+        if change == 'cancelled':
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            return
+        async with token._refresh_lock:
+            if change == 'revoked': token.refresh_status = 'revoked'
+            if change == 'replaced': token.access_token = 'new-access'
+        resume.set()
+        if change == 'unchanged':
+            await task
+        else:
+            with pytest.raises(OpenAPIError, match='changed during authorization'):
+                await task
+    asyncio.run(run())
+    assert session.calls == (['access'] if change == 'unchanged' else [])

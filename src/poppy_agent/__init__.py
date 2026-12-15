@@ -1,18 +1,20 @@
 """Discover companies through the Personal Agent Protocol."""
 
 import asyncio
+import contextlib
 import ipaddress
 import json
 import math
 import re
 import socket
+import ssl
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from typing import Any, Callable
+from typing import Any, AsyncIterator, Callable
 from urllib.parse import urljoin, urlsplit
 
 import httpcore
@@ -96,7 +98,7 @@ class DiscoveryResult:
 async def _resolve_addresses(host: str) -> list[str]:
     try:
         records = await asyncio.get_running_loop().getaddrinfo(host, None, type=socket.SOCK_STREAM)
-        addresses = list(dict.fromkeys(record[4][0] for record in records))
+        addresses = list(dict.fromkeys(str(record[4][0]) for record in records))
         if not addresses or any(not ipaddress.ip_address(address).is_global for address in addresses):
             raise DiscoveryError("unsafe_address", "URL resolves to a non-public address")
         return addresses
@@ -201,11 +203,106 @@ class _PublicBackend(httpcore.AsyncNetworkBackend):
         await self.backend.sleep(seconds)
 
 
+_HTTPCORE_EXCEPTIONS: tuple[tuple[type[BaseException], type[httpx.HTTPError]], ...] = (
+    (httpcore.ConnectTimeout, httpx.ConnectTimeout),
+    (httpcore.ReadTimeout, httpx.ReadTimeout),
+    (httpcore.WriteTimeout, httpx.WriteTimeout),
+    (httpcore.PoolTimeout, httpx.PoolTimeout),
+    (httpcore.TimeoutException, httpx.TimeoutException),
+    (httpcore.ConnectError, httpx.ConnectError),
+    (httpcore.ReadError, httpx.ReadError),
+    (httpcore.WriteError, httpx.WriteError),
+    (httpcore.NetworkError, httpx.NetworkError),
+    (httpcore.LocalProtocolError, httpx.LocalProtocolError),
+    (httpcore.RemoteProtocolError, httpx.RemoteProtocolError),
+    (httpcore.ProtocolError, httpx.ProtocolError),
+    (httpcore.ProxyError, httpx.ProxyError),
+    (httpcore.UnsupportedProtocol, httpx.UnsupportedProtocol),
+)
+
+
+@contextlib.contextmanager
+def _map_httpcore_exceptions():
+    try:
+        yield
+    except Exception as exc:
+        for source_exc, target_exc in _HTTPCORE_EXCEPTIONS:
+            if isinstance(exc, source_exc):
+                raise target_exc(str(exc)) from exc
+        raise
+
+
+class _PublicResponseStream(httpx.AsyncByteStream):
+    def __init__(self, stream: Any) -> None:
+        self.stream = stream
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        with _map_httpcore_exceptions():
+            async for chunk in self.stream:
+                yield chunk
+
+    async def aclose(self) -> None:
+        aclose = getattr(self.stream, "aclose", None)
+        if callable(aclose):
+            with _map_httpcore_exceptions():
+                await aclose()
+
+
+class _PublicTransport(httpx.AsyncBaseTransport):
+    def __init__(
+        self,
+        *,
+        backend: httpcore.AsyncNetworkBackend | None = None,
+        ssl_context: ssl.SSLContext | None = None,
+    ) -> None:
+        self.pool = httpcore.AsyncConnectionPool(
+            ssl_context=ssl_context or httpx.create_ssl_context(trust_env=False),
+            max_connections=100,
+            max_keepalive_connections=20,
+            keepalive_expiry=5.0,
+            http1=True,
+            http2=False,
+            retries=0,
+            network_backend=backend or _PublicBackend(),
+        )
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if not isinstance(request.stream, httpx.AsyncByteStream):
+            raise TypeError("Expected an async request stream")
+        req = httpcore.Request(
+            method=request.method,
+            url=httpcore.URL(
+                scheme=request.url.raw_scheme,
+                host=request.url.raw_host,
+                port=request.url.port,
+                target=request.url.raw_path,
+            ),
+            headers=request.headers.raw,
+            content=request.stream,
+            extensions=request.extensions,
+        )
+        with _map_httpcore_exceptions():
+            resp = await self.pool.handle_async_request(req)
+        return httpx.Response(
+            status_code=resp.status,
+            headers=resp.headers,
+            stream=_PublicResponseStream(resp.stream),
+            extensions=resp.extensions,
+        )
+
+    async def aclose(self) -> None:
+        with _map_httpcore_exceptions():
+            await self.pool.aclose()
+
+
 def _safe_client(*, user_agent: str | None = None) -> httpx.AsyncClient:
-    transport = httpx.AsyncHTTPTransport(retries=0, trust_env=False)
-    transport._pool._network_backend = _PublicBackend()
-    return httpx.AsyncClient(transport=transport, trust_env=False, follow_redirects=False,
-                             timeout=10, headers={"User-Agent": user_agent} if user_agent else {})
+    return httpx.AsyncClient(
+        transport=_PublicTransport(),
+        trust_env=False,
+        follow_redirects=False,
+        timeout=10,
+        headers={"User-Agent": user_agent} if user_agent else {},
+    )
 
 
 async def _fetch(client, url, authorize_url, *, redirects=False, optional=False):
@@ -287,6 +384,18 @@ def _version(value):
         raise DiscoveryError("invalid_document", "Invalid protocol version") from exc
 
 
+def _is_https_url(value: Any, *, allow_query: bool = True) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        parsed = urlsplit(value)
+        return (parsed.scheme == "https" and bool(parsed.hostname) and parsed.username is None
+                and parsed.password is None and parsed.port in (None, 443) and not parsed.fragment
+                and (allow_query or not parsed.query))
+    except ValueError:
+        return False
+
+
 def _validate_document(document, host):
     _version(document.get("protocol_version"))
     org = document.get("organization")
@@ -300,16 +409,6 @@ def _validate_document(document, host):
         if key in document and not isinstance(document[key], expected):
             raise DiscoveryError("invalid_document", "Invalid discovery field")
 
-    def https_url(value):
-        if not isinstance(value, str):
-            return False
-        try:
-            parsed = urlsplit(value)
-            return (parsed.scheme == "https" and bool(parsed.hostname) and parsed.username is None
-                    and parsed.password is None and parsed.port in (None, 443) and not parsed.fragment)
-        except ValueError:
-            return False
-
     agent = document.get("agent", {})
     protocols = agent.get("protocols", [])
     if not isinstance(protocols, list):
@@ -317,23 +416,23 @@ def _validate_document(document, host):
     for entry in protocols:
         if (not isinstance(entry, dict) or not isinstance(entry.get("type"), str)
                 or ("description" in entry and not isinstance(entry["description"], str))
-                or not https_url(entry.get("endpoint"))):
+                or not _is_https_url(entry.get("endpoint"))):
             raise DiscoveryError("invalid_document", "Invalid conversation protocol")
     for entry in document.get("apis", []):
         if (not isinstance(entry, dict) or not isinstance(entry.get("type"), str)
                 or ("description" in entry and not isinstance(entry["description"], str))
-                or not https_url(entry.get("url"))):
+                or not _is_https_url(entry.get("url"))):
             raise DiscoveryError("invalid_document", "Invalid API")
     web = document.get("web", {})
     for field in ("disabled", "unscoped"):
         if field in web and not isinstance(web[field], bool):
             raise DiscoveryError("invalid_document", "Invalid web field")
-    if "browser_session_endpoint" in web and not https_url(web["browser_session_endpoint"]):
+    if "browser_session_endpoint" in web and not _is_https_url(web["browser_session_endpoint"]):
         raise DiscoveryError("invalid_document", "Invalid browser endpoint")
     if web.get("disabled") is True and ("browser_session_endpoint" in web or not (protocols or document.get("apis"))):
         raise DiscoveryError("invalid_document", "Disabled web requires another interface")
     auth = document.get("auth", {})
-    if "issuer" in auth and not https_url(auth["issuer"]):
+    if "issuer" in auth and not _is_https_url(auth["issuer"]):
         raise DiscoveryError("invalid_document", "Invalid issuer")
     if "disabled" in auth and not isinstance(auth["disabled"], bool):
         raise DiscoveryError("invalid_document", "Invalid auth field")
@@ -392,14 +491,7 @@ async def discover_async(domain: str, *, authorize_url: Callable[[str], bool] | 
             if metadata.get("resource") != resource or not isinstance(servers, list) or any(not isinstance(x, str) for x in servers):
                 raise DiscoveryError("invalid_metadata", "Invalid protected resource metadata")
             for server in servers:
-                try:
-                    parts = urlsplit(server)
-                    valid = (parts.scheme == "https" and parts.hostname and parts.username is None
-                             and parts.password is None and parts.port in (None, 443)
-                             and not parts.query and not parts.fragment)
-                except ValueError:
-                    valid = False
-                if not valid:
+                if not _is_https_url(server, allow_query=False):
                     raise DiscoveryError("invalid_metadata", "Invalid issuer")
             if len(servers) > 1 and initial_issuer is None:
                 raise DiscoveryError("invalid_metadata", "Initial document must select an issuer")
@@ -430,15 +522,7 @@ async def discover_async(domain: str, *, authorize_url: Callable[[str], bool] | 
                 if "urn:ietf:params:oauth:grant-type:device_code" in grants:
                     required.append("device_authorization_endpoint")
                 for field in required:
-                    endpoint = issuer_metadata.get(field)
-                    try:
-                        parts = urlsplit(endpoint) if isinstance(endpoint, str) else None
-                        valid = (parts and parts.scheme == "https" and parts.hostname
-                                 and parts.username is None and parts.password is None
-                                 and parts.port in (None, 443) and not parts.fragment)
-                    except ValueError:
-                        valid = False
-                    if not valid:
+                    if not _is_https_url(issuer_metadata.get(field)):
                         raise DiscoveryError("invalid_metadata", "Invalid issuer metadata")
         if initial_issuer is not None and initial_issuer != issuer:
             raise DiscoveryError("invalid_metadata", "Version documents select different issuers")

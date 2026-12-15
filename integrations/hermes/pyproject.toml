@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "poppy-hermes"
-version = "0.1.39"
+version = "0.1.40"
 description = "Hermes integration for the Poppy Python SDK"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
-dependencies = ["poppy-agent>=0.1.28,<0.2"]
+dependencies = ["poppy-agent>=0.1.30,<0.2"]
 
 [project.scripts]
 poppy-hermes-auth = "poppy_hermes.auth:main"
@@ -24,3 +24,6 @@ poppy = "poppy_hermes:register"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+poppy_hermes = ["py.typed", "skills/known-company/SKILL.md"]

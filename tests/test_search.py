@@ -51,6 +51,20 @@ def test_invalid_arguments(query, limit):
         search(query, base_url="https://index.example", limit=limit)
 
 
+def test_query_limits_before_request():
+    requests = []
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(200, json={"results": []})
+    transport = httpx.MockTransport(handler)
+    for query in ("x" * 200, " ".join(["word"] * 32)):
+        search(query, base_url="http://localhost", transport=transport)
+    for query, message in (("x" * 201, "200 characters"), (" ".join(["word"] * 33), "32 words")):
+        with pytest.raises(SearchError, match=message):
+            search(query, base_url="http://localhost", transport=transport)
+    assert len(requests) == 2
+
+
 def test_total_timeout_stops_waiting_for_trickling_response(monkeypatch):
     import threading
     import time
@@ -173,3 +187,43 @@ def test_filter_only_requires_acknowledgement_and_preserves_pagination():
 def test_invalid_agent_protocol(value):
     with pytest.raises(SearchError):
         search('coffee', base_url='http://localhost', agent_protocol=value)
+
+
+def test_simple_view_falls_back_only_for_older_service_and_preserves_pagination():
+    seen = []
+    def handler(request):
+        seen.append(request.url.params['view'])
+        if len(seen) == 1:
+            return httpx.Response(400, extensions={'reason_phrase': b'invalid search view'})
+        return httpx.Response(200, json={'results': [{'domain': 'example.com'}], 'next_offset': 5})
+    result = search('coffee', base_url='http://localhost:8080', view='simple', transport=httpx.MockTransport(handler))
+    assert seen == ['simple', 'compact']
+    assert result == {'results': [{'domain': 'example.com'}], 'next_offset': 5}
+
+
+def test_simple_view_returns_service_descriptions_and_filters():
+    def handler(request):
+        assert request.url.params['view'] == 'simple'
+        return httpx.Response(200, json={'results': [{'name': 'Example', 'description': 'Coffee'}],
+                                         'applied_filters': {'agent_protocol': 'poppy'}, 'next_offset': 1})
+    result = search('coffee', base_url='http://localhost:8080', agent_protocol='poppy', view='simple', transport=httpx.MockTransport(handler))
+    assert result == {'results': [{'name': 'Example', 'description': 'Coffee'}],
+                      'applied_filters': {'agent_protocol': 'poppy'}, 'next_offset': 1}
+
+
+@pytest.mark.parametrize('body, fallback', [
+    (b'<!DOCTYPE HTML>\n<html lang="en">\n    <head>\n        <meta charset="utf-8">\n        <style type="text/css">\n            :root {\n                color-scheme: light dark;\n            }\n        </style>\n        <title>Error response</title>\n    </head>\n    <body>\n        <h1>Error response</h1>\n        <p>Error code: 400</p>\n        <p>Message: invalid search view.</p>\n        <p>Error code explanation: 400 - Bad request syntax or unsupported method.</p>\n    </body>\n</html>\n', True),
+    (b'<p>Message: invalid limit.</p>', False),
+    (b'<p>Message: invalid search view.</p>' + b'x' * 4096, False),
+])
+def test_simple_view_old_error_body_is_bounded_and_filter_is_acknowledged(body, fallback):
+    seen = []
+    def handler(request):
+        seen.append(request.url.params['view'])
+        if len(seen) == 1:
+            return httpx.Response(400, headers={'content-type': 'text/html;charset=utf-8'}, content=body)
+        return httpx.Response(200, json={'results': []})  # Old service ignored the filter.
+    with pytest.raises(SearchError):
+        search('coffee', base_url='http://localhost', agent_protocol='ucp', view='simple',
+               transport=httpx.MockTransport(handler))
+    assert seen == (['simple', 'compact'] if fallback else ['simple'])

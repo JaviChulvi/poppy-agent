@@ -2,15 +2,36 @@
 
 The host's browser adapter is trusted infrastructure, never a model tool. It must
 perform the navigation, extract the code and submit the form in the same private
-browser context and document; see the BrowserJoin protocol in the README.
+browser context and document; see ``join_browser`` for the required contract.
 """
+from __future__ import annotations
+
 import asyncio
+from typing import Any, Protocol
 from urllib.parse import urlsplit
 
 import httpx
 
 from . import _assert_safe_url
 from .conversation import ProtocolError
+from .session import SignedOutSession
+
+
+class BrowserJoinPage(Protocol):
+    """Single-document page returned by ``BrowserJoin.open_join``."""
+
+    @property
+    def url(self) -> str: ...
+    async def read_code(self) -> str: ...
+    async def submit(self) -> Any: ...
+    async def aclose(self) -> None: ...
+
+
+class BrowserJoin(Protocol):
+    """Host-owned browser adapter protocol for ``join_browser``."""
+
+    async def open_join(self, endpoint: str) -> BrowserJoinPage: ...
+    async def discard(self) -> None: ...
 
 
 class BrowserJoinError(Exception):
@@ -33,11 +54,27 @@ def _browser_url(page):
         raise BrowserJoinError('Browser operation failed') from None
 
 
-async def join_browser(session, browser):
+async def join_browser(session: SignedOutSession, browser: BrowserJoin) -> None:
     """Join an agent-controlled browser to this signed-out session.
 
-    ``browser`` is an explicitly trusted host adapter, not model-provided data.
-    This function never returns the one-time code, browser cookie, or Session JWT.
+    ``browser`` is explicitly trusted host infrastructure, never model-provided
+    data or a user's signed-in browser. This function never returns the one-time
+    code, browser cookie, or Session JWT.
+
+    Required adapter contract (enforced by the host, not the SDK):
+    - ``open_join(endpoint)`` opens a top-level navigation to that exact URL in a
+      fresh, private agent-controlled browser context and returns a page with
+      ``url``, ``read_code()``, ``submit()``, and ``aclose()`` sharing one
+      document and cookie jar.
+    - ``read_code()`` reads the single hidden ``code`` field from the original
+      company form; ``submit()`` submits that original form from the same
+      document/context to the advertised endpoint and confirms success.
+    - Enforce public HTTPS destinations at connection time (including DNS
+      rebinding protection) for navigation, redirects, subresources, and
+      subsequent requests; block model access, logs, traces, or screenshots of
+      the code.
+    - ``discard()`` destroys the entire browser context on any failed or
+      interrupted join; never reuse a discarded context.
     """
     async with session._lock:
         if session._coverage_sid != session.sid:
@@ -57,7 +94,7 @@ async def join_browser(session, browser):
             if parts.query or parts.fragment:
                 raise ValueError
             await _assert_safe_url(endpoint)
-            if parts.hostname.lower().rstrip('.') != session.company_host:
+            if not parts.hostname or parts.hostname.lower().rstrip('.') != session.company_host:
                 if session.authorize_destination is None:
                     raise ValueError
                 from . import _authorize_url

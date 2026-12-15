@@ -10,6 +10,19 @@ permissions:
   contents: read
 
 jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Lint and type-check
+        run: |
+          python -m pip install ruff mypy .
+          ruff check --select E9,F src integrations/hermes/src
+          mypy --ignore-missing-imports --python-version 3.10 src/poppy_agent integrations/hermes/src/poppy_hermes
+
   distributions:
     runs-on: ubuntu-latest
     strategy:
@@ -24,9 +37,10 @@ jobs:
           python-version: ${{ matrix.python }}
       - name: Build both distributions
         run: |
-          python -m pip install build
+          python -m pip install build twine
           python -m build --outdir "$RUNNER_TEMP/dist" .
           python -m build --outdir "$RUNNER_TEMP/dist" integrations/hermes
+          python -m twine check "$RUNNER_TEMP"/dist/*
       - name: Install and test SDK alone
         shell: bash
         run: |
@@ -40,7 +54,7 @@ jobs:
           fi
           "$python" -m pip install --no-build-isolation "${sdk[0]}"
           cd "$RUNNER_TEMP"
-          "$python" -c 'import importlib.util; import poppy_agent; assert importlib.util.find_spec("poppy_hermes") is None; print(poppy_agent.__file__)'
+          "$python" -c 'import importlib.metadata as m, importlib.util, os, pathlib, poppy_agent; assert importlib.util.find_spec("poppy_hermes") is None; lic = [f for f in (m.files("poppy-agent") or []) if f.name == "LICENSE"]; assert lic and lic[0].locate().read_bytes() == (pathlib.Path(os.environ["GITHUB_WORKSPACE"]) / "LICENSE").read_bytes(); print(poppy_agent.__file__)'
           "$python" -m pip check
           "$python" -m pytest --import-mode=importlib -q "$GITHUB_WORKSPACE/tests"
       - name: Install and test Hermes with the local SDK
@@ -54,5 +68,6 @@ jobs:
           fi
           "$python" -m pip install --no-index --no-build-isolation "${hermes[0]}"
           "$python" -m pip check
+          "$python" -c 'import importlib.metadata as m, os, pathlib; lic = [f for f in (m.files("poppy-hermes") or []) if f.name == "LICENSE"]; assert lic and lic[0].locate().read_bytes() == (pathlib.Path(os.environ["GITHUB_WORKSPACE"]) / "LICENSE").read_bytes()'
           cd "$RUNNER_TEMP"
           "$python" -m pytest --import-mode=importlib -q "$GITHUB_WORKSPACE/tests" "$GITHUB_WORKSPACE/integrations/hermes/tests"

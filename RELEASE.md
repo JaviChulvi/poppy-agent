@@ -1,32 +1,11 @@
-# Publish the SDK and Hermes plugin
+# Release preparation
 
-The SDK and Hermes plugin are separate Apache-2.0 distributions. The GitHub repository can stay private. Both TestPyPI and PyPI make uploaded wheels and source archives public.
+CI (`.github/workflows/ci.yml`) builds wheels/sdists, runs `twine check`, verifies bundled `LICENSE` files, and tests both distributions across Python 3.10–3.14.
 
-## First-time setup
+## Publishing workflow (`.github/workflows/release.yml`)
 
-1. Set up a GitHub environment named `testpypi` and one named `pypi`, restricted to `main`. Enable required reviewers for production if your GitHub plan supports them.
-2. On **each** index, configure `poppy-agent` and `poppy-hermes` to trust owner `JaviChulvi`, repository `poppy-agent`, workflow `release.yml`, and the matching environment. Use a pending publisher for a new project. Check name availability and ownership separately on each index. A pending publisher does not reserve a name. [PyPI setup](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/)
+1. **Authorization & OIDC**: Never upload unless explicitly authorized. Configure GitHub environments `testpypi` and `pypi` (restricted to `main`) with PyPI Trusted Publishers for `poppy-agent` and `poppy-hermes` (`JaviChulvi/poppy-agent`, `release.yml`).
+2. **Stage to TestPyPI**: Dispatch **Publish Python packages** on `main` with `staged_run` blank. The workflow builds, checks, installs, uploads SDK first then Hermes, and verifies SHA-256 digests on `test.pypi.org`.
+3. **Promote to PyPI**: Dispatch the same workflow on the same `main` commit with `staged_run=<run_id>` to promote the exact archived bytes verified against TestPyPI. PyPI filenames are immutable—yank defective releases instead of deleting.
 
-## Release from main
-
-1. Check the versions and the Hermes SDK dependency range in both `pyproject.toml` files. Confirm **Distribution tests** passed for the chosen main commit. Review the package contents, public descriptions and license files.
-2. Open **Actions → Publish Python packages → Run workflow** on `main`. Leave `staged_run` blank to upload to TestPyPI. The workflow builds and checks both wheels and source distributions, installs the wheels, uploads the SDK, verifies the hashes on the index, then uploads and verifies Hermes.
-3. Inspect the TestPyPI project pages and try the staged wheels. To use a fresh environment, install the SDK's declared third-party dependencies from PyPI, then install both explicitly versioned wheels using `--index-url https://test.pypi.org/simple/ --no-deps --only-binary=:all:`. Run `python -m pip check` and verify that Hermes can enable the plugin. Known-domain discovery requires no directory URL.
-4. To approve production publication, dispatch the same workflow on the same main commit and supply the successful staging **run ID** as `staged_run`. The job checks the run, retrieves its archived files, and compares them against TestPyPI before uploading those bytes to PyPI. Record the run IDs and verify a clean install from PyPI. If main moved or the artifact expired, select a new release candidate and stage it first, using fresh versions if the files changed.
-5. If an upload failed partway, use **Re-run failed jobs** to reuse the prepared artifacts. Existing files must match their SHA-256 hashes. PyPI filenames are immutable, including after deletion. Use a new version for corrected files.
-
-## Build and check locally
-
-From a clean checkout of the chosen commit, install the build tools in a temporary virtual environment. These commands use POSIX shell syntax. The tool installation needs package-index access; once installed, the build itself can run offline because build isolation is disabled and its requirements are installed explicitly.
-
-```sh
-release_tmp=$(mktemp -d)
-python3 -m venv "$release_tmp/build-env"
-release_python="$release_tmp/build-env/bin/python"
-"$release_python" -m pip install build twine 'setuptools>=77.0.3'
-"$release_python" -m build --no-isolation --outdir "$release_tmp/sdk" .
-"$release_python" -m build --no-isolation --outdir "$release_tmp/hermes" integrations/hermes
-"$release_python" -m twine check "$release_tmp"/sdk/* "$release_tmp"/hermes/*
-```
-
-Keep the two output directories separate and inspect them: each should contain one wheel and one source distribution for the intended version. Preserve the exact checked artifacts and their hashes for staging and release; do not rebuild between validation and upload. In addition to CI, test the built SDK alone in a clean environment outside the checkout, then install the built Hermes distribution against that SDK and verify its entry point and dependency resolution. Repeat for both wheel and source distribution. Simulated registration and local company tests do not establish interoperability with a real merchant.
+See [docs/release.md](docs/release.md) for the full runbook and local build checks.

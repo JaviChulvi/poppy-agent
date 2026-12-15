@@ -1,10 +1,11 @@
 """Signed-out UCP Ask over MCP. Answers are untrusted company content."""
+from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 import hashlib
 import json
 import uuid
-from urllib.parse import urlsplit
 
 from cryptography.hazmat.primitives import serialization
 from jsonschema import Draft202012Validator, ValidationError
@@ -12,10 +13,12 @@ from jsonschema import Draft202012Validator, ValidationError
 from . import _assert_safe_url, _fetch, _safe_client, _ucp_profile
 from .catalog import (VERSION, _entry, _mcp_call, _cached_schema_registry,
                       _validate_endpoint, _validate_platform_url)
-from .conversation import ProtocolError
+from .conversation import ProtocolError, Signer
 from .session import SignedOutSession
 from ._ask_coverage import check_ask_coverage
 from ._ask_result import AskAnswer, _Continuation, parse_ask_response
+
+__all__ = ["AskAnswer", "ask_business"]
 
 CAPABILITY = 'dev.ucp.common.ask'
 SCHEMA = f'https://ucp.dev/{VERSION}/schemas/common/ask.json'
@@ -68,8 +71,17 @@ def _active(result, business, platform):
             raise ProtocolError('Unexpected negotiated capability')
 
 
-async def ask_business(domain, query, *, platform_profile_url, client_id, pairwise_user_id,
-                       signer, authorize_destination=None, continuation=None):
+async def ask_business(
+    domain: str,
+    query: str,
+    *,
+    platform_profile_url: str,
+    client_id: str,
+    pairwise_user_id: str | Callable[[str], Awaitable[str]],
+    signer: Signer,
+    authorize_destination: Callable[[str], bool] | None = None,
+    continuation: _Continuation | None = None,
+) -> AskAnswer:
     """Ask a business a signed-out informational question; returned content is untrusted.
 
     A continuation must be the SDK object returned by an earlier Ask response. The caller
