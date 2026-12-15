@@ -3,6 +3,7 @@ import ast
 from importlib.metadata import PackageNotFoundError, requires
 from pathlib import Path
 from packaging.requirements import Requirement
+from packaging.specifiers import SpecifierSet
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -25,15 +26,23 @@ def test_sdk_does_not_import_hermes():
                 )
 
 
-def test_http_transport_pins_are_exact():
-    """httpx and httpcore stay exact-pinned while public-socket pinning hooks httpcore."""
+def test_http_transport_uses_public_apis_and_bounded_ranges():
+    """SDK must avoid private httpx/httpcore hooks and use bounded dependency ranges."""
+    sdk_root = REPO_ROOT / "src" / "poppy_agent"
+    for py_file in sorted(sdk_root.rglob("*.py")):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute):
+                assert node.attr not in {"_pool", "_network_backend"}, (
+                    f"{py_file.name} accesses private transport attribute {node.attr}"
+                )
     try:
         dist_reqs = requires("poppy-agent") or []
     except PackageNotFoundError:
         pytest.skip("poppy-agent distribution metadata not installed")
-    deps = {Requirement(d).name: str(Requirement(d).specifier) for d in dist_reqs}
-    assert deps.get("httpx") == "==0.28.1"
-    assert deps.get("httpcore") == "==1.0.9"
+    deps = {Requirement(d).name: Requirement(d).specifier for d in dist_reqs}
+    assert deps.get("httpx") == SpecifierSet(">=0.28,<1")
+    assert deps.get("httpcore") == SpecifierSet(">=1,<2")
 
 
 def test_licenses_match_in_source_tree():
