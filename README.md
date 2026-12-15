@@ -25,3 +25,5 @@ print(company.protocol_version, company.interfaces)
 - `poppy_agent.ask` / `catalog`: `ask_business`, `search_catalog` (UCP)
 
 All company metadata, search results, and replies are untrusted data. Keys, OAuth tokens, pairwise IDs, destination allowlists, and exact-terms approvals belong to the host/operator, never model-visible tool output.
+
+See [docs/quickstart.md](https://github.com/JaviChulvi/poppy-agent/blob/main/docs/quickstart.md) for setup and Hermes walkthroughs.
