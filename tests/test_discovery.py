@@ -710,3 +710,128 @@ def test_discovery_revalidates_cached_metadata(monkeypatch):
     monkeypatch.setattr("poppy_agent._safe_client", client_for(handler))
     discover("example.com")
     assert seen == ["no-cache", "no-cache"]
+
+
+@pytest.mark.parametrize("addresses,allowed", [
+    (["93.184.216.34"], True),
+    (["2606:2800:220:1:248:1893:25c8:1946"], True),
+    (["::ffff:93.184.216.34"], True),
+    (["127.0.0.1"], False),
+    (["::ffff:127.0.0.1"], False),
+    (["::ffff:224.0.0.1"], False),
+    (["::ffff:100.64.0.1"], False),
+    (["224.0.0.1"], False),
+    (["ff02::1"], False),
+    (["64:ff9b::127.0.0.1"], False),
+    (["64:ff9b::169.254.169.254"], False),
+    (["64:ff9b::93.184.216.34"], False),
+    (["93.184.216.34", "224.0.0.1"], False),
+])
+def test_resolver_rejects_multicast_nat64_and_mapped_non_public(monkeypatch, addresses, allowed):
+    import socket
+    async def run():
+        async def getaddrinfo(host, port, **kwargs):
+            return [(socket.AF_INET6 if ":" in addr else socket.AF_INET, socket.SOCK_STREAM, 6, "", (addr, 443)) for addr in addresses]
+        monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", getaddrinfo)
+        if allowed:
+            assert await _real_resolver("example.com") == addresses
+        else:
+            with pytest.raises(DiscoveryError) as error:
+                await _real_resolver("example.com")
+            assert error.value.code == "unsafe_address"
+    asyncio.run(run())
+
+
+def test_discovery_follows_supported_version_from_future_major_and_preserves_resource_metadata(monkeypatch):
+    def handler(request):
+        if request.url.path == "/.well-known/poppy.json":
+            return httpx.Response(200, json={
+                "protocol_version": "2.0",
+                "organization": {"name": "Example", "domain": "example.com"},
+                "future_channels": ["v2-only"],
+                "supported_versions": {"1.0": "https://example.com/poppy/1.0.json"},
+            })
+        if request.url.path == "/poppy/1.0.json":
+            return httpx.Response(200, json={
+                "protocol_version": "1.0",
+                "organization": {"name": "Example", "domain": "example.com"},
+                "web": {},
+            })
+        if request.url.path == "/.well-known/oauth-protected-resource":
+            return httpx.Response(200, json={
+                "resource": "https://example.com",
+                "authorization_servers": ["https://auth.example"],
+                "scopes_supported": ["orders:read"],
+            })
+        return httpx.Response(200, json={
+            "issuer": "https://auth.example",
+            "protected_resources": ["https://example.com"],
+            "grant_types_supported": ["refresh_token"],
+            "token_endpoint": "https://auth.example/token",
+            "revocation_endpoint": "https://auth.example/revoke",
+        })
+    monkeypatch.setattr("poppy_agent._safe_client", client_for(handler))
+    result = discover("example.com")
+    assert result.protocol_version == "1.0"
+    assert result.document_source_url == "https://example.com/poppy/1.0.json"
+    assert result.protected_resource_metadata == {
+        "resource": "https://example.com",
+        "authorization_servers": ["https://auth.example"],
+        "scopes_supported": ["orders:read"],
+    }
+
+
+def test_discovery_future_major_without_compatible_version_returns_version_unsupported(monkeypatch):
+    def handler(request):
+        return httpx.Response(200, json={"protocol_version": "2.0", "future_channels": ["v2-only"]})
+    monkeypatch.setattr("poppy_agent._safe_client", client_for(handler))
+    with pytest.raises(DiscoveryError) as error:
+        discover("example.com")
+    assert error.value.code == "version_unsupported"
+
+
+@pytest.mark.parametrize("root,selected_doc,prm,expected_code", [
+    (
+        {"protocol_version": "2.0", "supported_versions": {"1.0": "https://example.com/v1.json"}},
+        {"protocol_version": "1.0", "organization": {"name": "Example", "domain": "example.com"}, "web": {}},
+        None,
+        "invalid_document",
+    ),
+    (
+        {"protocol_version": "2.0", "organization": {"domain": "other.com"}, "supported_versions": {"1.0": "https://example.com/v1.json"}},
+        {"protocol_version": "1.0", "organization": {"name": "Example", "domain": "example.com"}, "web": {}},
+        None,
+        "organization_domain_mismatch",
+    ),
+    (
+        {"protocol_version": "2.0", "organization": {"domain": "example.com"}, "supported_versions": {"1.0": "https://example.com/v1.json"}},
+        {"protocol_version": "1.0", "organization": {"name": "Example", "domain": "example.com"}, "auth": {"issuer": "https://one.example"}, "web": {}},
+        {"resource": "https://example.com", "authorization_servers": ["https://one.example", "https://two.example"]},
+        "invalid_metadata",
+    ),
+    (
+        {"protocol_version": "2.0", "organization": {"domain": "example.com"}, "auth": {"issuer": "https://one.example"}, "supported_versions": {"1.0": "https://example.com/v1.json"}},
+        {"protocol_version": "1.0", "organization": {"name": "Example", "domain": "example.com"}, "auth": {"issuer": "https://two.example"}, "web": {}},
+        {"resource": "https://example.com", "authorization_servers": ["https://one.example", "https://two.example"]},
+        "invalid_document",
+    ),
+    (
+        {"protocol_version": "2.0", "organization": {"domain": "example.com"}, "supported_versions": {"1.0": "https://example.com/v1.json"}},
+        {"protocol_version": "1.0", "organization": {"name": "Example", "domain": "example.com"}},
+        None,
+        "invalid_document",
+    ),
+])
+def test_discovery_future_major_preserves_shared_identity_and_selected_validation(monkeypatch, root, selected_doc, prm, expected_code):
+    def handler(request):
+        if request.url.path == "/.well-known/poppy.json":
+            return httpx.Response(200, json=root)
+        if request.url.path == "/v1.json":
+            return httpx.Response(200, json=selected_doc)
+        if request.url.path == "/.well-known/oauth-protected-resource":
+            return httpx.Response(404) if prm is None else httpx.Response(200, json=prm)
+        return httpx.Response(404)
+    monkeypatch.setattr("poppy_agent._safe_client", client_for(handler))
+    with pytest.raises(DiscoveryError) as error:
+        discover("example.com")
+    assert error.value.code == expected_code

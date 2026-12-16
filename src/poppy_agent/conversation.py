@@ -84,8 +84,8 @@ class _Delegation:
     def session(self, client_id, issuer, sid, user_id, method, url, access_token=None):
         if time.time() >= self.expires:
             raise ValueError("Session delegation expired")
-        parts = urlsplit(url)
-        target = urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+        parts = urlsplit(str(httpx.URL(url)))
+        target = urlunsplit((parts.scheme, parts.netloc, parts.path or "/", "", ""))
         claims = {"iss": client_id, "aud": issuer, "sid": sid, "sub": user_id,
                   "htm": method, "htu": target, "iat": int(time.time()), "jti": secrets.token_urlsafe(24)}
         if access_token is not None:

@@ -287,7 +287,8 @@ class ReadOnlyAPI:
         try:
             return await _resource_for_server(server, self.session.company_host, self.session.company.identifier)
         except OAuthError as exc:
-            raise OpenAPIError('Resource issuer is not the company issuer') from exc
+            message = 'Invalid protected resource metadata' if exc.code == 'invalid_metadata' else 'Resource issuer is not the company issuer'
+            raise OpenAPIError(message) from exc
 
     async def _get(self, operation_id, parameters=None, *, authorize_destination=None, tokens=None, authorize_account=None, challenge=False):
         operation = self._operations().get(operation_id)

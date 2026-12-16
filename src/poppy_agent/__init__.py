@@ -90,16 +90,24 @@ class DiscoveryResult:
     document_source_url: str | None = None
     identifier: str | None = None
     issuer_metadata: dict[str, Any] | None = None
+    protected_resource_metadata: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def _is_public_address(address: str) -> bool:
+    ip = ipaddress.ip_address(address)
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_global and not ip.is_multicast and not ip.is_reserved
 
 
 async def _resolve_addresses(host: str) -> list[str]:
     try:
         records = await asyncio.get_running_loop().getaddrinfo(host, None, type=socket.SOCK_STREAM)
         addresses = list(dict.fromkeys(str(record[4][0]) for record in records))
-        if not addresses or any(not ipaddress.ip_address(address).is_global for address in addresses):
+        if not addresses or any(not _is_public_address(address) for address in addresses):
             raise DiscoveryError("unsafe_address", "URL resolves to a non-public address")
         return addresses
     except OSError as exc:
@@ -438,6 +446,11 @@ def _validate_document(document, host):
         raise DiscoveryError("invalid_document", "Invalid auth field")
 
 
+def _is_compatible_version(version: Any) -> bool:
+    major, minor = _version(version)
+    return major == 1 or (major == 0 and minor == 4)
+
+
 async def discover_async(domain: str, *, authorize_url: Callable[[str], bool] | None = None, user_agent: str | None = None) -> DiscoveryResult:
     """Discover advertised interfaces; callers must bound their authorization callback.
 
@@ -452,19 +465,33 @@ async def discover_async(domain: str, *, authorize_url: Callable[[str], bool] | 
         if parsed.path != "/.well-known/poppy.json" or parsed.query:
             raise DiscoveryError("invalid_redirect", "Discovery must end at the well-known path")
         host = parsed.hostname
-        _validate_document(document, host)
-        initial_issuer = document.get("auth", {}).get("issuer")
+        root_compatible = _is_compatible_version(document.get("protocol_version"))
+        if root_compatible:
+            _validate_document(document, host)
         versions = document.get("supported_versions", {})
         if not isinstance(versions, dict) or any(not isinstance(url, str) for url in versions.values()):
             raise DiscoveryError("invalid_document", "Invalid supported versions")
         candidates = [(document["protocol_version"], None)] + list(versions.items())
         compatible = []
         for version, url in candidates:
-            major, minor = _version(version)
-            if major == 1 or (major == 0 and minor == 4):
-                compatible.append(((major, minor), version, url))
+            if _is_compatible_version(version):
+                compatible.append((_version(version), version, url))
         if not compatible:
             raise DiscoveryError("version_unsupported", "No compatible protocol version")
+        if not root_compatible:
+            org = document.get("organization")
+            if not isinstance(org, dict) or not isinstance(org.get("domain"), str):
+                raise DiscoveryError("invalid_document", "Missing organization domain")
+            if org["domain"].lower() != host.lower():
+                raise DiscoveryError("organization_domain_mismatch", "Organization domain does not match document host")
+            initial_auth = document.get("auth", {})
+            if not isinstance(initial_auth, dict):
+                raise DiscoveryError("invalid_document", "Invalid auth field")
+            if "issuer" in initial_auth and not _is_https_url(initial_auth["issuer"]):
+                raise DiscoveryError("invalid_document", "Invalid issuer")
+            initial_issuer = initial_auth.get("issuer")
+        else:
+            initial_issuer = document.get("auth", {}).get("issuer")
         _, selected, selected_url = max(compatible, key=lambda item: item[0])
         if selected_url is not None:
             try:
@@ -531,7 +558,7 @@ async def discover_async(domain: str, *, authorize_url: Callable[[str], bool] | 
                 raise DiscoveryError("invalid_document", "Sign-in requires an enabled issuer")
         return DiscoveryResult(domain, source, document["protocol_version"], document["organization"],
                                {key: document[key] for key in ("agent", "apis", "web") if key in document}, document,
-                               selected_url or source, issuer or resource, issuer_metadata)
+                               selected_url or source, issuer or resource, issuer_metadata, metadata)
 
 
 def discover(domain: str, *, authorize_url: Callable[[str], bool] | None = None, user_agent: str | None = None) -> DiscoveryResult:
