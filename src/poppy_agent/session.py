@@ -1,5 +1,6 @@
 """Signed-out sessions for explicitly authorized requests and feedback."""
 import asyncio
+import base64
 import copy
 import hashlib
 import json
@@ -7,6 +8,7 @@ import posixpath
 import re
 import secrets
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from urllib.parse import unquote, urljoin, urlsplit
 
@@ -14,7 +16,7 @@ import httpx
 from cryptography.hazmat.primitives.asymmetric import ec
 
 from . import FeedbackNotSent, FeedbackOutcomeUnknown, _AddressLookupFailed, _assert_safe_url, _authorize_url, _is_https_url, _rate_limited, _retry_delay, _safe_client, discover_async
-from .conversation import ProtocolError, RetryLater
+from .conversation import ProtocolError, RetryLater, _json
 
 
 _SSE_LINE_END = re.compile(rb'[\r\n]')
@@ -24,6 +26,146 @@ _EXTENSION_SEP = re.compile(r'[ \t]*,[ \t]*')
 _AUTH_TOKEN = r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+"
 _AUTH_PARAM = re.compile(rf'({_AUTH_TOKEN})[ \t]*=[ \t]*(?:"((?:[\x20\x21\x23-\x5b\x5d-\x7e\t]|\\[\x20-\x7e\t])*)"|({_AUTH_TOKEN}))')
 _AUTH_SCHEME = re.compile(rf'({_AUTH_TOKEN})(?=[ \t,]|$)')
+_SF_KEY = re.compile(r'([a-z*][a-z0-9_.*-]*)')
+_SF_PARAM = re.compile(r';([a-z*][a-z0-9_.*-]*)(?:=(?:"(?:[\x20\x21\x23-\x5b\x5d-\x7e]|\\["\\])*"|\?[01]|-?[0-9]+(?:\.[0-9]+)?|:[A-Za-z0-9+/=]*:|[*A-Za-z][!#$%&\'*+\-.^_`|~0-9A-Za-z:/]*))?')
+_SF_COMP = re.compile(r'"([a-z0-9@!#$%&\'*+\-.^_`|~]+)"')
+_SF_BYTES = re.compile(r':[A-Za-z0-9+/=]+:')
+_OPERATOR_SIG_HEADERS = frozenset({'signature', 'signature-input', 'signature-agent'})
+
+
+class _OperatorSignatureError(ValueError):
+    pass
+
+
+def _parse_signature_input(header):
+    pos, n, members = 0, len(header), {}
+    while pos < n:
+        key_match = _SF_KEY.match(header, pos)
+        if key_match is None:
+            return None
+        label = key_match.group(1)
+        if label in members:
+            return None
+        pos = key_match.end()
+        if not header.startswith('=(', pos):
+            return None
+        pos += 2
+        components = set()
+        while pos < n and header[pos] == ' ':
+            pos += 1
+        while pos < n and header[pos] != ')':
+            comp_match = _SF_COMP.match(header, pos)
+            if comp_match is None:
+                return None
+            name = comp_match.group(1)
+            pos = comp_match.end()
+            param_names = set()
+            while True:
+                p = _SF_PARAM.match(header, pos)
+                if p is None:
+                    break
+                param_names.add(p.group(1))
+                pos = p.end()
+            if param_names <= {'bs'}:
+                components.add(name)
+            if pos < n and header[pos] == ' ':
+                while pos < n and header[pos] == ' ':
+                    pos += 1
+            elif pos >= n or header[pos] != ')':
+                return None
+        if pos >= n or header[pos] != ')':
+            return None
+        pos += 1
+        while True:
+            p = _SF_PARAM.match(header, pos)
+            if p is None:
+                break
+            pos = p.end()
+        members[label] = components
+        if pos == n:
+            return members
+        sep = _EXTENSION_SEP.match(header, pos)
+        if sep is None or sep.end() == n:
+            return None
+        pos = sep.end()
+    return None
+
+
+def _parse_signature_labels(header):
+    pos, n, labels = 0, len(header), set()
+    while pos < n:
+        key_match = _SF_KEY.match(header, pos)
+        if key_match is None:
+            return None
+        label = key_match.group(1)
+        if label in labels:
+            return None
+        pos = key_match.end()
+        if pos >= n or header[pos] != '=':
+            return None
+        pos += 1
+        b = _SF_BYTES.match(header, pos)
+        if b is None:
+            return None
+        raw_b64 = b.group(0)[1:-1]
+        if not raw_b64 or len(raw_b64) % 4 != 0:
+            return None
+        try:
+            if not base64.b64decode(raw_b64, validate=True):
+                return None
+        except ValueError:
+            return None
+        pos = b.end()
+        while True:
+            p = _SF_PARAM.match(header, pos)
+            if p is None:
+                break
+            pos = p.end()
+        labels.add(label)
+        if pos == n:
+            return labels
+        sep = _EXTENSION_SEP.match(header, pos)
+        if sep is None or sep.end() == n:
+            return None
+        pos = sep.end()
+    return None
+
+
+def _sign_operator_request(operator_signer, method, url, headers, body=b''):
+    if operator_signer is None:
+        return
+    for existing in [k for k in headers if k.lower() in _OPERATOR_SIG_HEADERS]:
+        del headers[existing]
+    try:
+        extra = operator_signer(method, url, dict(headers), body)
+    except Exception as exc:
+        raise _OperatorSignatureError('Operator signer failed') from exc
+    if not isinstance(extra, Mapping):
+        raise _OperatorSignatureError('Operator signer must return a header mapping')
+    normalized = {}
+    for key, value in extra.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            raise _OperatorSignatureError('Operator signature headers must be strings')
+        lower = key.lower()
+        if lower not in _OPERATOR_SIG_HEADERS:
+            raise _OperatorSignatureError('Operator signer may only return RFC 9421 signature headers')
+        if not value or len(value) > 4096 or any(ord(c) < 0x20 or ord(c) >= 0x7f for c in value):
+            raise _OperatorSignatureError('Invalid operator signature header value')
+        if lower in normalized:
+            raise _OperatorSignatureError('Duplicate operator signature header')
+        normalized[lower] = (key, value)
+    if 'signature' not in normalized or 'signature-input' not in normalized:
+        raise _OperatorSignatureError('Operator signer must return both Signature and Signature-Input')
+    members = _parse_signature_input(normalized['signature-input'][1])
+    labels = _parse_signature_labels(normalized['signature'][1])
+    if not members or not labels or set(members) != labels:
+        raise _OperatorSignatureError('Invalid RFC 9421 signature headers')
+    has_auth = any(k.lower() == 'authorization' for k in headers)
+    if not any('poppy-session' in members[label] and (not has_auth or 'authorization' in members[label])
+               for label in labels):
+        raise _OperatorSignatureError('Operator signature must cover poppy-session and authorization when present')
+    for key, value in normalized.values():
+        headers[key] = value
 
 
 def _parse_poppy_extensions(header):
@@ -294,9 +436,12 @@ def _page_excluded(url, company, client_id, skill_index):
 class SignedOutSession:
     """A host-owned signed-out session for authorized reads and explicit feedback."""
 
-    def __init__(self, domain, *, client_id, pairwise_user_id, signer, authorize_destination=None, allow_legacy_openapi=False, extensions=None):
+    def __init__(self, domain, *, client_id, pairwise_user_id, signer, authorize_destination=None, allow_legacy_openapi=False, extensions=None, operator_signer=None):
+        if operator_signer is not None and not callable(operator_signer):
+            raise ValueError('operator_signer must be callable')
         self._extension_pairs = _parse_poppy_extensions(extensions) if extensions is not None else ()
         self._extensions = extensions
+        self._operator_signer = operator_signer
         self.domain, self.client_id = domain, client_id
         self.pairwise_user_id, self.signer = pairwise_user_id, signer
         self.authorize_destination = authorize_destination
@@ -306,6 +451,10 @@ class SignedOutSession:
     @property
     def extensions(self):
         return self._extensions
+
+    @property
+    def operator_signer(self):
+        return self._operator_signer
 
     def _check_advertised_extensions(self, company):
         if not self._extension_pairs:
@@ -401,6 +550,7 @@ class SignedOutSession:
                                                                                          self.sid, self.user_id, 'GET', url, None)})
                                 if self.extensions:
                                     headers['Poppy-Extensions'] = self.extensions
+                                _sign_operator_request(self.operator_signer, 'GET', url, headers)
                             async with _safe_client() as client:
                                 async with client.stream('GET', url, headers=headers, follow_redirects=False, timeout=20) as response:
                                     if response.status_code == 429:
@@ -520,16 +670,22 @@ class SignedOutSession:
             headers['Poppy-Extensions'] = extensions
         if mcp_headers:
             headers.update(mcp_headers)
+        request_payload = body if body is not None else mcp_body
+        body_bytes = _json(request_payload) if request_payload is not None else b''
+        if request_payload is not None:
+            headers['Content-Type'] = 'application/json'
         if tokens:
             headers['Authorization'] = tokens.token_type + ' ' + tokens.access_token
             if tokens.token_type.lower() == 'dpop':
                 headers['DPoP'] = tokens.dpop(method, url, dpop_nonce)
+        operator_signer = getattr(self, 'operator_signer', None)
+        _sign_operator_request(operator_signer, method, url, headers, body_bytes)
         response_started = False
         async def fetch():
             nonlocal response_started
             if validate_binding is not None:
                 validate_binding()
-            async with self.http.stream(method, url, headers=headers, json=body if body is not None else mcp_body,
+            async with self.http.stream(method, url, headers=headers, content=body_bytes if request_payload is not None else None,
                                         follow_redirects=False, timeout=20) as response:
                 response_started = True
                 if tokens and tokens.token_type.lower() == 'dpop':
@@ -602,6 +758,7 @@ class SignedOutSession:
                 headers['DPoP'] = tokens.dpop(method, url, result)
                 headers['Poppy-Session'] = self.delegation.session(self.client_id, self.company.identifier,
                                                                   self.sid, self.user_id, method, url, tokens.access_token)
+                _sign_operator_request(operator_signer, method, url, headers, body_bytes)
                 result = await asyncio.wait_for(fetch(), timeout=20)
                 if isinstance(result, str):
                     raise ProtocolError('DPoP nonce rejected', status_code=401)
@@ -770,11 +927,13 @@ class SignedOutSession:
             if time.time() >= self.delegation.expires - 30:
                 raise FeedbackNotSent('Delegation expired during review; feedback was not sent')
             try:
-                headers = {'Accept-Encoding': 'identity', 'Poppy-Version': '1.0',
+                body_bytes = _json({'task': task, 'description': description})
+                headers = {'Accept-Encoding': 'identity', 'Content-Type': 'application/json', 'Poppy-Version': '1.0',
                            'Poppy-Session': self.delegation.session(self.client_id, self.company.identifier,
                                                                     self.sid, self.user_id, 'POST', endpoint, None)}
                 if self.extensions:
                     headers['Poppy-Extensions'] = self.extensions
+                _sign_operator_request(self.operator_signer, 'POST', endpoint, headers, body_bytes)
             except Exception as exc:
                 raise FeedbackNotSent('Feedback could not be signed and was not sent') from exc
             self._feedback_reports[report_key] = 'unknown'
@@ -789,7 +948,7 @@ class SignedOutSession:
                         self._feedback_reports.pop(report_key, None)
                         raise FeedbackNotSent('Feedback review expired before dispatch')
                     dispatch_started = True
-                    async with client.stream('POST', endpoint, headers=headers, json={'task': task, 'description': description},
+                    async with client.stream('POST', endpoint, headers=headers, content=body_bytes,
                                              follow_redirects=False, timeout=20) as response:
                         if response.status_code == 429:
                             self._feedback_reports.pop(report_key, None)

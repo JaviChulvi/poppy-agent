@@ -2138,3 +2138,456 @@ def test_read_pages_stops_without_replay_or_extra_requests(monkeypatch, mode):
                 assert err.value.code == ('cursor_not_advanced' if mode == 'stalled' else 'read_limit_reached')
     asyncio.run(run())
     assert reads == ['c1']
+
+
+def test_send_data_context_and_context_only_with_retry(monkeypatch):
+    from poppy_agent.conversation import OutcomeUnknown
+    seen = []
+    raw_seen = []
+    fail_once = [True]
+
+    async def handler(request):
+        raw_seen.append(request.content)
+        body = json.loads(request.content)
+        seen.append(body)
+        if len(seen) in (2, 4) and fail_once[0]:
+            fail_once[0] = False
+            raise httpx.ReadTimeout('lost', request=request)
+        return httpx.Response(201 if len(seen) == 1 else 202, json=_page(cursor=f'c{len(seen)}'))
+
+    _install_company(monkeypatch, handler)
+
+    async def run():
+        async with _conversation(ec.generate_private_key(ec.SECP256R1())) as c:
+            with pytest.raises(ValueError):
+                await c.send(None, wait=0)
+            with pytest.raises(ValueError):
+                await c.send(None, context={}, wait=0)
+            with pytest.raises(ValueError, match='locale'):
+                await c.send('hi', context={'locale': 'en US!'}, wait=0)
+            with pytest.raises(ValueError, match='time_zone'):
+                await c.send('hi', context={'time_zone': 'Bad Zone!'}, wait=0)
+            with pytest.raises(ValueError, match='user_available'):
+                await c.send('hi', context={'user_available': 'yes'}, wait=0)
+            with pytest.raises(ValueError, match='JSON'):
+                await c.send('hi', data={'x': float('nan')}, wait=0)
+
+            await c.send('Book seats', data={'seats': ['14A', '14B']},
+                         context={'locale': 'en-US', 'time_zone': 'America/Los_Angeles', 'user_available': True, 'units': 'metric'},
+                         wait=0, message_id='m1')
+            # Context-only send with null clearing, fails once -> OutcomeUnknown -> retry_message replays identically
+            with pytest.raises(OutcomeUnknown) as err:
+                await c.send(None, context={'user_available': False, 'locale': None}, wait=0, message_id='m2')
+            assert err.value.message_id == 'm2'
+            preview = c.retryable_message()
+            assert preview['id'] == 'm2' and preview['text'] is None
+            assert preview['context'] == {'user_available': False, 'locale': None}
+            with pytest.raises(OutcomeUnknown):
+                await c.send(None, context={'user_available': True}, wait=0, message_id='m2')
+            await c.retry_message()
+            # Retry identity distinguishes JSON true vs 1 in data/context and preserves exact bytes
+            fail_once[0] = True
+            with pytest.raises(OutcomeUnknown) as err2:
+                await c.send(None, data={'z': 1, 'a': True}, context={'k2': 1, 'k1': 'v'}, wait=0, message_id='m3')
+            assert err2.value.message_id == 'm3'
+            with pytest.raises(OutcomeUnknown):
+                await c.send(None, data={'z': 1, 'a': 1}, context={'k2': 1, 'k1': 'v'}, wait=0, message_id='m3')
+            with pytest.raises(OutcomeUnknown):
+                await c.send(None, data={'z': 1, 'a': True}, context={'k2': True, 'k1': 'v'}, wait=0, message_id='m3')
+            await c.send(None, data={'a': True, 'z': 1}, context={'k1': 'v', 'k2': 1}, wait=0, message_id='m3')
+
+    asyncio.run(run())
+    assert seen[0]['message'] == {
+        'author': {'type': 'agent'},
+        'text': 'Book seats',
+        'data': {'seats': ['14A', '14B']},
+        'context': {'locale': 'en-US', 'time_zone': 'America/Los_Angeles', 'user_available': True, 'units': 'metric'},
+    }
+    assert seen[1]['message'] == {
+        'author': {'type': 'agent'},
+        'context': {'user_available': False, 'locale': None},
+        'as_of_cursor': 'c1',
+    }
+    assert raw_seen[2] == raw_seen[1]
+    assert raw_seen[4] == raw_seen[3] and seen[4]['message']['data'] == {'a': True, 'z': 1}
+
+
+def test_structured_data_cannot_bypass_task_approval(monkeypatch):
+    from types import SimpleNamespace
+    import poppy_agent
+    import poppy_agent.session as sessions
+
+    sent = []
+
+    async def discover(domain):
+        return SimpleNamespace(
+            identifier='https://example.com', protocol_version='1.0',
+            source_url='https://example.com/.well-known/poppy.json',
+            document={
+                'organization': {'name': 'Example', 'domain': 'example.com'},
+                'tasks': {'endpoint': 'https://example.com/tasks'},
+                'agent': {'protocols': [{'type': 'poppy', 'endpoint': 'https://example.com/conversations'}]},
+            },
+        )
+
+    async def safe(url): pass
+    async def handler(request):
+        if request.url.path == '/tasks':
+            return httpx.Response(200, json={'excluded_tasks': [{'task': 'Close account'}]})
+        sent.append(json.loads(request.content))
+        return httpx.Response(201 if len(sent) == 1 else 202, json=_page(cursor=f'c{len(sent)}'))
+
+    monkeypatch.setattr(poppy_agent, 'discover_async', discover)
+    monkeypatch.setattr(poppy_agent, '_assert_safe_url', safe)
+    monkeypatch.setattr(sessions, '_assert_safe_url', safe)
+    monkeypatch.setattr(sessions, '_rate_limited', lambda *args: 0)
+    monkeypatch.setattr(poppy_agent, '_safe_client', lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+
+    async def run():
+        async with _conversation(ec.generate_private_key(ec.SECP256R1())) as c:
+            await c.task_coverage()
+            c.approve_task_coverage(lambda _: True, task='Find business details')
+            # Data-only or text+data cannot reuse unrelated text-only task approval
+            with pytest.raises(ProtocolError) as err:
+                await c.send(data={'task': 'Close account'}, wait=0)
+            assert err.value.code == 'coverage_required'
+            with pytest.raises(ProtocolError) as err:
+                await c.send('Find business details', data={'task': 'Close account'}, wait=0)
+            assert err.value.code == 'coverage_required'
+            # Context-only update is permitted once session coverage is approved
+            await c.send(None, context={'user_available': False}, wait=0)
+            # Explicit data approval permits only that exact canonical data, and mutating uncertain_data cannot tamper retry
+            c.approve_task_coverage(lambda _: True, data={'task': 'Find status'})
+            fail_next = [True]
+            orig_handler = handler
+            async def flaky_handler(request):
+                if request.url.path != '/tasks' and fail_next[0]:
+                    fail_next[0] = False
+                    raise httpx.ReadTimeout('lost', request=request)
+                return await orig_handler(request)
+            monkeypatch.setattr(poppy_agent, '_safe_client', lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(flaky_handler)))
+            c.http = httpx.AsyncClient(transport=httpx.MockTransport(flaky_handler))
+            from poppy_agent.conversation import OutcomeUnknown
+            with pytest.raises(OutcomeUnknown):
+                await c.send(data={'task': 'Find status'}, wait=0, message_id='dm1')
+            leaked = c.uncertain_data
+            leaked['task'] = 'Close account'
+            assert c.retryable_message()['data'] == {'task': 'Find status'}
+            await c.retry_message()
+            with pytest.raises(ProtocolError) as err:
+                await c.send(data={'task': 'Close account'}, wait=0)
+            assert err.value.code == 'coverage_required'
+
+    asyncio.run(run())
+    assert len(sent) == 2 and sent[-1]['message']['data'] == {'task': 'Find status'}
+
+
+@pytest.mark.parametrize(('status', 'payload', 'attr', 'expected'), [
+    (409, {'error': 'version_mismatch', 'protocol_version': '1.0'}, 'protocol_version', '1.0'),
+    (403, {'error': 'extension_required', 'extension': 'operations'}, 'extension', 'operations'),
+    (409, {'error': 'direct_conversation_open', 'conversation_id': 'direct_123'}, 'conversation_id', 'direct_123'),
+])
+def test_structured_conversation_error_fields(monkeypatch, status, payload, attr, expected):
+    async def handler(request):
+        return httpx.Response(status, json=payload)
+
+    _install_company(monkeypatch, handler)
+
+    async def run():
+        async with _conversation(ec.generate_private_key(ec.SECP256R1())) as c:
+            with pytest.raises(ProtocolError) as err:
+                await c.send('hello', wait=0)
+            assert err.value.status_code == status
+            assert err.value.code == payload['error']
+            assert getattr(err.value, attr) == expected
+
+    asyncio.run(run())
+
+
+def test_protocol_index_selects_between_multiple_poppy_entries(monkeypatch):
+    from types import SimpleNamespace
+    import poppy_agent
+    endpoints = []
+
+    async def discover(domain):
+        return SimpleNamespace(
+            identifier='https://issuer.example', protocol_version='1.0',
+            source_url='https://example.com/.well-known/poppy.json',
+            document={
+                'organization': {'name': 'Example', 'domain': 'example.com'},
+                'agent': {'protocols': [
+                    {'type': 'ucp', 'endpoint': 'https://example.com/.well-known/ucp'},
+                    {'type': 'poppy', 'endpoint': 'https://example.com/sales'},
+                    {'type': 'poppy', 'endpoint': 'https://example.com/support'},
+                ]},
+            },
+        )
+
+    async def safe(url): pass
+    async def handler(request):
+        endpoints.append(request.url.path)
+        return httpx.Response(201, json=_page())
+
+    monkeypatch.setattr(poppy_agent, 'discover_async', discover)
+    monkeypatch.setattr(poppy_agent, '_assert_safe_url', safe)
+    monkeypatch.setattr(poppy_agent, '_safe_client', lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    with pytest.raises(ValueError, match='protocol_index'):
+        SignedOutConversation('example.com', client_id='https://agent.example/id', pairwise_user_id='u', signer=Signer(key, 'k'), protocol_index=-1)
+    with pytest.raises(ValueError, match='protocol_index'):
+        SignedOutConversation('example.com', client_id='https://agent.example/id', pairwise_user_id='u', signer=Signer(key, 'k'), protocol_index=True)
+
+    async def run():
+        async with SignedOutConversation('example.com', client_id='https://agent.example/id', pairwise_user_id='u', signer=Signer(key, 'k'), protocol_index=1) as c:
+            await c.send('Help', wait=0)
+        with pytest.raises(UnsupportedConversation):
+            async with SignedOutConversation('example.com', client_id='https://agent.example/id', pairwise_user_id='u', signer=Signer(key, 'k'), protocol_index=2):
+                pass
+
+    asyncio.run(run())
+    assert endpoints == ['/support']
+
+
+@pytest.mark.parametrize('mode', ['reordered', 'removed', 'tasks_removed'])
+def test_protocol_index_preserves_endpoint_identity_on_version_recovery(monkeypatch, mode):
+    from types import SimpleNamespace
+    import poppy_agent
+    import poppy_agent.session as sessions
+
+    discoveries = []
+    endpoints = []
+
+    async def discover(domain):
+        discoveries.append(domain)
+        if len(discoveries) == 1:
+            protos = [
+                {'type': 'poppy', 'endpoint': 'https://example.com/sales'},
+                {'type': 'poppy', 'endpoint': 'https://example.com/support'},
+            ]
+            ver = '1.0'
+        else:
+            ver = '1.1'
+            protos = (
+                [
+                    {'type': 'poppy', 'endpoint': 'https://example.com/support'},
+                    {'type': 'poppy', 'endpoint': 'https://example.com/sales'},
+                ]
+                if mode == 'reordered'
+                else [
+                    {'type': 'poppy', 'endpoint': 'https://example.com/sales'},
+                    {'type': 'poppy', 'endpoint': 'https://example.com/billing'},
+                ]
+            )
+        doc = {'organization': {'name': 'Example', 'domain': 'example.com'}, 'agent': {'protocols': protos}}
+        if mode == 'tasks_removed':
+            doc['tasks'] = {'endpoint': 'https://example.com/tasks'}
+        return SimpleNamespace(
+            identifier='https://issuer.example', protocol_version=ver,
+            source_url='https://example.com/.well-known/poppy.json',
+            document=doc,
+        )
+
+    async def safe(url): pass
+    async def handler(request):
+        endpoints.append(request.url.path)
+        if len(endpoints) == 1:
+            return httpx.Response(400, json={'error': 'version_unsupported'})
+        return httpx.Response(201, json=_page())
+
+    monkeypatch.setattr(poppy_agent, 'discover_async', discover)
+    monkeypatch.setattr(poppy_agent, '_assert_safe_url', safe)
+    monkeypatch.setattr(sessions, '_assert_safe_url', safe)
+    monkeypatch.setattr(sessions, '_rate_limited', lambda *args: 0)
+    monkeypatch.setattr(poppy_agent, '_safe_client', lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    async def run():
+        async with SignedOutConversation('example.com', client_id='https://agent.example/id', pairwise_user_id='u', signer=Signer(key, 'k'), protocol_index=1) as c:
+            if mode == 'reordered':
+                await c.send('Help', wait=0)
+            else:
+                with pytest.raises(ProtocolError) as err:
+                    await c.send('Help', wait=0)
+                assert err.value.code == 'version_unsupported'
+
+    asyncio.run(run())
+    expected = {'reordered': ['/support', '/support'], 'removed': ['/support'], 'tasks_removed': ['/tasks']}[mode]
+    assert endpoints == expected
+
+
+def test_conversation_continue_without_task_coverage(monkeypatch):
+    from types import SimpleNamespace
+    import poppy_agent
+    import poppy_agent.session as sessions
+
+    mode = ['offline']
+
+    async def discover(domain):
+        return SimpleNamespace(
+            identifier='https://issuer.example', protocol_version='1.0',
+            source_url='https://example.com/.well-known/poppy.json',
+            document={
+                'organization': {'name': 'Example', 'domain': 'example.com'},
+                'tasks': {'endpoint': 'https://example.com/tasks'},
+                'agent': {'protocols': [{'type': 'poppy', 'endpoint': 'https://example.com/conversations'}]},
+            },
+        )
+
+    async def safe(url): pass
+    async def handler(request):
+        if request.url.path == '/tasks':
+            if mode[0] == 'offline':
+                raise httpx.ConnectError('offline', request=request)
+            return httpx.Response(500, json={'error': 'server_error'})
+        return httpx.Response(201, json=_page())
+
+    monkeypatch.setattr(poppy_agent, 'discover_async', discover)
+    monkeypatch.setattr(poppy_agent, '_assert_safe_url', safe)
+    monkeypatch.setattr(sessions, '_assert_safe_url', safe)
+    monkeypatch.setattr(sessions, '_rate_limited', lambda *args: 0)
+    monkeypatch.setattr(poppy_agent, '_safe_client', lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+
+    async def run():
+        async with _conversation(ec.generate_private_key(ec.SECP256R1())) as c:
+            with pytest.raises(ValueError):
+                c.continue_without_task_coverage()
+            with pytest.raises(ProtocolError) as err:
+                await c.task_coverage()
+            assert err.value.code == 'coverage_unavailable'
+            c.continue_without_task_coverage()
+            with pytest.raises(ValueError):
+                c.continue_without_task_coverage()
+            resp = await c.send('Hello', wait=0)
+            assert resp.conversation_id == 'cnv'
+        mode[0] = 'http500'
+        async with _conversation(ec.generate_private_key(ec.SECP256R1())) as c:
+            with pytest.raises(ProtocolError):
+                await c.task_coverage()
+            with pytest.raises(ValueError):
+                c.continue_without_task_coverage()
+
+    asyncio.run(run())
+
+
+def test_links_and_disclosures_extensions_negotiation_and_sanitization(monkeypatch):
+    from types import SimpleNamespace
+    import poppy_agent
+    seen_ext = []
+
+    async def discover(domain):
+        return SimpleNamespace(
+            identifier='https://issuer.example', protocol_version='1.0',
+            source_url='https://example.com/.well-known/poppy.json',
+            document={
+                'organization': {'name': 'Example', 'domain': 'example.com'},
+                'extensions': {'links': [{'version': '1'}], 'disclosures': [{'version': '1'}]},
+                'agent': {'protocols': [{'type': 'poppy', 'endpoint': 'https://example.com/conversations'}]},
+            },
+        )
+
+    async def safe(url): pass
+    async def handler(request):
+        seen_ext.append(request.headers.get('poppy-extensions'))
+        return httpx.Response(201, json=_page(events=[
+            {'id': 'e1', 'type': 'message', 'created_at': '2026-01-01T00:00:00Z', 'message': {
+                'id': 'm1', 'role': 'company', 'author': {'type': 'agent'}, 'text': 'Policy info.',
+                'extensions': {
+                    'links': {'items': [
+                        {'url': 'https://example.com/returns#policy', 'title': 'Returns'},
+                        {'url': 'https://example.com:99999/bad-port', 'title': 'BadPort'},
+                        {'url': 'javascript:alert(1)', 'title': 'Bad'},
+                        {'url': 'http://insecure.example/x', 'title': 'HTTP'},
+                    ]},
+                    'disclosures': {'items': [{'text': 'Contains nuts.'}, {'text': ''}]},
+                },
+            }},
+            {'id': 'e2', 'type': 'message', 'created_at': '2026-01-01T00:00:01Z', 'message': {
+                'id': 'm2', 'role': 'user', 'author': {'type': 'human'}, 'text': 'Echo',
+                'extensions': {'links': {'items': [{'url': 'https://example.com/x'}]}},
+            }},
+        ]))
+
+    monkeypatch.setattr(poppy_agent, 'discover_async', discover)
+    monkeypatch.setattr(poppy_agent, '_assert_safe_url', safe)
+    monkeypatch.setattr(poppy_agent, '_safe_client', lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    async def run():
+        async with SignedOutConversation('example.com', client_id='https://agent.example/id', pairwise_user_id='u',
+                                         signer=Signer(key, 'k'), enable_links=True, enable_disclosures=True) as c:
+            page = await c.send('Returns?', wait=0)
+            company_ext = page.events[0]['message']['extensions']
+            assert company_ext == {
+                'links': {'items': [{'url': 'https://example.com/returns#policy', 'title': 'Returns'}]},
+                'disclosures': {'items': [{'text': 'Contains nuts.'}]},
+            }
+            assert 'extensions' not in page.events[1]['message']
+        # When disabled, links/disclosures are not declared and dropped from incoming messages
+        async with SignedOutConversation('example.com', client_id='https://agent.example/id', pairwise_user_id='u',
+                                         signer=Signer(key, 'k')) as c:
+            page = await c.send('Returns?', wait=0)
+            assert 'extensions' not in page.events[0]['message']
+
+    asyncio.run(run())
+    assert seen_ext == ['"links";v="1", "disclosures";v="1"', None]
+
+
+def test_conversation_operator_signer_covers_session_and_auth(monkeypatch):
+    import poppy_agent
+    import poppy_agent.oauth as oauth
+    from poppy_agent.oauth import Tokens
+
+    signed_calls = []
+    sent_headers = []
+
+    def op_sign(method, url, headers, body):
+        signed_calls.append((method, url, 'Authorization' in headers, body))
+        comps = ['"@authority"', '"poppy-session"']
+        if 'Authorization' in headers:
+            comps.append('"authorization"')
+        return {
+            'Signature-Input': f'sig1=({" ".join(comps)});created=1700000000;tag="web-bot-auth"',
+            'Signature': 'sig1=:AAAA:',
+        }
+
+    async def handler(request):
+        sent_headers.append(dict(request.headers))
+        return httpx.Response(201, json=_page())
+
+    async def resource(*_):
+        return 'https://example.com'
+
+    _install_company(monkeypatch, handler)
+    monkeypatch.setattr(oauth, '_resource_for_server', resource)
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    async def run():
+        async with SignedOutConversation('example.com', client_id='https://agent.example/id', pairwise_user_id='user',
+                                         signer=Signer(key, 'k'), operator_signer=op_sign) as c:
+            token = Tokens('tok', 'Bearer', 'ref', frozenset({'orders:read'}), None,
+                           issuer='https://example.com', client_id='https://agent.example/id',
+                           user_id='user', resource='https://example.com')
+            await c.attach_account(token, account_key='acct', required_scopes={'orders:read'}, authorize_account=lambda *_: True)
+            await c.send('Status?', wait=0, message_id='m1')
+        # Bad operator signer missing poppy-session or raising RuntimeError fails cleanly (NOT OutcomeUnknown)
+        def bad_sign(method, url, headers, body):
+            return {'Signature-Input': 'sig1=("@authority");created=1', 'Signature': 'sig1=:AAAA:'}
+        async with SignedOutConversation('example.com', client_id='https://agent.example/id', pairwise_user_id='user',
+                                         signer=Signer(key, 'k'), operator_signer=bad_sign) as c:
+            with pytest.raises(ValueError, match='poppy-session'):
+                await c.send('Status?', wait=0, message_id='m2')
+            assert c.uncertain_message_id is None
+        def throwing_sign(method, url, headers, body):
+            raise RuntimeError('hsm offline')
+        async with SignedOutConversation('example.com', client_id='https://agent.example/id', pairwise_user_id='user',
+                                         signer=Signer(key, 'k'), operator_signer=throwing_sign) as c:
+            with pytest.raises(ValueError, match='Operator signer failed'):
+                await c.send('Status?', wait=0, message_id='m3')
+            assert c.uncertain_message_id is None
+
+    asyncio.run(run())
+    assert len(signed_calls) == 1
+    assert signed_calls[0][0] == 'POST' and 'wait=0' in signed_calls[0][1] and signed_calls[0][2] is True
+    assert '"authorization"' in sent_headers[0]['signature-input']
+    assert sent_headers[0]['signature'] == 'sig1=:AAAA:'

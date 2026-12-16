@@ -697,3 +697,66 @@ def test_extract_auth_challenge_handles_mixed_challenges_unquoted_and_case():
         ('WWW-Authenticate', 'scope="orders:read", resource_metadata="https://example.com/meta"'),
     ])
     assert module._extract_auth_challenge(split_lines) == ('insufficient_scope', 'orders:read', 'https://example.com/meta')
+
+
+@run_async
+async def test_operator_signer_applies_to_all_session_requests_and_enforces_coverage(setup, monkeypatch):
+    seen = []
+    def op_sign(method, url, headers, body):
+        comps = ['"@authority"', '"poppy-session"']
+        if 'Authorization' in headers:
+            comps.append('"authorization"')
+        return {
+            'Signature-Input': f'sig1=({" ".join(comps)});created=1700000000;tag="web-bot-auth"',
+            'Signature': 'sig1=:AAAA:',
+            'Signature-Agent': '"https://agent.example"',
+        }
+    def handler(request):
+        seen.append((request.method, request.url.path, request.headers.get('signature-input'), request.headers.get('signature'), request.headers.get('signature-agent')))
+        if request.url.path == '/tasks':
+            return httpx.Response(200, json={'feedback': {'endpoint': 'https://example.com/feedback'}})
+        if request.url.path == '/page':
+            return httpx.Response(200, headers={'content-type': 'text/html'}, text='<html><body>Hi</body></html>')
+        if request.url.path == '/feedback':
+            return httpx.Response(202)
+        return httpx.Response(200, json={'ok': True})
+    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    async with session(operator_signer=op_sign) as s:
+        await s.task_coverage()
+        await s.request('GET', 'https://example.com/items', authorize_url=lambda _: True)
+        await s.read_page('https://example.com/page', authorize_page=lambda _: True)
+        await s.send_feedback('Find shop', 'Missing search', authorize_report=lambda *_: True)
+    assert [(m, p) for m, p, *_ in seen] == [('GET', '/tasks'), ('GET', '/items'), ('GET', '/page'), ('POST', '/feedback')]
+    assert all('"poppy-session"' in si and sig == 'sig1=:AAAA:' and sa == '"https://agent.example"' for _, _, si, sig, sa in seen)
+
+
+@pytest.mark.parametrize('extra', [
+    {'Signature-Input': 'sig1=("@authority");created=1', 'Signature': 'sig1=:AAAA:'},
+    {'Signature-Input': 'sig1=("@authority");tag="x, sig2=(\\"poppy-session\\")"', 'Signature': 'sig1=:AAAA:, sig2=:BBBB:'},
+    {'Signature-Input': 'sig1=("poppy-session" "authorization");created=1', 'Signature': 'sig2=:AAAA:'},
+    {'Signature-Input': 'sig1=("poppy-session" "authorization"), sig2=("@authority")', 'Signature': 'sig1=:AAAA:'},
+    {'Signature-Input': 'sig1=("poppy-session" "authorization"), sig1=("@authority")', 'Signature': 'sig1=:AAAA:'},
+    {'Signature-Input': 'sig1=("poppy-session";req "authorization");created=1', 'Signature': 'sig1=:AAAA:'},
+    {'Signature-Input': 'sig1=("poppy-session";tr "authorization");created=1', 'Signature': 'sig1=:AAAA:'},
+    {'Signature-Input': 'sig1=("poppy-session" "authorization");created=1', 'Signature': 'sig1=:x:'},
+    {'Signature-Input': 'sig1=("poppy-session" "authorization");created=1', 'Signature': 'sig1=::'},
+    {'Signature-Input': 'sig1=("poppy-session" "authorization");created=1', 'Signature': 'sig1=:AAAA:', 'Authorization': 'Bearer evil'},
+    {'Signature-Input': 'sig1=("poppy-session" "authorization");created=1'},
+])
+def test_operator_signer_rejects_invalid_or_spoofed_headers(extra):
+    headers = {'Poppy-Session': 'jwt', 'Authorization': 'Bearer tok'}
+    with pytest.raises(ValueError):
+        module._sign_operator_request(lambda *_: extra, 'GET', 'https://example.com/x', headers)
+    # Missing authorization coverage when Authorization is present
+    with pytest.raises(ValueError, match='authorization'):
+        module._sign_operator_request(
+            lambda *_: {'Signature-Input': 'sig1=("poppy-session");created=1', 'Signature': 'sig1=:AAAA:'},
+            'GET', 'https://example.com/x', headers,
+        )
+    # Valid ;bs parameter on request header component is accepted
+    ok_headers = dict(headers)
+    module._sign_operator_request(
+        lambda *_: {'Signature-Input': 'sig1=("poppy-session";bs "authorization");created=1', 'Signature': 'sig1=:AAAA:'},
+        'GET', 'https://example.com/x', ok_headers,
+    )
+    assert ok_headers['Signature'] == 'sig1=:AAAA:'

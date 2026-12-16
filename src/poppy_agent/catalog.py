@@ -12,7 +12,7 @@ import re
 import secrets
 import sys
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 import threading
 from typing import Any
 import uuid
@@ -26,7 +26,7 @@ from . import (_assert_safe_url, _authorize_url, _fetch, _is_https_url,
                _rate_limited, _retry_delay, _safe_client, _ucp_profile)
 from ._ask_coverage import check_ask_coverage
 from .conversation import ProtocolError, RetryLater, Signer, _json
-from .session import SignedOutSession, _iter_sse_payloads
+from .session import SignedOutSession, _OperatorSignatureError, _iter_sse_payloads, _sign_operator_request
 
 VERSION = "2026-08-25"
 CAPABILITY = "dev.ucp.shopping.catalog.search"
@@ -204,6 +204,7 @@ async def search_catalog(
     pairwise_user_id: str | Callable[[str], Awaitable[str]],
     signer: Signer,
     authorize_destination: Callable[[str], bool] | None = None,
+    operator_signer: Callable[[str, str, dict[str, str], bytes], Mapping[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Search one business using its advertised 2026-08-25 UCP MCP catalog capability.
 
@@ -222,6 +223,7 @@ async def search_catalog(
         authorize_destination=authorize_destination,
         allow_legacy_openapi=True,
         extensions='"ucp";v="1"',
+        operator_signer=operator_signer,
     ) as session:
         company = session.company
         poppy_version = "0.4" if session.selected_version == "0.4" else "1.0"
@@ -310,6 +312,7 @@ async def search_catalog(
                     validate=lambda value: Draft202012Validator({"$ref": response_ref}, registry=registry).validate(value),
                     retry_session="tasks" not in company.document,
                     require_modern_mcp=_is_listed_mcp_endpoint(url, company),
+                    operator_signer=operator_signer,
                 )
             active = result.get("ucp", {})
             active_caps = active.get("capabilities") if isinstance(active, dict) else None
@@ -338,7 +341,7 @@ async def search_catalog(
 
 async def _mcp_call(client, *, url, poppy_version, delegation, client_id, company, sid, user_id,
                     platform_profile_url, tool, arguments, validate, retry_session=True,
-                    require_modern_mcp=False, operation="Catalog"):
+                    require_modern_mcp=False, operator_signer=None, operation="Catalog"):
     mcp_session = None
     protocol_version = None
 
@@ -361,6 +364,7 @@ async def _mcp_call(client, *, url, poppy_version, delegation, client_id, compan
             headers["Mcp-Session-Id"] = mcp_session
         if message.get("method") != "initialize":
             headers["MCP-Protocol-Version"] = protocol_version
+        _sign_operator_request(operator_signer, "POST", url, headers, body_bytes)
         async with client.stream("POST", url, content=body_bytes, headers=headers, follow_redirects=False, timeout=20) as response:
             if message.get("method") == "initialize" and response.status_code == 200:
                 session_id = response.headers.get("mcp-session-id")
@@ -432,6 +436,7 @@ async def _mcp_call(client, *, url, poppy_version, delegation, client_id, compan
                    "Poppy-Version": poppy_version, "Poppy-Extensions": '"ucp";v="1"',
                    "Poppy-Session": delegation.session(client_id, company.identifier, session_sid, user_id, "DELETE", url),
                    "Accept-Encoding": "identity"}
+        _sign_operator_request(operator_signer, "DELETE", url, headers)
         try:
             async with client.stream("DELETE", url, headers=headers, follow_redirects=False, timeout=20) as response:
                 if response.status_code == 429:
@@ -500,6 +505,8 @@ async def _mcp_call(client, *, url, poppy_version, delegation, client_id, compan
             raise ProtocolError(f"{operation} request failed")
         result = rpc["result"].get("structuredContent")
         validate(result)
+    except _OperatorSignatureError:
+        raise
     except (httpx.HTTPError, ValueError, ValidationError, asyncio.TimeoutError) as exc:
         raise ProtocolError(f"Invalid {operation.lower()} response") from exc
     finally:
