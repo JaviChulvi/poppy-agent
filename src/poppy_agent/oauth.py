@@ -1,11 +1,15 @@
 """Host-controlled OAuth authorization; credentials remain with the host."""
+from __future__ import annotations
+
 import asyncio
+from collections.abc import Callable
 import hashlib
 import ipaddress
 import json
 import re
 import secrets
 import time
+from typing import TYPE_CHECKING, Any, TypeAlias
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import httpx
@@ -14,14 +18,19 @@ from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from . import _assert_safe_url, _authorize_url, _fetch, _is_https_url, _rate_limited, _retry_delay, _safe_client
 from .conversation import _b64, _jwt
 
+if TYPE_CHECKING:
+    from . import DiscoveryResult
+    from .conversation import Signer
+
 _DEVICE_GRANT = 'urn:ietf:params:oauth:grant-type:device_code'
 _ASSERTION = 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer'
 _SCOPE = re.compile(r'^[\x21\x23-\x5b\x5d-\x7e]+$')
+ScopeInput: TypeAlias = list[str] | tuple[str, ...] | set[str] | frozenset[str]
 
 
 class OAuthError(Exception):
     """A sanitized authorization error. The code never contains server text."""
-    def __init__(self, code, *, retry_after=None):
+    def __init__(self, code: str, *, retry_after: int | None = None) -> None:
         super().__init__(code)
         self.code = code
         self.retry_after = retry_after
@@ -66,7 +75,22 @@ async def _resource_for_server(server, company_host, identifier, *, require_issu
 
 class Tokens:
     """Credentials for one user. Persist securely together with the DPoP key."""
-    def __init__(self, access_token, token_type, refresh_token, scopes, dpop_key, expires_in=None, grant_scopes=None, issuer=None, client_id=None, refresh_status="ready", resource=None, user_id=None, offline_access_granted=False):
+    def __init__(
+        self,
+        access_token: str,
+        token_type: str,
+        refresh_token: str | None,
+        scopes: set[str] | frozenset[str],
+        dpop_key: ec.EllipticCurvePrivateKey | None,
+        expires_in: int | None = None,
+        grant_scopes: set[str] | frozenset[str] | None = None,
+        issuer: str | None = None,
+        client_id: str | None = None,
+        refresh_status: str = "ready",
+        resource: str | None = None,
+        user_id: str | None = None,
+        offline_access_granted: bool = False,
+    ) -> None:
         self.access_token, self.token_type, self.refresh_token = access_token, token_type, refresh_token
         self.scopes, self.dpop_key, self.expires_in = scopes, dpop_key, expires_in
         self.grant_scopes = grant_scopes if grant_scopes is not None else scopes
@@ -79,13 +103,13 @@ class Tokens:
         self.refresh_status = refresh_status
         self._refresh_lock = asyncio.Lock()
 
-    def bind_user(self, user_id):
+    def bind_user(self, user_id: str) -> None:
         """Bind credentials to the host-verified pairwise user for this company."""
         if not isinstance(user_id, str) or not user_id or (self.user_id is not None and self.user_id != user_id):
             raise OAuthError('token_user_mismatch')
         self.user_id = user_id
 
-    def dpop(self, method, url, nonce=None):
+    def dpop(self, method: str, url: str, nonce: str | None = None) -> str:
         if self.dpop_key is None:
             raise OAuthError('dpop_unavailable')
         return _proof(self.dpop_key, method, url, nonce, self.access_token)
@@ -106,7 +130,15 @@ def _proof(key, method, url, nonce=None, access_token=None):
 
 class _OAuthClient:
     """Shared issuer, credential and transport handling for one user."""
-    def __init__(self, company, client_id, signer, *, authorize_destination=None, http=None):
+    def __init__(
+        self,
+        company: DiscoveryResult,
+        client_id: str,
+        signer: Signer,
+        *,
+        authorize_destination: Callable[[str], bool] | None = None,
+        http: httpx.AsyncClient | None = None,
+    ) -> None:
         metadata = company.issuer_metadata
         if not isinstance(metadata, dict) or metadata.get('issuer') != company.identifier:
             raise OAuthError('invalid_issuer')
@@ -125,7 +157,7 @@ class _OAuthClient:
         self._nonce = None
         self._lock = asyncio.Lock()
 
-    async def aclose(self):
+    async def aclose(self) -> None:
         if self._owns_http:
             await self.http.aclose()
 
@@ -227,7 +259,13 @@ class _OAuthClient:
         return Tokens(access, kind, refresh, granted, key, expiry, grant_scopes, self.company.identifier, self.client_id,
                       resource=resource, user_id=user_id, offline_access_granted=grant_offline)
 
-    async def refresh(self, tokens, *, scopes=None, resource=None):
+    async def refresh(
+        self,
+        tokens: Tokens,
+        *,
+        scopes: ScopeInput | None = None,
+        resource: str | None = None,
+    ) -> Tokens:
         self._check_tokens(tokens)
         requested = tokens.grant_scopes if scopes is None else self._business_scopes(scopes)
         if not requested <= tokens.grant_scopes:
@@ -258,7 +296,7 @@ class _OAuthClient:
         if not isinstance(tokens, Tokens) or tokens.issuer != self.company.identifier or tokens.client_id != self.client_id:
             raise OAuthError('token_identity_mismatch')
 
-    async def revoke(self, tokens):
+    async def revoke(self, tokens: Tokens) -> None:
         self._check_tokens(tokens)
         async with tokens._refresh_lock:
             if tokens.refresh_status in ('replaced', 'revoked'):
@@ -276,7 +314,7 @@ class _OAuthClient:
 
 class DeviceSignIn(_OAuthClient):
     """One user and one company; host displays the safe verification details."""
-    async def start(self, scopes):
+    async def start(self, scopes: ScopeInput) -> dict[str, Any]:
         async with self._lock:
             if self.company.document.get('auth', {}).get('disabled') is True:
                 raise OAuthError('sign_in_disabled')
@@ -302,11 +340,11 @@ class DeviceSignIn(_OAuthClient):
             return {'organization': self.company.organization['name'], 'domain': self.company.organization['domain'], 'user_code': user, 'verification_uri': uri, 'verification_uri_complete': data.get('verification_uri_complete'), 'expires_in': expires, 'interval': interval}
 
     @property
-    def poll_after(self):
+    def poll_after(self) -> float | None:
         """Seconds until the next permitted poll, accounting for slow_down."""
         return max(0.0, self._next_poll - time.monotonic()) if self._device_code else None
 
-    async def poll(self):
+    async def poll(self) -> Tokens | None:
         async with self._lock:
             if not self._device_code or time.monotonic() >= self._deadline:
                 self._device_code = None
@@ -332,8 +370,18 @@ class DeviceSignIn(_OAuthClient):
 
 class DirectSignIn(_OAuthClient):
     """One pending authorization request, held by the host for one user."""
-    def __init__(self, company, client_id, signer, *, redirect_uri, registered_redirect_uris,
-                 authorize_callback, authorize_destination=None, http=None):
+    def __init__(
+        self,
+        company: DiscoveryResult,
+        client_id: str,
+        signer: Signer,
+        *,
+        redirect_uri: str,
+        registered_redirect_uris: ScopeInput,
+        authorize_callback: Callable[[Any], bool],
+        authorize_destination: Callable[[str], bool] | None = None,
+        http: httpx.AsyncClient | None = None,
+    ) -> None:
         if not callable(authorize_callback):
             raise ValueError('Trusted callback authorization is required')
         if not isinstance(registered_redirect_uris, (list, tuple, set, frozenset)):
@@ -378,9 +426,11 @@ class DirectSignIn(_OAuthClient):
         self.redirect_uri = redirect_uri
         self._redirect_parts = parts
         self._redirect_query = static
-        self._state = None
+        self._state: str | None = None
+        self._verifier: str | None = None
+        self._requested_scopes: frozenset[str] | None = None
 
-    async def start(self, scopes):
+    async def start(self, scopes: ScopeInput) -> dict[str, Any]:
         async with self._lock:
             if self.company.document.get('auth', {}).get('disabled') is True:
                 raise OAuthError('sign_in_disabled')
@@ -426,7 +476,7 @@ class DirectSignIn(_OAuthClient):
             url = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(existing + list(params.items())), ''))
             return {'authorization_url': url, 'expires_in': expires}
 
-    async def finish(self, callback_url, *, provenance):
+    async def finish(self, callback_url: str, *, provenance: Any) -> Tokens:
         async with self._lock:
             if self._state is None:
                 raise OAuthError('authorization_not_pending')

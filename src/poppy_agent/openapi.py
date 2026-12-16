@@ -1,16 +1,24 @@
 """Bounded signed-out GET calls described by a company's advertised OpenAPI document."""
+from __future__ import annotations
+
+from collections.abc import Callable
 import datetime
 import json
 import math
 import re
 import struct
 from fractions import Fraction
+from typing import TYPE_CHECKING, Any
 import httpx
 import jsonschema
 from urllib.parse import quote, urljoin, urlsplit
 
 from . import _authorize_url, _fetch, _safe_client
 from .oauth import Tokens, OAuthError, _resource_for_server
+
+if TYPE_CHECKING:
+    from . import DiscoveryResult
+    from .session import SessionResponse, SignedOutSession
 
 _PRIMITIVE_TYPES = ("string", "integer", "number", "boolean")
 _MAX_PARAM_BYTES = 4096
@@ -341,7 +349,14 @@ def _parameters(document, path, operation, version="1.0"):
 
 class ReadOnlyAPI:
     """A selected advertised description; all operation and response data is untrusted."""
-    def __init__(self, session, document, description_url, *, protocol_version=None):
+    def __init__(
+        self,
+        session: SignedOutSession | None,
+        document: dict[str, Any],
+        description_url: str,
+        *,
+        protocol_version: str | None = None,
+    ) -> None:
         self.session, self.document, self.description_url = session, document, description_url
         company_version = protocol_version or getattr(getattr(session, "company", None), "protocol_version", "1.0")
         self.version = "0.4" if company_version == "0.4" else "1.0"
@@ -361,7 +376,13 @@ class ReadOnlyAPI:
         return url
 
     @classmethod
-    async def load(cls, session, *, api_index=0, authorize_destination=None):
+    async def load(
+        cls,
+        session: SignedOutSession,
+        *,
+        api_index: int = 0,
+        authorize_destination: Callable[[str], bool] | None = None,
+    ) -> ReadOnlyAPI:
         url = cls._description_url(session.company, api_index)
         host = urlsplit(session.company.source_url).hostname
         if urlsplit(url).hostname != host:
@@ -373,7 +394,14 @@ class ReadOnlyAPI:
         return cls(session, document, url)
 
     @classmethod
-    async def inspect(cls, company, *, api_index=0, operation_id=None, authorize_destination=None):
+    async def inspect(
+        cls,
+        company: DiscoveryResult,
+        *,
+        api_index: int = 0,
+        operation_id: str | None = None,
+        authorize_destination: Callable[[str], bool] | None = None,
+    ) -> dict[str, Any]:
         """Inspect a public advertised description, without a Session or operation request."""
         if not isinstance(company.protocol_version, str) or not (company.protocol_version == "0.4" or re.fullmatch(r"1\.(0|[1-9][0-9]*)", company.protocol_version)):
             raise OpenAPIError("OpenAPI inspection requires Poppy 0.4 or 1.x")
@@ -383,7 +411,7 @@ class ReadOnlyAPI:
         async with _safe_client() as client:
             document, _ = await _fetch(client, url, authorize_destination)
         api = cls(None, document, url, protocol_version=company.protocol_version)
-        result = {"anonymous_operations": [], "account_operations": [], "truncated": False}
+        result: dict[str, Any] = {"anonymous_operations": [], "account_operations": [], "truncated": False}
         operations_by_id = api._operations()
 
         count = 0
@@ -470,32 +498,61 @@ class ReadOnlyAPI:
             except OpenAPIError:
                 continue
 
-    def operations(self):
+    def operations(self) -> list[dict[str, Any]]:
         return list(self._iter_operations(account=False))
 
-    def account_operations(self):
+    def account_operations(self) -> list[dict[str, Any]]:
         """List interpretable OAuth GETs, their scope alternatives and runtime support."""
         return list(self._iter_operations(account=True))
 
-    async def get(self, operation_id, parameters=None, *, authorize_destination=None):
+    async def get(
+        self,
+        operation_id: str,
+        parameters: dict[str, Any] | None = None,
+        *,
+        authorize_destination: Callable[[str], bool] | None = None,
+    ) -> SessionResponse:
         return await self._get(operation_id, parameters, authorize_destination=authorize_destination)
 
-    async def signed_in_get(self, operation_id, tokens, parameters=None, *, authorize_account, authorize_destination=None):
+    async def signed_in_get(
+        self,
+        operation_id: str,
+        tokens: Tokens,
+        parameters: dict[str, Any] | None = None,
+        *,
+        authorize_account: Callable[[str], bool],
+        authorize_destination: Callable[[str], bool] | None = None,
+    ) -> SessionResponse:
         """Read one approved OAuth operation using the existing Session and coverage."""
         if authorize_account is None:
             raise OpenAPIError('Account use requires host authorization')
         return await self._get(operation_id, parameters, authorize_destination=authorize_destination,
                                tokens=tokens, authorize_account=authorize_account)
 
-    async def challenge_signed_in_get(self, operation_id, tokens, parameters=None, *, authorize_account, authorize_destination=None):
+    async def challenge_signed_in_get(
+        self,
+        operation_id: str,
+        tokens: Tokens,
+        parameters: dict[str, Any] | None = None,
+        *,
+        authorize_account: Callable[[str, frozenset[str]], bool],
+        authorize_destination: Callable[[str], bool] | None = None,
+    ) -> SessionResponse:
         """Probe a declared Bearer alternative and use a token only after host approval."""
         if not callable(authorize_account):
             raise OpenAPIError('Account use requires host authorization')
         return await self._get(operation_id, parameters, authorize_destination=authorize_destination,
                                tokens=tokens, authorize_account=authorize_account, challenge=True)
 
-    async def resource_for(self, operation_id, *, authorize_destination=None):
+    async def resource_for(
+        self,
+        operation_id: str,
+        *,
+        authorize_destination: Callable[[str], bool] | None = None,
+    ) -> str | None:
         """Return the resource argument needed for a token for an advertised GET."""
+        if self.session is None:
+            raise OpenAPIError('OpenAPI session is required')
         operation = self._operations().get(operation_id)
         if operation is None:
             raise OpenAPIError('Unknown GET operation')
@@ -515,6 +572,8 @@ class ReadOnlyAPI:
             raise OpenAPIError(message) from exc
 
     async def _get(self, operation_id, parameters=None, *, authorize_destination=None, tokens=None, authorize_account=None, challenge=False):
+        if self.session is None:
+            raise OpenAPIError('OpenAPI session is required')
         operation = self._operations().get(operation_id)
         if operation is None:
             raise OpenAPIError("Unknown GET operation")

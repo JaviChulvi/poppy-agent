@@ -1,7 +1,9 @@
 """Signed-out Poppy conversations with host-owned identity and key custody."""
+from __future__ import annotations
 
 import asyncio
 import base64
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 import copy
 import hashlib
 import json
@@ -10,6 +12,7 @@ import re
 import secrets
 import time
 from datetime import datetime, timezone
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
@@ -17,6 +20,12 @@ import httpx
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+
+if TYPE_CHECKING:
+    from .oauth import ScopeInput, Tokens
+
+_OperationKey: TypeAlias = tuple[str, str]
+_SendKind: TypeAlias = tuple[str, str | None, str | None] | tuple[str, str | None, str | None, dict[str, Any]]
 
 _MAX_OPERATION_REVISIONS = 1024
 
@@ -58,12 +67,12 @@ class UnsupportedConversation(ValueError):
 
 class Signer:
     """Create short-lived per-user delegated Session signatures from an identity key."""
-    def __init__(self, key, key_id):
+    def __init__(self, key: ec.EllipticCurvePrivateKey | rsa.RSAPrivateKey, key_id: str) -> None:
         if not isinstance(key_id, str) or not key_id:
             raise ValueError("Identity key ID is required")
         self.key, self.key_id = key, key_id
 
-    def delegate(self, client_id):
+    def delegate(self, client_id: str) -> _Delegation:
         return _Delegation(self.key, self.key_id, client_id)
 
 
@@ -101,28 +110,39 @@ class _ApprovalExpired(ValueError):
 
 class OutcomeUnknown(Exception):
     """A send may have reached the company; retry only with this same message ID."""
-    def __init__(self, message_id):
+    def __init__(self, message_id: str) -> None:
         super().__init__("The message outcome is unknown; retry with the same message_id")
         self.message_id = message_id
 
 
 class CloseOutcomeUnknown(Exception):
     """A close may have reached the company; retry with the same request ID."""
-    def __init__(self, request_id):
+    def __init__(self, request_id: str) -> None:
         super().__init__("The close outcome is unknown; retry with the same request_id")
         self.request_id = request_id
 
 
 class HandoffOutcomeUnknown(Exception):
     """A handoff request may have reached the company; retry the same action and ID."""
-    def __init__(self, action, request_id):
+    def __init__(self, action: str, request_id: str) -> None:
         super().__init__("The handoff outcome is unknown; retry the same action and request_id")
         self.action, self.request_id = action, request_id
 
 
 class ProtocolError(Exception):
-    def __init__(self, message, *, status_code=None, code="protocol_error", extension=None,
-                 required_scope=None, resource_metadata=None, protocol_version=None, conversation_id=None):
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        code: str = "protocol_error",
+        extension: str | None = None,
+        required_scope: str | None = None,
+        resource_metadata: str | None = None,
+        protocol_version: str | None = None,
+        conversation_id: str | None = None,
+        task_coverage: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.code = code
@@ -131,24 +151,37 @@ class ProtocolError(Exception):
         self.resource_metadata = resource_metadata
         self.protocol_version = protocol_version
         self.conversation_id = conversation_id
+        self.task_coverage = task_coverage
 
 
 class RetryLater(ProtocolError):
     """A company rate limit prevents requests until the indicated delay has elapsed."""
-    def __init__(self, remaining):
+    def __init__(self, remaining: float) -> None:
         super().__init__("Company rate limit is active", code="retry_later")
         self.retry_after = math.ceil(remaining) if math.isfinite(remaining) else None
 
 
 class Response:
-    def __init__(self, data):
+    conversation_id: str
+
+    def __init__(self, data: dict[str, Any]) -> None:
         self._data = data
         for key in ("conversation_id", "cursor", "events", "working", "has_more", "closed", "handoff", "responder"):
             if key in data:
                 setattr(self, key, data[key])
 
-    def model_dump(self, **_kwargs):
+    def model_dump(self, **_kwargs: Any) -> dict[str, Any]:
         return dict(self._data)
+
+
+class EventPage(Response):
+    cursor: str | None
+    events: list[dict[str, Any]]
+    working: bool
+    has_more: bool
+    closed: bool
+    handoff: Literal["none", "pending"]
+    responder: Literal["agent", "human"]
 
 
 def _validate_message_data(data):
@@ -204,9 +237,22 @@ def _is_https_link(url):
 
 class SignedOutConversation:
     """One in-memory Session. The host supplies a published identity and pairwise ID."""
-    def __init__(self, domain, *, client_id, pairwise_user_id, signer, tenant_id="poppy-agent",
-                 authorize_destination=None, allow_signed_in_only=False, enable_operations=False,
-                 protocol_index=0, enable_links=False, enable_disclosures=False, operator_signer=None):
+    def __init__(
+        self,
+        domain: str,
+        *,
+        client_id: str,
+        pairwise_user_id: str | Callable[[str], Awaitable[str]],
+        signer: Signer,
+        tenant_id: str = "poppy-agent",
+        authorize_destination: Callable[[str], bool] | None = None,
+        allow_signed_in_only: bool = False,
+        enable_operations: bool = False,
+        protocol_index: int = 0,
+        enable_links: bool = False,
+        enable_disclosures: bool = False,
+        operator_signer: Callable[[str, str, dict[str, str], bytes], Mapping[str, str]] | None = None,
+    ) -> None:
         if isinstance(protocol_index, bool) or not isinstance(protocol_index, int) or protocol_index < 0:
             raise ValueError("protocol_index must be a non-negative integer")
         if operator_signer is not None and not callable(operator_signer):
@@ -217,47 +263,56 @@ class SignedOutConversation:
         self._enable_disclosures = enable_disclosures is True
         self._operator_signer = operator_signer
         self.protocol_index = protocol_index
-        self._account_tokens = self._account_key = self._authorize_account = None
-        self._account_scopes = frozenset()
+        self._account_tokens: Tokens | None = None
+        self._account_key: str | None = None
+        self._authorize_account: Callable[[str, str, dict[str, Any] | None], bool] | None = None
+        self._account_scopes: frozenset[str] = frozenset()
         self.domain, self.client_id = domain, client_id
         self.pairwise_user_id, self.signer = pairwise_user_id, signer
         self.authorize_destination = authorize_destination
         self._lock = asyncio.Lock()
-        self.conversation_id = self.cursor = self.uncertain_message_id = None
-        self.uncertain_close_id = None
-        self.uncertain_handoff = None
-        self.uncertain_send_kind = None
+        self.conversation_id: str | None = None
+        self.cursor: str | None = None
+        self.uncertain_message_id: str | None = None
+        self.uncertain_close_id: str | None = None
+        self.uncertain_handoff: tuple[str, str] | None = None
+        self.uncertain_send_kind: _SendKind | None = None
         self._close_accepted = False
-        self.uncertain_text = self.uncertain_cursor = self.uncertain_wait = None
-        self._uncertain_data_json = self._uncertain_context_json = None
-        self.uncertain_endpoint = None
-        self._uncertain_path = None
-        self._uncertain_identity = None
-        self._seen_events = set()
-        self._pending_events = None
+        self.uncertain_text: str | None = None
+        self.uncertain_cursor: str | None = None
+        self.uncertain_wait: int | None = None
+        self._uncertain_data_json: str | None = None
+        self._uncertain_context_json: str | None = None
+        self.uncertain_endpoint: str | None = None
+        self._uncertain_path: str | None = None
+        self._uncertain_identity: tuple[Any, ...] | None = None
+        self._seen_events: set[str] = set()
+        self._pending_events: tuple[str | None, set[str]] | None = None
         self._checkpoint_complete = False
         self._checkpoint_delivery_gap = False
-        self._checkpoint_delivered_cursor = None
-        self._resume_endpoint = None
-        self._resume_owner = None
-        self._resume_version = None
+        self._checkpoint_delivered_cursor: str | None = None
+        self._resume_endpoint: str | None = None
+        self._resume_owner: tuple[str, str | None, str, str] | None = None
+        self._resume_version: tuple[int, ...] | None = None
         self._resume_attempted = False
-        self._direct_parent = None
+        self._direct_parent: str | None = None
         self._checkpoint_account_required = False
         self._read_only = False
         self._active = False
         self._sid_used = False
-        self._sid_extensions = None
+        self._sid_extensions: str | None = None
         self._retry_after = 0.0
-        self._operation = None
-        self._operation_binding = None
-        self._task_context = self._operation_context = self._approval_context = None
-        self._operation_revisions = {}
-        self._completed_operations = set()
-        self._retired_operations = set()
-        self._submitted_operations = set()
-        self._uncertain_operations = set()
-        self._operation_latest = {}
+        self._operation: dict[str, Any] | None = None
+        self._operation_binding: tuple[Any, ...] | None = None
+        self._task_context: Any = None
+        self._operation_context: Any = None
+        self._approval_context: Any = None
+        self._operation_revisions: dict[_OperationKey, tuple[bytes, bytes]] = {}
+        self._completed_operations: set[_OperationKey] = set()
+        self._retired_operations: set[_OperationKey] = set()
+        self._submitted_operations: set[_OperationKey] = set()
+        self._uncertain_operations: set[_OperationKey] = set()
+        self._operation_latest: dict[str, str] = {}
         self._approval_expiry = None
         self._direct_mode = False
         self._operation_page_ready = False
@@ -265,7 +320,7 @@ class SignedOutConversation:
         self._operation_delivered = False
         self._operation_before_page = None
 
-    async def __aenter__(self):
+    async def __aenter__(self) -> SignedOutConversation:
         # Discovery and transport are shared with the public discovery entry point.
         from . import discover_async, _safe_client
         company = await discover_async(self.domain)
@@ -276,6 +331,8 @@ class SignedOutConversation:
             self._coverage_sid = self._coverage_approved_sid = self._coverage_unavailable_sid = None
             self._coverage_approved_task = self._coverage_approved_data = None
             self._coverage_data = None
+            if not isinstance(company.identifier, str) or not company.identifier:
+                raise ValueError("Company identifier is required")
             self.issuer = company.identifier
             self.version = "1.0"
             self.selected_version = company.protocol_version
@@ -336,12 +393,19 @@ class SignedOutConversation:
         self.endpoint = endpoint
         self.company_host = company_host
 
-    async def __aexit__(self, *_):
+    async def __aexit__(self, *_: Any) -> None:
         self._active = False
         self._account_tokens = None
         await self.http.aclose()
 
-    async def attach_account(self, tokens, *, account_key, required_scopes, authorize_account):
+    async def attach_account(
+        self,
+        tokens: Tokens,
+        *,
+        account_key: str,
+        required_scopes: ScopeInput,
+        authorize_account: Callable[[str, str, dict[str, Any] | None], bool],
+    ) -> None:
         """Attach host-verified account credentials; starts a new Session if declared extensions change."""
         from .oauth import Tokens
         async with self._lock:
@@ -366,7 +430,7 @@ class SignedOutConversation:
             self._account_scopes, self._authorize_account = frozenset(required_scopes), authorize_account
             self._sync_session_extensions()
 
-    async def detach_account(self):
+    async def detach_account(self) -> None:
         """Stop sending the access token; this does not revoke any refresh token."""
         async with self._lock:
             if self._read_only:
@@ -374,7 +438,7 @@ class SignedOutConversation:
             self._account_tokens = self._authorize_account = None
             self._account_scopes = frozenset()
 
-    def acknowledge_events(self):
+    def acknowledge_events(self) -> None:
         """Record that the host delivered the latest event page to its intended recipient."""
         if not self._active or self._lock.locked() or getattr(self, 'output_pending', False):
             raise ValueError("Conversation request is in progress")
@@ -382,11 +446,11 @@ class SignedOutConversation:
             raise ValueError("Event page cursor was changed before delivery")
         self._commit_events(acknowledged=True)
 
-    def export_checkpoint(self):
+    def export_checkpoint(self) -> dict[str, Any]:
         """Export private owner-bound state only after the host has delivered the page."""
         return self._export_checkpoint(allow_accepted_close=False)
 
-    def export_read_checkpoint(self):
+    def export_read_checkpoint(self) -> dict[str, Any]:
         """Export a delivered cursor after close for strict read-only resumption."""
         if not self._close_accepted:
             raise ValueError("Close has not been accepted")
@@ -415,7 +479,7 @@ class SignedOutConversation:
             raise ValueError("Checkpoint is too large")
         return data
 
-    def resume_checkpoint(self, checkpoint):
+    def resume_checkpoint(self, checkpoint: dict[str, Any]) -> None:
         """Restore a trusted host checkpoint in this freshly entered Session without sending requests."""
         keys = {'version', 'domain', 'client_id', 'issuer', 'endpoint', 'user_id', 'account_key', 'conversation_id', 'cursor', 'protocol_version'}
         if (self._lock.locked() or not self._active or not getattr(self, 'sid', None) or self._resume_attempted or self.conversation_id is not None
@@ -456,19 +520,21 @@ class SignedOutConversation:
         if checkpoint['version'] == 2:
             self._read_only = self._close_accepted = True
 
-    def bind_direct_parent(self, checkpoint):
+    def bind_direct_parent(self, checkpoint: dict[str, Any]) -> str:
         """Bind a fresh child to a trusted parent checkpoint without sending a request."""
         if not isinstance(checkpoint, dict) or checkpoint.get('version') != 1:
             raise ValueError("Direct conversation requires an active parent checkpoint")
         self.resume_checkpoint(checkpoint)
         parent = self.conversation_id
+        if parent is None:
+            raise ValueError("Direct conversation requires an active parent checkpoint")
         self.conversation_id = self.cursor = None
         self._checkpoint_complete = False
         self._checkpoint_delivered_cursor = None
         self._direct_parent = parent
         return parent
 
-    async def account_resource(self):
+    async def account_resource(self) -> str | None:
         """Resolve and verify the conversation service's OAuth resource for a host-owned token."""
         from .oauth import _resource_for_server
         async with self._lock:
@@ -486,10 +552,10 @@ class SignedOutConversation:
             raise ProtocolError("Account credentials required", status_code=400, code="account_required")
 
     @property
-    def coverage(self):
+    def coverage(self) -> dict[str, Any] | None:
         return self._coverage_data if self._coverage_sid == self.sid else None
 
-    async def task_coverage(self):
+    async def task_coverage(self) -> dict[str, Any] | None:
         """Fetch task coverage for this conversation's current Session."""
         async with self._lock:
             return await self._load_coverage()
@@ -556,7 +622,7 @@ class SignedOutConversation:
         self._coverage_sid = self.sid
         return self._coverage_data
 
-    def continue_without_task_coverage(self):
+    def continue_without_task_coverage(self) -> None:
         """Explicitly continue after no tasks response, for this Session only."""
         if (not self._active or self._lock.locked()
                 or self._coverage_unavailable_sid != self.sid or self._coverage_sid == self.sid):
@@ -565,7 +631,13 @@ class SignedOutConversation:
         self._coverage_data = None
         self._coverage_unavailable_sid = None
 
-    def approve_task_coverage(self, authorize, *, task=None, data=None):
+    def approve_task_coverage(
+        self,
+        authorize: Callable[[dict[str, Any] | None], bool],
+        *,
+        task: str | None = None,
+        data: dict[str, Any] | None = None,
+    ) -> None:
         """Record a trusted host decision about this Session's exclusions."""
         data_json = _canonical_json(_validate_message_data(data)) if data is not None else None
         if self._coverage_sid != self.sid or not callable(authorize) or authorize(self._coverage_data) is not True:
@@ -843,7 +915,7 @@ class SignedOutConversation:
         data["events"] = accepted
         self._pending_events = (data.get("cursor"), page_ids)
         self._checkpoint_complete = False
-        return Response(data)
+        return EventPage(data)
 
     def _commit_events(self, *, acknowledged=False):
         if self._pending_events is not None:
@@ -879,33 +951,33 @@ class SignedOutConversation:
             self._operation_before_page = None
         self._operation_delivered = False
 
-    def discard_pending_events(self):
+    def discard_pending_events(self) -> None:
         """Discard a page the host could not deliver before restoring its cursor."""
         self._discard_operation_page()
         self._pending_events = None
 
     @property
-    def uncertain_data(self):
+    def uncertain_data(self) -> dict[str, Any] | None:
         return json.loads(self._uncertain_data_json) if self._uncertain_data_json is not None else None
 
     @property
-    def uncertain_context(self):
+    def uncertain_context(self) -> dict[str, Any] | None:
         return json.loads(self._uncertain_context_json) if self._uncertain_context_json is not None else None
 
     @property
-    def enable_operations(self):
+    def enable_operations(self) -> bool:
         return self._enable_operations
 
     @property
-    def enable_links(self):
+    def enable_links(self) -> bool:
         return self._enable_links
 
     @property
-    def enable_disclosures(self):
+    def enable_disclosures(self) -> bool:
         return self._enable_disclosures
 
     @property
-    def operator_signer(self):
+    def operator_signer(self) -> Callable[[str, str, dict[str, str], bytes], Mapping[str, str]] | None:
         return self._operator_signer
 
     def _extension_advertised(self, name, version):
@@ -957,7 +1029,7 @@ class SignedOutConversation:
             message.pop("extensions", None)
 
     @property
-    def extensions(self):
+    def extensions(self) -> str | None:
         parts = []
         if self._operations_supported():
             parts.append('"operations";v="3"')
@@ -1046,7 +1118,7 @@ class SignedOutConversation:
             self._operation['task'] = self._operation_context[1]
             self._operation['coverage'] = copy.deepcopy(self._operation_context[3])
 
-    def pending_operation(self):
+    def pending_operation(self) -> dict[str, Any] | None:
         """Return untrusted terms for host review, detached from the live preview."""
         if not self._active or self._lock.locked() or self.uncertain_message_id or self._operation_binding != self._operation_owner():
             return None
@@ -1071,7 +1143,15 @@ class SignedOutConversation:
                          and self._coverage_approved_task == task
                          and self._coverage_approved_data == data_json)))
 
-    async def approve_operation(self, operation_id, revision, *, authorize, input_type="typed", wait=10):
+    async def approve_operation(
+        self,
+        operation_id: str,
+        revision: str,
+        *,
+        authorize: Callable[[dict[str, Any]], bool],
+        input_type: str = "typed",
+        wait: int = 10,
+    ) -> EventPage:
         """Send a user approval only after the host authenticates and displays the terms."""
         preview = self.pending_operation()
         if (preview is None or (operation_id, revision) != (preview["operation_id"], preview["revision"])
@@ -1084,18 +1164,26 @@ class SignedOutConversation:
         return await self._send("The user approved the operation.", wait=wait, message_id=None,
                                 kind=("agent", None, None, approval), operation_preview=preview)
 
-    async def retry_operation(self):
+    async def retry_operation(self) -> EventPage:
         """Retry the same uncertain signed-out approval message, never a new approval."""
         kind = self.uncertain_send_kind
         if not kind or len(kind) != 4:
             raise ValueError("No uncertain operation approval")
         return await self._send(None, wait=0, message_id=None, kind=kind, retry=True)
 
-    async def send(self, text=None, *, data=None, context=None, wait=10, message_id=None):
+    async def send(
+        self,
+        text: str | None = None,
+        *,
+        data: dict[str, Any] | None = None,
+        context: dict[str, Any] | None = None,
+        wait: int = 10,
+        message_id: str | None = None,
+    ) -> EventPage:
         """Send agent-authored text, structured data, and/or user context."""
         return await self._send(text, data=data, context=context, wait=wait, message_id=message_id, kind=("agent", None, None))
 
-    async def retry_message(self):
+    async def retry_message(self) -> EventPage:
         """Retry the last uncertain signed-out agent message with its original request."""
         return await self._send(None, wait=0, message_id=None, kind=("agent", None, None), retry=True)
 
@@ -1126,7 +1214,7 @@ class SignedOutConversation:
             preview['context'] = json.loads(self._uncertain_context_json)
         return preview
 
-    def retryable_message(self):
+    def retryable_message(self) -> dict[str, Any] | None:
         """Return a detached preview of an eligible uncertain signed-out message, if any."""
         if not self._active or self._lock.locked():
             return None
@@ -1135,11 +1223,19 @@ class SignedOutConversation:
         except (ValueError, ProtocolError, OutcomeUnknown, CloseOutcomeUnknown, HandoffOutcomeUnknown):
             return None
 
-    async def send_user(self, text, *, wait=10, message_id=None):
+    async def send_user(self, text: str, *, wait: int = 10, message_id: str | None = None) -> EventPage:
         """Send the user's own unmodified words; callers must authenticate their source."""
         return await self._send(text, wait=wait, message_id=message_id, kind=("human", None, None))
 
-    async def start_direct(self, parent_conversation_id, *, text=None, user_requested_event_id=None, wait=10, request_id=None):
+    async def start_direct(
+        self,
+        parent_conversation_id: str,
+        *,
+        text: str | None = None,
+        user_requested_event_id: str | None = None,
+        wait: int = 10,
+        request_id: str | None = None,
+    ) -> EventPage:
         """Start a linked conversation, using only the user's own text when provided."""
         if not isinstance(parent_conversation_id, str) or not _ID.fullmatch(parent_conversation_id):
             raise ValueError("Invalid parent conversation ID")
@@ -1303,11 +1399,11 @@ class SignedOutConversation:
                 self._pending_events = (self.cursor, self._pending_events[1])
             return response
 
-    async def request_handoff(self, *, request_id=None):
+    async def request_handoff(self, *, request_id: str | None = None) -> Response:
         """Ask the company for a person; acceptance is not confirmation they joined."""
         return await self._handoff("request", request_id)
 
-    async def cancel_handoff(self, *, request_id=None):
+    async def cancel_handoff(self, *, request_id: str | None = None) -> Response:
         """Ask to withdraw a handoff; read state to learn whether it took effect."""
         return await self._handoff("cancel", request_id)
 
@@ -1345,7 +1441,7 @@ class SignedOutConversation:
             self.uncertain_handoff = None
             return response
 
-    async def close(self, *, request_id=None):
+    async def close(self, *, request_id: str | None = None) -> Response:
         """Request remote closure. Read until working is false first if needed."""
         async with self._lock:
             if self._read_only:
@@ -1381,7 +1477,7 @@ class SignedOutConversation:
             self._close_accepted = True
             return response
 
-    async def read_events(self, *, wait=10, allow_cursor_replay=True):
+    async def read_events(self, *, wait: int = 10, allow_cursor_replay: bool = True) -> EventPage:
         async with self._lock:
             if self._read_only and allow_cursor_replay:
                 raise ValueError("Read-only checkpoint requires a strict cursor read")
@@ -1390,7 +1486,7 @@ class SignedOutConversation:
                 raise ValueError("wait must be between 0 and 10 seconds")
             if self.conversation_id is None:
                 raise ValueError("Start the conversation before reading events")
-            params = {"wait": wait}
+            params: dict[str, Any] = {"wait": wait}
             if self.cursor:
                 params["cursor"] = self.cursor
             recovered = False
@@ -1408,7 +1504,7 @@ class SignedOutConversation:
                 self._pending_events = (self.cursor, self._pending_events[1])
             return page
 
-    async def read_pages(self, *, max_reads=20, wait=10):
+    async def read_pages(self, *, max_reads: int = 20, wait: int = 10) -> AsyncIterator[EventPage]:
         """Yield pages until the company has caught up, using strict cursor reads.
 
         Deliver each yielded page and call acknowledge_events before advancing.

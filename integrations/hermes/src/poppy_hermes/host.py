@@ -202,13 +202,120 @@ def _operation_ready(conversation):
                 'uncertain_message_id', 'uncertain_handoff', 'uncertain_close_id')))
 
 
-class Host:
+class _LoopHost:
+    """Own one background asyncio event loop with clean idempotent shutdown."""
+    def __init__(self):
+        self.loop = asyncio.new_event_loop()
+        self._close_lock = threading.Lock()
+        self._closing = False
+        self._futures = set()
+        started = threading.Event()
+        self.loop.call_soon(started.set)
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+        started.wait()
+
+    def _serve(self):
+        asyncio.set_event_loop(self.loop)
+        try:
+            self.loop.run_forever()
+        finally:
+            with self._close_lock:
+                self._closing = True
+                unresolved = [future for future in self._futures if not future.done()]
+            for future in unresolved:
+                future.cancel()
+            pending = [task for task in asyncio.all_tasks(self.loop) if not task.done()]
+            for task in pending:
+                task.cancel()
+            if pending or unresolved:
+                try:
+                    self.loop.run_until_complete(asyncio.wait(pending, timeout=0.05) if pending else asyncio.sleep(0))
+                except Exception:
+                    pass
+            try:
+                self.loop.run_until_complete(self.loop.shutdown_asyncgens())
+            except Exception:
+                pass
+            try:
+                self.loop.run_until_complete(self.loop.shutdown_default_executor())
+            except Exception:
+                pass
+            asyncio.set_event_loop(None)
+            with self._close_lock:
+                self.loop.close()
+
+    async def _close_sessions(self):
+        return None
+
+    def _run(self, coro):
+        with self._close_lock:
+            if self._closing or self.loop.is_closed():
+                coro.close()
+                raise RuntimeError('Host is closed')
+            try:
+                future = asyncio.run_coroutine_threadsafe(coro, self.loop)
+            except Exception:
+                coro.close()
+                raise
+            self._futures.add(future)
+        try:
+            return future.result()
+        finally:
+            with self._close_lock:
+                self._futures.discard(future)
+
+    def close(self, *, timeout=5.0):
+        with self._close_lock:
+            if self.loop.is_closed():
+                self._closing = True
+                return
+            already_closing = self._closing
+            self._closing = True
+            if not already_closing and self.loop.is_running():
+                def start_shutdown():
+                    async def drain():
+                        deadline = (time.monotonic() + timeout) if timeout is not None else None
+                        current = asyncio.current_task()
+                        tasks = [task for task in asyncio.all_tasks(self.loop) if task is not current]
+                        for task in tasks:
+                            task.cancel()
+                        if tasks:
+                            remaining = max(0.0, deadline - time.monotonic()) if deadline is not None else None
+                            _, pending = await asyncio.wait(tasks, timeout=remaining)
+                            for task in pending:
+                                task.cancel()
+                            if pending:
+                                await asyncio.wait(pending, timeout=0.05)
+                        close_task = self.loop.create_task(self._close_sessions())
+                        remaining = max(0.0, deadline - time.monotonic()) if deadline is not None else None
+                        _, pending_close = await asyncio.wait({close_task}, timeout=remaining)
+                        for task in pending_close:
+                            task.cancel()
+                        if pending_close:
+                            await asyncio.wait(pending_close, timeout=0.05)
+                        await asyncio.sleep(0)
+                        self.loop.stop()
+                    self.loop.create_task(drain())
+                try:
+                    self.loop.call_soon_threadsafe(start_shutdown)
+                except RuntimeError:
+                    pass
+        if self.thread.is_alive() and self.thread is not threading.current_thread():
+            self.thread.join(timeout=timeout)
+        if self.thread is not threading.current_thread() and not already_closing:
+            with self._close_lock:
+                if not self.loop.is_closed():
+                    for future in list(self._futures):
+                        if not future.done():
+                            future.cancel()
+
+
+class Host(_LoopHost):
     """Own live sessions on one loop; opaque handles expire when Hermes restarts."""
     def __init__(self, *, authorize_coverage=None):
+        super().__init__()
         self.authorize_coverage = authorize_coverage
-        self.loop = asyncio.new_event_loop()
-        self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
-        self.thread.start()
         self.sessions = {}
         self.session_locks = {}
         self.starting = set()
@@ -217,17 +324,29 @@ class Host:
         self.ask_tasks = set()
         self.ask_busy = set()
 
+    async def _close_sessions(self):
+        sessions = list(self.sessions.values())
+        self.sessions.clear()
+        self.session_locks.clear()
+        self.ask_sessions.clear()
+        for conversation in sessions:
+            if hasattr(conversation, '__aexit__'):
+                try:
+                    await conversation.__aexit__(None, None, None)
+                except Exception:
+                    pass
+
     def call(self, action, **params):
-        return asyncio.run_coroutine_threadsafe(self._call(action, **params), self.loop).result()
+        return self._run(self._call(action, **params))
 
     def catalog(self, domain, query):
-        return asyncio.run_coroutine_threadsafe(self._catalog(domain, query), self.loop).result()
+        return self._run(self._catalog(domain, query))
 
     def ask(self, domain, question, *, followup, origin):
-        return asyncio.run_coroutine_threadsafe(self._ask(domain, question, followup=followup, origin=origin), self.loop).result()
+        return self._run(self._ask(domain, question, followup=followup, origin=origin))
 
     def review(self, session, code, *, origin):
-        return asyncio.run_coroutine_threadsafe(self._review(session, code, origin), self.loop).result()
+        return self._run(self._review(session, code, origin))
 
     async def _review(self, session, code, origin):
         if (os.environ.get('POPPY_LOCAL_COVERAGE_REVIEW') != '1' or not identity_configured()
@@ -271,7 +390,7 @@ class Host:
                 del self.session_locks[session]
 
     def operation_review(self, session, code, *, origin):
-        return asyncio.run_coroutine_threadsafe(self._operation_review(session, code, origin), self.loop).result()
+        return self._run(self._operation_review(session, code, origin))
 
     async def _operation_review(self, session, code, origin):
         if not identity_configured() or origin is None or not isinstance(session, str):
