@@ -25,9 +25,25 @@ def _bound_tools(domain, endpoint):
 
 
 class MCPHost(APIHost):
+    async def _close_sessions(self):
+        entries = list(self.sessions.values())
+        self.sessions.clear()
+        for current, client in entries:
+            if hasattr(client, 'release_local'):
+                try:
+                    await client.release_local()
+                except Exception:
+                    pass
+            if hasattr(current, '__aexit__'):
+                try:
+                    await current.__aexit__(None, None, None)
+                except Exception:
+                    pass
+
     async def _call(self, action, *, domain=None, session=None, api_index=0, cursor=None, name=None, arguments=None, task=None):
         async with self.lock:
             current = None
+            unregistered = None
             try:
                 if action == 'prepare':
                     if not isinstance(domain, str) or not isinstance(task, str) or not task.strip() or len(task) > 1000 or not isinstance(api_index, int) or isinstance(api_index, bool) or not 0 <= api_index < 20 or len(self.sessions) >= 32:
@@ -37,6 +53,7 @@ class MCPHost(APIHost):
                     client_id, signer, pairwise, authorize = _identity(domain, destinations_env='POPPY_API_DESTINATIONS')
                     current = SignedOutSession(domain, client_id=client_id, pairwise_user_id=pairwise, signer=signer, authorize_destination=authorize)
                     await current.__aenter__()
+                    unregistered = current
                     try:
                         coverage = await current.task_coverage()
                         state = 'available' if coverage is not None else 'not_advertised'
@@ -64,6 +81,7 @@ class MCPHost(APIHost):
                     if len(json.dumps(payload, ensure_ascii=True)) > 30000:
                         raise ValueError('Task coverage too large')
                     self.sessions[handle] = (current, client)
+                    unregistered = None
                     return payload
                 if session not in self.sessions:
                     return {'success': False, 'error': 'unknown_session'}
@@ -104,16 +122,17 @@ class MCPHost(APIHost):
                     return {'success': False, 'error': 'response_too_large'}
                 return payload
             except Exception as exc:
-                if action == 'prepare' and current is not None:
-                    try:
-                        await current.__aexit__(None, None, None)
-                    except Exception:
-                        pass
                 if isinstance(exc, RetryLater):
                     return {'success': False, 'error': 'retry_later', 'retry_after': exc.retry_after}
                 if isinstance(exc, ProtocolError):
                     return {'success': False, 'error': exc.code, 'status_code': exc.status_code}
                 return {'success': False, 'error': 'mcp_request_failed'}
+            finally:
+                if unregistered is not None:
+                    try:
+                        await unregistered.__aexit__(None, None, None)
+                    except Exception:
+                        pass
 
 
 _host = None

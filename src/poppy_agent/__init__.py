@@ -24,7 +24,7 @@ import httpx
 class DiscoveryError(Exception):
     """A safe error from discovery; ``code`` is suitable for programmatic use."""
 
-    def __init__(self, code: str, message: str, *, status_code: int | None = None, retry_after: int | None = None, rate_limit_url: str | None = None):
+    def __init__(self, code: str, message: str, *, status_code: int | None = None, retry_after: int | None = None, rate_limit_url: str | None = None) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
@@ -138,6 +138,40 @@ async def _authorize_url(url, authorize_url):
             raise DiscoveryError("url_not_authorized", "URL was not authorized")
 
 
+def _parse_json_object(body: bytes | bytearray) -> dict[str, Any]:
+    def unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate key")
+            result[key] = value
+        return result
+    try:
+        data = json.loads(body, object_pairs_hook=unique_pairs, parse_constant=lambda value: (_ for _ in ()).throw(ValueError(value)))
+    except RecursionError as exc:
+        raise ValueError("JSON nesting too deep") from exc
+    if not isinstance(data, dict):
+        raise ValueError("JSON root must be an object")
+    return data
+
+
+def _interleave_addresses(addresses: list[str]) -> list[str]:
+    if len(addresses) <= 2:
+        return addresses
+    v6 = [addr for addr in addresses if ":" in addr]
+    v4 = [addr for addr in addresses if ":" not in addr]
+    if not v6 or not v4:
+        return addresses
+    first, second = (v6, v4) if ":" in addresses[0] else (v4, v6)
+    ordered: list[str] = []
+    for i in range(max(len(first), len(second))):
+        if i < len(first):
+            ordered.append(first[i])
+        if i < len(second):
+            ordered.append(second[i])
+    return ordered
+
+
 class _PublicBackend(httpcore.AsyncNetworkBackend):
     def __init__(self):
         self.backend = httpcore.AnyIOBackend()
@@ -145,7 +179,7 @@ class _PublicBackend(httpcore.AsyncNetworkBackend):
     async def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
         deadline = time.monotonic() + timeout if timeout is not None else None
         try:
-            addresses = await asyncio.wait_for(_resolve_addresses(host), timeout=timeout)
+            addresses = _interleave_addresses(await asyncio.wait_for(_resolve_addresses(host), timeout=timeout))
         except asyncio.TimeoutError as exc:
             raise httpcore.ConnectTimeout() from exc
         pending = set()
@@ -364,18 +398,9 @@ async def _fetch_response(client, url, *, redirects, optional):
                 if len(body) > 1024 * 1024:
                     raise DiscoveryError("response_too_large", "Metadata response is too large")
         try:
-            def unique_pairs(pairs):
-                result = {}
-                for key, value in pairs:
-                    if key in result:
-                        raise ValueError("duplicate key")
-                    result[key] = value
-                return result
-            document = json.loads(body, object_pairs_hook=unique_pairs, parse_constant=lambda value: (_ for _ in ()).throw(ValueError(value)))
+            document = _parse_json_object(body)
         except (ValueError, UnicodeDecodeError) as exc:
             raise DiscoveryError("invalid_document", "Metadata is not valid JSON") from exc
-        if not isinstance(document, dict):
-            raise DiscoveryError("invalid_document", "Metadata must be a JSON object")
         return document, None
     except httpx.HTTPError as exc:
         raise DiscoveryError("network_error", "Metadata request failed") from exc

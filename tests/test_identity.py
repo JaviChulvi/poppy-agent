@@ -76,7 +76,7 @@ def test_identity_rejects_unbound_challenge(tmp_path):
     assert client.status()['pending'] == 'enroll'
 
 
-@pytest.mark.parametrize('url', ['http://example.com', 'https://example.com/../path', 'https://user@example.com', 'https://example.com?x=1'])
+@pytest.mark.parametrize('url', ['http://example.com', 'https://example.com/../path', 'https://user@example.com', 'https://example.com?x=1', 'https://example.com/a b', 'https://example.com/\n'])
 def test_rejects_invalid_provider(url, tmp_path):
     with pytest.raises(ValueError):
         HostedIdentityClient(url, tmp_path / 'state')
@@ -98,3 +98,123 @@ def test_expired_uncompleted_challenge_can_be_retried(tmp_path):
         with pytest.raises(IdentityError, match='provider_error_410'):
             client.enroll()
     assert calls.count('/prefix/identity/challenges') == 2
+
+
+@pytest.mark.parametrize('response_factory', [
+    lambda: httpx.Response(200, content=b'{"pad":"' + b'a' * (1024 * 1024) + b'"}'),
+    lambda: httpx.Response(200, content=__import__('gzip').compress(b'{"challenge_id":"1"}'), headers={'content-encoding': 'gzip'}),
+    lambda: httpx.Response(200, content=b'{"challenge_id":"1","challenge_id":"2"}'),
+    lambda: httpx.Response(200, content=b'{"challenge_id":NaN}'),
+    lambda: httpx.Response(200, content=b'{"a":' + b'[' * 50000 + b']' * 50000 + b'}'),
+])
+def test_identity_rejects_oversized_compressed_and_malformed_json_responses(tmp_path, response_factory):
+    seen_headers = []
+    def handler(request):
+        seen_headers.append(request.headers.get('accept-encoding'))
+        return response_factory()
+    client = HostedIdentityClient('https://identity.example', tmp_path / 'state', http=httpx.Client(transport=httpx.MockTransport(handler)))
+    with pytest.raises(IdentityError, match='provider_request_failed'):
+        client.enroll()
+    assert seen_headers == ['identity']
+
+
+def test_identity_rejects_compressed_stream_before_consuming_body(tmp_path):
+    consumed = False
+
+    class TrackingStream(httpx.SyncByteStream):
+        def __iter__(self):
+            nonlocal consumed
+            consumed = True
+            yield __import__('gzip').compress(b'{"challenge_id":"1"}')
+
+    def handler(request):
+        return httpx.Response(200, headers={'content-encoding': 'gzip'}, stream=TrackingStream())
+
+    client = HostedIdentityClient('https://identity.example', tmp_path / 'state', http=httpx.Client(transport=httpx.MockTransport(handler)))
+    with pytest.raises(IdentityError, match='provider_request_failed'):
+        client.enroll()
+    assert consumed is False
+
+
+def test_identity_public_post_deadline_bounds_slow_dns(tmp_path, monkeypatch):
+    import socket
+    import threading
+    import time
+
+    dns_started = threading.Event()
+    release_dns = threading.Event()
+    http_called = False
+
+    def slow_getaddrinfo(host, port, *args, **kwargs):
+        dns_started.set()
+        release_dns.wait(timeout=3.0)
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('93.184.216.34', 443))]
+
+    def unexpected_client():
+        nonlocal http_called
+        http_called = True
+        raise AssertionError('should not connect after timeout')
+
+    monkeypatch.setattr(socket, 'getaddrinfo', slow_getaddrinfo)
+    monkeypatch.setattr('poppy_agent.identity._POST_TIMEOUT', 0.2)
+    monkeypatch.setattr('poppy_agent.identity._safe_client', unexpected_client)
+
+    client = HostedIdentityClient('https://identity.example', tmp_path / 'state')
+    started = time.monotonic()
+    try:
+        with pytest.raises(IdentityError, match='provider_request_failed'):
+            client.enroll()
+        elapsed = time.monotonic() - started
+        assert dns_started.is_set()
+        assert elapsed < 0.8
+    finally:
+        release_dns.set()
+    time.sleep(0.05)
+    assert http_called is False
+
+
+def test_identity_default_transport_blocks_private_hosts_and_works_in_running_loop(tmp_path, monkeypatch):
+    import asyncio
+    from poppy_agent import DiscoveryError
+
+    # Private/loopback literal IP is blocked before any network connection.
+    private_client = HostedIdentityClient('https://127.0.0.1', tmp_path / 'private')
+    with pytest.raises(IdentityError, match='provider_request_failed'):
+        private_client.enroll()
+
+    # Private DNS resolution is blocked via _assert_safe_url.
+    async def block_private(url):
+        raise DiscoveryError('unsafe_address', 'blocked')
+    monkeypatch.setattr('poppy_agent.identity._assert_safe_url', block_private)
+    dns_client = HostedIdentityClient('https://private.example', tmp_path / 'dns')
+    with pytest.raises(IdentityError, match='provider_request_failed'):
+        dns_client.enroll()
+
+    # Public default transport uses _safe_client and works both synchronously and inside a running loop.
+    seen = []
+    async def allow_public(url):
+        seen.append(('checked', url))
+    def make_client():
+        def handler(request):
+            seen.append(('post', str(request.url), request.headers.get('accept-encoding')))
+            return httpx.Response(410)
+        return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr('poppy_agent.identity._assert_safe_url', allow_public)
+    monkeypatch.setattr('poppy_agent.identity._safe_client', make_client)
+
+    sync_client = HostedIdentityClient('https://identity.example', tmp_path / 'sync')
+    with pytest.raises(IdentityError, match='provider_error_410'):
+        sync_client.enroll()
+
+    async def inside_loop():
+        loop_client = HostedIdentityClient('https://identity.example', tmp_path / 'async')
+        with pytest.raises(IdentityError, match='provider_error_410'):
+            loop_client.enroll()
+    asyncio.run(inside_loop())
+
+    assert seen == [
+        ('checked', 'https://identity.example/identity/challenges'),
+        ('post', 'https://identity.example/identity/challenges', 'identity'),
+        ('checked', 'https://identity.example/identity/challenges'),
+        ('post', 'https://identity.example/identity/challenges', 'identity'),
+    ]

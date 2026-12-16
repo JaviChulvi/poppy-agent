@@ -1,4 +1,7 @@
 """Optional hosted public identity with locally owned P-256 keys."""
+from __future__ import annotations
+
+import asyncio
 import base64
 import hashlib
 import json
@@ -7,15 +10,21 @@ import re
 import secrets
 import stat
 import tempfile
+import threading
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, utils
 
+from . import DiscoveryError, _assert_safe_url, _parse_json_object, _safe_client
 from .conversation import Signer
+
+_MAX_RESPONSE_BYTES = 1024 * 1024
+_POST_TIMEOUT = 15.0
 
 
 def _b64(data):
@@ -38,8 +47,10 @@ def _key(pem):
     return key
 
 
-def _origin(value):
+def _origin(value: Any) -> str:
     try:
+        if not isinstance(value, str) or any(ord(c) < 0x21 or ord(c) >= 0x7f for c in value):
+            raise ValueError
         p = urlsplit(value)
         if p.scheme != 'https' or not p.hostname or p.username is not None or p.password is not None or p.port not in (None, 443) or p.query or p.fragment or any(part in ('.', '..') for part in p.path.split('/')) or '%' in p.path or '//' in p.path:
             raise ValueError
@@ -48,13 +59,82 @@ def _origin(value):
         raise ValueError('Provider must be an HTTPS origin') from None
 
 
+async def _post_public(url: str, body: dict[str, Any]) -> dict[str, Any]:
+    await _assert_safe_url(url)
+    async with _safe_client() as client:
+        async with client.stream('POST', url, json=body, headers={'Accept-Encoding': 'identity'}, follow_redirects=False, timeout=10) as response:
+            if response.status_code != 200:
+                raise IdentityError('provider_error_' + str(response.status_code))
+            if response.headers.get('content-encoding', 'identity').lower().strip() != 'identity':
+                raise ValueError('compressed response')
+            raw = bytearray()
+            async for chunk in response.aiter_bytes():
+                raw.extend(chunk)
+                if len(raw) > _MAX_RESPONSE_BYTES:
+                    raise ValueError('response too large')
+            return _parse_json_object(raw)
+
+
+def _run_public_post(url: str, body: dict[str, Any], *, timeout: float) -> dict[str, Any]:
+    done = threading.Event()
+    state_lock = threading.Lock()
+    outcome: list[tuple[bool, Any]] = []
+    loop_holder: list[asyncio.AbstractEventLoop] = []
+    task_holder: list[asyncio.Task[dict[str, Any]]] = []
+    timed_out = False
+
+    def worker() -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        try:
+            async def runner() -> dict[str, Any]:
+                task = asyncio.create_task(_post_public(url, body))
+                with state_lock:
+                    loop_holder.append(loop)
+                    task_holder.append(task)
+                    if timed_out:
+                        task.cancel()
+                return await task
+            result = loop.run_until_complete(runner())
+            outcome.append((True, result))
+        except BaseException as exc:
+            outcome.append((False, exc))
+        finally:
+            try:
+                loop.run_until_complete(loop.shutdown_asyncgens())
+            except Exception:
+                pass
+            try:
+                loop.run_until_complete(loop.shutdown_default_executor())
+            except Exception:
+                pass
+            asyncio.set_event_loop(None)
+            loop.close()
+            done.set()
+
+    threading.Thread(target=worker, daemon=True).start()
+    if not done.wait(timeout):
+        with state_lock:
+            timed_out = True
+            if loop_holder and task_holder and not loop_holder[0].is_closed():
+                try:
+                    loop_holder[0].call_soon_threadsafe(task_holder[0].cancel)
+                except RuntimeError:
+                    pass
+        raise asyncio.TimeoutError
+    ok, value = outcome[0]
+    if not ok:
+        raise value
+    return value
+
+
 class IdentityError(Exception):
     """A sanitized provider or local identity error."""
 
 
 class HostedIdentityClient:
     """Manage one identity in a private local state file. Never share the file."""
-    def __init__(self, provider, state_path, *, http=None):
+    def __init__(self, provider: str | None, state_path: str | os.PathLike[str], *, http: httpx.Client | None = None) -> None:
         self.provider = _origin(provider) if provider is not None else None
         self.path = Path(state_path)
         self.http = http
@@ -111,30 +191,37 @@ class HostedIdentityClient:
             if os.path.exists(name):
                 os.unlink(name)
 
-    def _post(self, path, body):
+    def _post(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
+        if self.provider is None:
+            raise IdentityError('identity_not_found')
+        url = self.provider + path
         try:
             if self.http is None:
-                with httpx.Client(timeout=10, follow_redirects=False, trust_env=False) as client:
-                    response = client.post(self.provider + path, json=body)
-            else:
-                response = self.http.post(self.provider + path, json=body, follow_redirects=False)
-            if response.status_code != 200:
-                raise IdentityError('provider_error_' + str(response.status_code))
-            data = response.json()
-            if not isinstance(data, dict):
-                raise ValueError
-            return data
-        except (httpx.HTTPError, ValueError):
+                return _run_public_post(url, body, timeout=_POST_TIMEOUT)
+            with self.http.stream('POST', url, json=body, headers={'Accept-Encoding': 'identity'}, follow_redirects=False) as response:
+                if response.status_code != 200:
+                    raise IdentityError('provider_error_' + str(response.status_code))
+                if response.headers.get('content-encoding', 'identity').lower().strip() != 'identity':
+                    raise ValueError('compressed response')
+                raw = bytearray()
+                for chunk in response.iter_bytes():
+                    raw.extend(chunk)
+                    if len(raw) > _MAX_RESPONSE_BYTES:
+                        raise ValueError('response too large')
+                return _parse_json_object(raw)
+        except IdentityError:
+            raise
+        except (httpx.HTTPError, DiscoveryError, asyncio.TimeoutError, UnicodeDecodeError, ValueError):
             raise IdentityError('provider_request_failed') from None
 
-    def status(self):
+    def status(self) -> dict[str, Any]:
         if not self.path.exists():
             raise IdentityError('identity_not_found')
         with self._locked():
             state = self._load()
             return {key: state.get(key) for key in ('provider', 'identity_id', 'client_id', 'jwks_uri', 'ask_url', 'user_id', 'status')} | {'pending': state.get('pending', {}).get('action')}
 
-    def signer(self):
+    def signer(self) -> Signer:
         with self._locked():
             state = self._load()
             if state.get('status') != 'active' or state.get('pending'):
@@ -143,13 +230,13 @@ class HostedIdentityClient:
             canonical = json.dumps(_jwk(key), sort_keys=True, separators=(',', ':')).encode()
             return Signer(key, _b64(hashlib.sha256(canonical).digest()))
 
-    def enroll(self, *, invitation=None, ask=False):
+    def enroll(self, *, invitation: str | None = None, ask: bool = False) -> dict[str, Any]:
         return self._operate('enroll', invitation=invitation, ask=ask)
 
-    def rotate(self):
+    def rotate(self) -> dict[str, Any]:
         return self._operate('rotate')
 
-    def retire(self):
+    def retire(self) -> dict[str, Any]:
         return self._operate('retire')
 
     def _operate(self, action, *, invitation=None, ask=False):

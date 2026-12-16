@@ -9,7 +9,7 @@ from poppy_agent.openapi import OpenAPIError, ReadOnlyAPI
 from poppy_agent import DiscoveryError
 from poppy_agent.conversation import ProtocolError, RetryLater
 from poppy_agent.session import SignedOutSession
-from .host import _identity, identity_configured, identity_error
+from .host import _LoopHost, _identity, identity_configured, identity_error
 
 
 def _bounded(value, *, items=4, chars=600, depth=0):
@@ -24,19 +24,30 @@ def _bounded(value, *, items=4, chars=600, depth=0):
     return value
 
 
-class APIHost:
+class APIHost(_LoopHost):
     def __init__(self):
-        self.loop = asyncio.new_event_loop()
-        threading.Thread(target=self.loop.run_forever, daemon=True).start()
+        super().__init__()
         self.sessions = {}
         self.lock = asyncio.Lock()
 
     def call(self, action, **params):
-        return asyncio.run_coroutine_threadsafe(self._call(action, **params), self.loop).result()
+        return self._run(self._call(action, **params))
+
+    async def _close_sessions(self):
+        entries = list(self.sessions.values())
+        self.sessions.clear()
+        for entry in entries:
+            current = entry[0]
+            if hasattr(current, '__aexit__'):
+                try:
+                    await current.__aexit__(None, None, None)
+                except Exception:
+                    pass
 
     async def _call(self, action, *, domain=None, session=None, operation_id=None, parameters=None, api_index=0, skill_name=None, url=None):
         async with self.lock:
             current = None
+            unregistered = None
             try:
                 if action == "inspect":
                     if (not isinstance(domain, str) or not domain or isinstance(api_index, bool)
@@ -87,6 +98,7 @@ class APIHost:
                             current = None
                             return {'success': False, 'error': 'unsupported_protocol', 'message': 'Session preparation supports Poppy 1.x only.'}
                         raise
+                    unregistered = current
                     try:
                         coverage = await current.task_coverage()
                         coverage_state = "available" if coverage is not None else "not_advertised"
@@ -99,10 +111,10 @@ class APIHost:
                     if api is not None:
                         payload["operations"] = api.operations()
                     if len(json.dumps(payload, ensure_ascii=True)) > 30000:
-                        await current.__aexit__(None, None, None)
                         return {"success": False, "error": "catalog_too_large"}
                     handle = secrets.token_urlsafe(24)
                     self.sessions[handle] = (current, api, authorize)
+                    unregistered = None
                     payload["session"] = handle
                     return payload
                 if session not in self.sessions:
@@ -187,11 +199,6 @@ class APIHost:
                         return {"success": False, "error": "response_too_large", "message": "Use an advertised pagination parameter if available."}
                 return payload
             except Exception as exc:
-                if action in ("prepare", "prepare_skills", "prepare_page") and current is not None:
-                    try:
-                        await current.__aexit__(None, None, None)
-                    except Exception:
-                        pass
                 if isinstance(exc, OpenAPIError):
                     return {"success": False, "error": "unsupported_api_operation", "message": str(exc)}
                 if isinstance(exc, RetryLater):
@@ -216,6 +223,12 @@ class APIHost:
                         return {"success": False, "error": "coverage_required", "message": "Prepare a new session and review its task coverage before retrying."}
                     return {"success": False, "error": "protocol_error", "status_code": exc.status_code}
                 return {"success": False, "error": "api_request_failed"}
+            finally:
+                if unregistered is not None:
+                    try:
+                        await unregistered.__aexit__(None, None, None)
+                    except Exception:
+                        pass
 
 
 _host = None

@@ -1,16 +1,30 @@
 """Bounded MCP tools over Poppy Sessions."""
+from __future__ import annotations
+
 import asyncio
+from collections.abc import Callable
 import json
 import re
 import secrets
+from typing import TYPE_CHECKING, Any
 
 from .conversation import ProtocolError
 from ._mcp_headers import argument_headers, encode_value, header_paths
 
+if TYPE_CHECKING:
+    from .oauth import ScopeInput, Tokens
+    from .session import SignedOutSession
+
 
 class MCPClient:
     """A single advertised MCP endpoint; the host explicitly authorizes every tool call."""
-    def __init__(self, session, endpoint, *, authorize_tool):
+    def __init__(
+        self,
+        session: SignedOutSession,
+        endpoint: str,
+        *,
+        authorize_tool: Callable[[str, str, dict[str, Any]], bool],
+    ) -> None:
         apis = session.company.document.get('apis', [])
         if not any(isinstance(a, dict) and a.get('type') == 'mcp' and a.get('url') == endpoint for a in apis):
             raise ValueError('MCP endpoint is not advertised')
@@ -18,15 +32,16 @@ class MCPClient:
             raise ValueError('Tool authorization callback is required')
         self.session, self.endpoint, self.authorize_tool = session, endpoint, authorize_tool
         self.sid = session.sid
-        self.version = self.mcp_session = None
+        self.version: str | None = None
+        self.mcp_session: str | None = None
         self._ready = False
-        self.tools = {}
+        self.tools: dict[str, Any] = {}
         self._lock = asyncio.Lock()
-        self._account = None
-        self._dpop_nonce = None
-        self._verified_resource = None
+        self._account: tuple[Tokens, frozenset[str], Callable[[str, str, frozenset[str]], bool], tuple[Any, ...]] | None = None
+        self._dpop_nonce: str | None = None
+        self._verified_resource: tuple[str, str | None] | None = None
 
-    async def account_resource(self):
+    async def account_resource(self) -> str:
         """Resolve the exact advertised MCP resource, requiring issuer agreement."""
         from .oauth import _resource_for_server, _url
         import httpx
@@ -50,7 +65,13 @@ class MCPClient:
         self._verified_resource = identity
         return resource
 
-    async def attach_account(self, tokens, *, required_scopes, authorize_account):
+    async def attach_account(
+        self,
+        tokens: Tokens,
+        *,
+        required_scopes: ScopeInput,
+        authorize_account: Callable[[str, str, frozenset[str]], bool],
+    ) -> None:
         """Bind host-verified credentials to this client and explicitly approved scopes."""
         from .oauth import Tokens, _scopes
         async with self._lock:
@@ -76,7 +97,7 @@ class MCPClient:
                 tokens.issuer, tokens.client_id, tokens.user_id, tokens.resource, tokens.refresh_status, frozenset(tokens.grant_scopes), self.endpoint,
                 self.session.company.identifier, self.session.client_id, self.session.user_id, self.session.sid)
 
-    async def detach_account(self):
+    async def detach_account(self) -> None:
         async with self._lock:
             if self.version is not None:
                 raise ValueError('Close or release the MCP session before detaching the account')
@@ -193,7 +214,7 @@ class MCPClient:
         if session_id is not None:
             self.version, self.mcp_session = '2025-11-25', session_id
 
-    async def connect(self):
+    async def connect(self) -> dict[str, Any]:
         """Negotiate MCP 2026-07-28 or a supported 2025 handshake version."""
         async with self._lock:
             if self.version is not None:
@@ -242,19 +263,19 @@ class MCPClient:
         self.version = self.mcp_session = None
         self.tools.clear()
 
-    async def close(self):
+    async def close(self) -> None:
         """Ask the server to terminate its MCP transport session, if it created one."""
         async with self._lock:
             await self._close_locked()
 
-    async def release_local(self):
+    async def release_local(self) -> None:
         """Forget local MCP state without requesting remote session termination."""
         async with self._lock:
             self._ready = False
             self.version = self.mcp_session = None
             self.tools.clear()
 
-    async def list_tools(self, *, cursor=None):
+    async def list_tools(self, *, cursor: str | None = None) -> dict[str, Any]:
         """Return one bounded page; caller uses nextCursor to request another."""
         async with self._lock:
             if not self._ready:
@@ -289,7 +310,7 @@ class MCPClient:
             tools = [tool for tool in tools if tool['name'] not in invalid_names]
             return {'tools': tools, 'next_cursor': next_cursor, 'rejected_count': original_count - len(tools)}
 
-    async def call_tool(self, name, arguments):
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         """Call only a previously listed tool when the trusted host approves this call."""
         if not isinstance(arguments, dict):
             raise ValueError('Listed MCP tool and object arguments required')

@@ -1,4 +1,6 @@
 """Signed-out sessions for explicitly authorized requests and feedback."""
+from __future__ import annotations
+
 import asyncio
 import base64
 import copy
@@ -8,8 +10,9 @@ import posixpath
 import re
 import secrets
 import time
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urljoin, urlsplit
 
 import httpx
@@ -17,6 +20,9 @@ from cryptography.hazmat.primitives.asymmetric import ec
 
 from . import FeedbackNotSent, FeedbackOutcomeUnknown, _AddressLookupFailed, _assert_safe_url, _authorize_url, _is_https_url, _rate_limited, _retry_delay, _safe_client, discover_async
 from .conversation import ProtocolError, RetryLater, _json
+
+if TYPE_CHECKING:
+    from .conversation import Signer
 
 
 _SSE_LINE_END = re.compile(rb'[\r\n]')
@@ -366,7 +372,7 @@ def _validate_alternative(alternative, apis):
     alternative['references'] = valid
     return alternative
 
-def normalize_page_url(url):
+def normalize_page_url(url: str) -> str:
     """Accept only unambiguous HTTPS page paths, before URL normalization."""
     if not isinstance(url, str) or not url or len(url) > 4096 or not url.isascii():
         raise ValueError('Invalid website URL')
@@ -436,7 +442,18 @@ def _page_excluded(url, company, client_id, skill_index):
 class SignedOutSession:
     """A host-owned signed-out session for authorized reads and explicit feedback."""
 
-    def __init__(self, domain, *, client_id, pairwise_user_id, signer, authorize_destination=None, allow_legacy_openapi=False, extensions=None, operator_signer=None):
+    def __init__(
+        self,
+        domain: str,
+        *,
+        client_id: str,
+        pairwise_user_id: str | Callable[[str], Awaitable[str]],
+        signer: Signer,
+        authorize_destination: Callable[[str], bool] | None = None,
+        allow_legacy_openapi: bool = False,
+        extensions: str | None = None,
+        operator_signer: Callable[[str, str, dict[str, str], bytes], Mapping[str, str]] | None = None,
+    ) -> None:
         if operator_signer is not None and not callable(operator_signer):
             raise ValueError('operator_signer must be callable')
         self._extension_pairs = _parse_poppy_extensions(extensions) if extensions is not None else ()
@@ -449,11 +466,11 @@ class SignedOutSession:
         self._lock = asyncio.Lock()
 
     @property
-    def extensions(self):
+    def extensions(self) -> str | None:
         return self._extensions
 
     @property
-    def operator_signer(self):
+    def operator_signer(self) -> Callable[[str, str, dict[str, str], bytes], Mapping[str, str]] | None:
         return self._operator_signer
 
     def _check_advertised_extensions(self, company):
@@ -467,7 +484,7 @@ class SignedOutSession:
             if not isinstance(entries, list) or not any(isinstance(item, dict) and item.get('version') == version for item in entries):
                 raise ValueError('Declared extension is not advertised by the company')
 
-    async def __aenter__(self):
+    async def __aenter__(self) -> SignedOutSession:
         self.company = await discover_async(self.domain)
         if not self.company.protocol_version.startswith('1.'):
             if self.company.protocol_version != '0.4' or self.allow_legacy_openapi is not True:
@@ -480,6 +497,8 @@ class SignedOutSession:
             if self.authorize_destination is None:
                 raise ValueError('Company discovery redirected to a different domain')
             await _authorize_url(self.company.source_url, self.authorize_destination)
+        if not isinstance(self.company.identifier, str) or not self.company.identifier:
+            raise ValueError('Company identifier is required')
         self.user_id = await self.pairwise_user_id(self.company.identifier) if callable(self.pairwise_user_id) else self.pairwise_user_id
         if not isinstance(self.user_id, str) or not self.user_id:
             raise ValueError('Pairwise user ID is required')
@@ -489,23 +508,30 @@ class SignedOutSession:
         self._skill_index = None
         self._skill_generation = 0
         self._feedback_coverage = None
-        self._feedback_reports = {}
+        self._feedback_reports: dict[str, Any] = {}
         self.selected_version = self.company.protocol_version
         self.delegation = self.signer.delegate(self.client_id)
         self.http = _safe_client()
         return self
 
-    async def __aexit__(self, *_):
+    async def __aexit__(self, *_: Any) -> None:
         self._skill_index = None
         self._feedback_coverage = None
         self._skill_generation += 1
         await self.http.aclose()
 
-    async def request(self, method, url, *, params=None, authorize_url=None):
+    async def request(
+        self,
+        method: str,
+        url: str,
+        *,
+        params: Mapping[str, Any] | None = None,
+        authorize_url: Callable[[str], bool] | None = None,
+    ) -> SessionResponse:
         """Send an explicitly approved GET, without following redirects or sending access tokens."""
         return await self._request(method, url, params=params, authorize_url=authorize_url, coverage=False)
 
-    async def read_page(self, url, *, authorize_page):
+    async def read_page(self, url: str, *, authorize_page: Callable[[str], bool]) -> dict[str, Any]:
         """Read an explicitly approved public website page, returning untrusted text."""
         if self.selected_version == '0.4':
             raise ValueError('Website pages require Poppy 1.x')
@@ -514,9 +540,10 @@ class SignedOutSession:
         if not callable(authorize_page):
             raise ValueError('Page authorization callback is required')
         url = normalize_page_url(url)
-        if urlsplit(url).hostname.lower().rstrip('.') != self.company_host:
+        if (urlsplit(url).hostname or '').lower().rstrip('.') != self.company_host:
             raise ValueError('Initial page must be on the company domain')
         expected_sid = None
+        request_sid: str | None = None
         for attempt in range(2):
             try:
                 async with self._lock:
@@ -614,6 +641,7 @@ class SignedOutSession:
                         hold = ProtocolError('Session changed; check task coverage again', code='coverage_required')
                         hold.task_coverage = copy.deepcopy(coverage)
                         raise hold from exc
+        raise ProtocolError('Page request failed', code='page_request_failed')
 
     async def _request(self, method, url, *, params=None, authorize_url=None, coverage=False, recover=True, mcp_body=None, mcp_headers=None, mcp_cleanup=False, mcp_on_headers=None, tokens=None, capture_challenge=False, validate_binding=None, account_preflight=None, dpop_nonce=None, on_dpop_nonce=None, legacy_openapi=False):
         if self.selected_version == '0.4' and (method != 'GET' or not (coverage or legacy_openapi) or tokens is not None or mcp_body is not None or mcp_headers is not None or mcp_cleanup):
@@ -805,14 +833,14 @@ class SignedOutSession:
         self.company, self.company_host = company, host
         self.selected_version = company.protocol_version
 
-    def continue_without_task_coverage(self):
+    def continue_without_task_coverage(self) -> None:
         """Explicitly continue after no tasks response, for this Session only."""
         if self._coverage_unavailable_sid != self.sid or self._coverage_sid == self.sid:
             raise ValueError('Task coverage was not unavailable for this session')
         self._coverage_sid = self.sid
         self._coverage_unavailable_sid = None
 
-    async def task_coverage(self):
+    async def task_coverage(self) -> dict[str, Any] | None:
         """Fetch untrusted coverage for this session only; None means not advertised."""
         return await self._task_coverage()
 
@@ -869,7 +897,13 @@ class SignedOutSession:
             self._feedback_coverage = (self.sid, copy.deepcopy(data))
         return data
 
-    async def send_feedback(self, task, description, *, authorize_report):
+    async def send_feedback(
+        self,
+        task: str,
+        description: str,
+        *,
+        authorize_report: Callable[[str, str, str, dict[str, Any]], bool],
+    ) -> dict[str, Any] | None:
         """Submit one host-reviewed unmet-task report; never retry an uncertain outcome."""
         if self.selected_version == '0.4':
             raise ValueError('Feedback requires Poppy 1.x')
@@ -1023,7 +1057,7 @@ class SignedOutSession:
                     raise FeedbackOutcomeUnknown('Feedback outcome is unknown; do not resend automatically') from exc
                 raise
 
-    async def read_skill(self, name):
+    async def read_skill(self, name: str) -> str:
         """Fetch one current skill-md as verified, untrusted UTF-8 text; never execute it."""
         if self.selected_version == '0.4':
             raise ValueError('Skills require Poppy 1.x')

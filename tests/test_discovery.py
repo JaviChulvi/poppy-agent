@@ -835,3 +835,44 @@ def test_discovery_future_major_preserves_shared_identity_and_selected_validatio
     with pytest.raises(DiscoveryError) as error:
         discover("example.com")
     assert error.value.code == expected_code
+
+
+def test_interleave_addresses_happy_eyeballs_order():
+    from poppy_agent import _interleave_addresses
+    assert _interleave_addresses(["2001:db8::1", "2001:db8::2", "2001:db8::3", "93.184.216.34", "93.184.216.35"]) == [
+        "2001:db8::1", "93.184.216.34", "2001:db8::2", "93.184.216.35", "2001:db8::3"
+    ]
+    assert _interleave_addresses(["93.184.216.34", "93.184.216.35", "2001:db8::1"]) == [
+        "93.184.216.34", "2001:db8::1", "93.184.216.35"
+    ]
+    assert _interleave_addresses(["2001:db8::1", "2001:db8::2"]) == ["2001:db8::1", "2001:db8::2"]
+    assert _interleave_addresses(["93.184.216.34", "93.184.216.35", "93.184.216.36"]) == [
+        "93.184.216.34", "93.184.216.35", "93.184.216.36"
+    ]
+
+
+def test_public_backend_connect_tcp_interleaves_address_families(monkeypatch):
+    import httpcore
+    from poppy_agent import _PublicBackend
+
+    async def run():
+        async def resolve(host):
+            return ["2606:2800:220:1::1", "2606:2800:220:1::2", "93.184.216.34"]
+        monkeypatch.setattr("poppy_agent._resolve_addresses", resolve)
+        attempts = []
+        sentinel = object()
+
+        class FakeBackend:
+            async def connect_tcp(self, address, port, timeout=None, local_address=None, socket_options=None):
+                attempts.append(address)
+                if ":" in address:
+                    raise httpcore.ConnectError("no ipv6 route")
+                return sentinel
+
+        backend = _PublicBackend()
+        backend.backend = FakeBackend()
+        stream = await backend.connect_tcp("example.com", 443, timeout=2.0)
+        assert stream is sentinel
+        assert attempts == ["2606:2800:220:1::1", "93.184.216.34"]
+
+    asyncio.run(run())
