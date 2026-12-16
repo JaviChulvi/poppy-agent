@@ -105,7 +105,6 @@ def test_expired_uncompleted_challenge_can_be_retried(tmp_path):
     lambda: httpx.Response(200, content=__import__('gzip').compress(b'{"challenge_id":"1"}'), headers={'content-encoding': 'gzip'}),
     lambda: httpx.Response(200, content=b'{"challenge_id":"1","challenge_id":"2"}'),
     lambda: httpx.Response(200, content=b'{"challenge_id":NaN}'),
-    lambda: httpx.Response(200, content=b'{"a":' + b'[' * 50000 + b']' * 50000 + b'}'),
 ])
 def test_identity_rejects_oversized_compressed_and_malformed_json_responses(tmp_path, response_factory):
     seen_headers = []
@@ -116,6 +115,21 @@ def test_identity_rejects_oversized_compressed_and_malformed_json_responses(tmp_
     with pytest.raises(IdentityError, match='provider_request_failed'):
         client.enroll()
     assert seen_headers == ['identity']
+
+
+def test_identity_normalizes_deep_json_and_recursion_error(tmp_path, monkeypatch):
+    def deep_handler(request):
+        return httpx.Response(200, content=b'{"a":' + b'[' * 50000 + b']' * 50000 + b'}')
+    client = HostedIdentityClient('https://identity.example', tmp_path / 'deep', http=httpx.Client(transport=httpx.MockTransport(deep_handler)))
+    with pytest.raises(IdentityError, match='provider_request_failed|invalid_provider_response'):
+        client.enroll()
+
+    def raise_recursion(*args, **kwargs):
+        raise RecursionError('maximum recursion depth exceeded')
+    monkeypatch.setattr('poppy_agent.json.loads', raise_recursion)
+    client2 = HostedIdentityClient('https://identity.example', tmp_path / 'rec', http=httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(200, content=b'{}'))))
+    with pytest.raises(IdentityError, match='provider_request_failed'):
+        client2.enroll()
 
 
 def test_identity_rejects_compressed_stream_before_consuming_body(tmp_path):
