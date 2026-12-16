@@ -121,13 +121,16 @@ class HandoffOutcomeUnknown(Exception):
 
 
 class ProtocolError(Exception):
-    def __init__(self, message, *, status_code=None, code="protocol_error", extension=None, required_scope=None, resource_metadata=None):
+    def __init__(self, message, *, status_code=None, code="protocol_error", extension=None,
+                 required_scope=None, resource_metadata=None, protocol_version=None, conversation_id=None):
         super().__init__(message)
         self.status_code = status_code
         self.code = code
         self.extension = extension
         self.required_scope = required_scope
         self.resource_metadata = resource_metadata
+        self.protocol_version = protocol_version
+        self.conversation_id = conversation_id
 
 
 class RetryLater(ProtocolError):
@@ -148,11 +151,72 @@ class Response:
         return dict(self._data)
 
 
+def _validate_message_data(data):
+    if not isinstance(data, dict):
+        raise ValueError("Message data must be a JSON object")
+    try:
+        encoded = json.dumps(data, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Message data must be valid JSON") from exc
+    if len(encoded) > 65536:
+        raise ValueError("Message data is too large")
+    return json.loads(encoded)
+
+
+def _validate_message_context(context):
+    if not isinstance(context, dict):
+        raise ValueError("Message context must be a JSON object")
+    if "locale" in context and context["locale"] is not None:
+        if not isinstance(context["locale"], str) or not re.fullmatch(r"[A-Za-z0-9-]{1,64}", context["locale"]):
+            raise ValueError("Invalid context locale")
+    if "time_zone" in context and context["time_zone"] is not None:
+        if not isinstance(context["time_zone"], str) or not re.fullmatch(r"[A-Za-z0-9_/+.-]{1,128}", context["time_zone"]):
+            raise ValueError("Invalid context time_zone")
+    if "user_available" in context and context["user_available"] is not None:
+        if not isinstance(context["user_available"], bool):
+            raise ValueError("Invalid context user_available")
+    try:
+        encoded = json.dumps(context, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Message context must be valid JSON") from exc
+    if len(encoded) > 16384:
+        raise ValueError("Message context is too large")
+    return json.loads(encoded)
+
+
+def _canonical_json(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+
+
+def _is_https_link(url):
+    if not isinstance(url, str) or not 1 <= len(url) <= 2048 or any(ord(c) < 0x21 or ord(c) == 0x7f for c in url):
+        return False
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port
+        httpx.URL(url)
+    except (httpx.InvalidURL, ValueError):
+        return False
+    return (parsed.scheme.lower() == "https" and bool(parsed.hostname)
+            and parsed.username is None and parsed.password is None
+            and (port is None or 1 <= port <= 65535))
+
+
 class SignedOutConversation:
     """One in-memory Session. The host supplies a published identity and pairwise ID."""
-    def __init__(self, domain, *, client_id, pairwise_user_id, signer, tenant_id="poppy-agent", authorize_destination=None, allow_signed_in_only=False, enable_operations=False):
+    def __init__(self, domain, *, client_id, pairwise_user_id, signer, tenant_id="poppy-agent",
+                 authorize_destination=None, allow_signed_in_only=False, enable_operations=False,
+                 protocol_index=0, enable_links=False, enable_disclosures=False, operator_signer=None):
+        if isinstance(protocol_index, bool) or not isinstance(protocol_index, int) or protocol_index < 0:
+            raise ValueError("protocol_index must be a non-negative integer")
+        if operator_signer is not None and not callable(operator_signer):
+            raise ValueError("operator_signer must be callable")
         self.allow_signed_in_only = allow_signed_in_only is True
         self._enable_operations = enable_operations is True
+        self._enable_links = enable_links is True
+        self._enable_disclosures = enable_disclosures is True
+        self._operator_signer = operator_signer
+        self.protocol_index = protocol_index
         self._account_tokens = self._account_key = self._authorize_account = None
         self._account_scopes = frozenset()
         self.domain, self.client_id = domain, client_id
@@ -165,6 +229,7 @@ class SignedOutConversation:
         self.uncertain_send_kind = None
         self._close_accepted = False
         self.uncertain_text = self.uncertain_cursor = self.uncertain_wait = None
+        self._uncertain_data_json = self._uncertain_context_json = None
         self.uncertain_endpoint = None
         self._uncertain_path = None
         self._uncertain_identity = None
@@ -209,6 +274,7 @@ class SignedOutConversation:
             await self._select_company(company)
             self.company = company
             self._coverage_sid = self._coverage_approved_sid = self._coverage_unavailable_sid = None
+            self._coverage_approved_task = self._coverage_approved_data = None
             self._coverage_data = None
             self.issuer = company.identifier
             self.version = "1.0"
@@ -234,7 +300,20 @@ class SignedOutConversation:
             if self.authorize_destination is None:
                 raise ValueError("Company discovery redirected to a different domain")
             await _authorize_url(company.source_url, self.authorize_destination)
-        protocol = next((p for p in document.get("agent", {}).get("protocols", []) if p.get("type") == "poppy"), None)
+        protocols = [p for p in document.get("agent", {}).get("protocols", []) if isinstance(p, dict) and p.get("type") == "poppy"]
+        if expected_endpoint is not None:
+            protocol = None
+            for candidate in protocols:
+                try:
+                    if isinstance(candidate.get("endpoint"), str) and str(httpx.URL(candidate["endpoint"])) == expected_endpoint:
+                        protocol = candidate
+                        break
+                except (httpx.InvalidURL, ValueError):
+                    continue
+            if protocol is None:
+                raise ValueError("Cannot retry on a different conversation endpoint")
+        else:
+            protocol = protocols[self.protocol_index] if self.protocol_index < len(protocols) else None
         if not protocol or (protocol.get("access") == "signed_in" and not self.allow_signed_in_only):
             raise UnsupportedConversation("Company does not advertise a supported Poppy conversation")
         endpoint = str(httpx.URL(protocol["endpoint"]))
@@ -417,9 +496,11 @@ class SignedOutConversation:
 
     async def _load_coverage(self):
         self._check_resume_owner()
+        from . import _AddressLookupFailed
         from .session import SignedOutSession, _validate_task_coverage
         tasks = self.company.document.get('tasks')
-        self._coverage_approved_sid = None
+        self._coverage_approved_sid = self._coverage_approved_task = self._coverage_approved_data = None
+        self._coverage_unavailable_sid = None
         if tasks is None:
             self._coverage_sid, self._coverage_data = self.sid, None
             return None
@@ -429,15 +510,26 @@ class SignedOutConversation:
         self._mark_sid_used()
         try:
             result = await SignedOutSession._request_locked(self, 'GET', endpoint, lambda url: url == endpoint, False)
+        except _AddressLookupFailed as exc:
+            self._coverage_unavailable_sid = self.sid
+            raise ProtocolError('Task coverage unavailable', code='coverage_unavailable') from exc
         except ProtocolError as exc:
+            if exc.code == 'request_unavailable':
+                self._coverage_unavailable_sid = self.sid
+                raise ProtocolError('Task coverage unavailable', code='coverage_unavailable') from exc
             if (exc.status_code, exc.code) not in ((400, 'session_ended'), (400, 'version_unsupported')):
                 raise
             if exc.code == 'version_unsupported':
                 from . import discover_async
-                company = await discover_async(self.domain)
-                if company.identifier != self.issuer or company.protocol_version == self.selected_version:
-                    raise
-                await self._select_company(company, expected_endpoint=self.uncertain_endpoint if self.uncertain_message_id else self._resume_endpoint)
+                try:
+                    company = await discover_async(self.domain)
+                    if company.identifier != self.issuer or company.protocol_version == self.selected_version:
+                        raise exc
+                    await self._select_company(company, expected_endpoint=self.uncertain_endpoint if self.uncertain_message_id else (self._resume_endpoint or self.endpoint))
+                except Exception as error:
+                    if error is exc:
+                        raise
+                    raise exc from error
                 self.company, self.selected_version = company, company.protocol_version
             self._rotate_sid()
             tasks = self.company.document.get('tasks')
@@ -448,28 +540,52 @@ class SignedOutConversation:
                 raise ProtocolError('Invalid task coverage')
             endpoint = str(httpx.URL(tasks['endpoint']))
             self._mark_sid_used()
-            result = await SignedOutSession._request_locked(self, 'GET', endpoint, lambda url: url == endpoint, False)
+            try:
+                result = await SignedOutSession._request_locked(self, 'GET', endpoint, lambda url: url == endpoint, False)
+            except _AddressLookupFailed as retry_exc:
+                self._coverage_unavailable_sid = self.sid
+                raise ProtocolError('Task coverage unavailable', code='coverage_unavailable') from retry_exc
+            except ProtocolError as retry_exc:
+                if retry_exc.code == 'request_unavailable':
+                    self._coverage_unavailable_sid = self.sid
+                    raise ProtocolError('Task coverage unavailable', code='coverage_unavailable') from retry_exc
+                raise
         if result.status_code != 200 or not isinstance(result.data, dict):
             raise ProtocolError('Task coverage request failed', status_code=result.status_code)
         self._coverage_data = _validate_task_coverage(result.data, self.company)
         self._coverage_sid = self.sid
         return self._coverage_data
 
-    def approve_task_coverage(self, authorize, *, task=None):
+    def continue_without_task_coverage(self):
+        """Explicitly continue after no tasks response, for this Session only."""
+        if (not self._active or self._lock.locked()
+                or self._coverage_unavailable_sid != self.sid or self._coverage_sid == self.sid):
+            raise ValueError('Task coverage was not unavailable for this session')
+        self._coverage_sid = self.sid
+        self._coverage_data = None
+        self._coverage_unavailable_sid = None
+
+    def approve_task_coverage(self, authorize, *, task=None, data=None):
         """Record a trusted host decision about this Session's exclusions."""
+        data_json = _canonical_json(_validate_message_data(data)) if data is not None else None
         if self._coverage_sid != self.sid or not callable(authorize) or authorize(self._coverage_data) is not True:
             raise ValueError('Task coverage was not approved for this session')
         self._coverage_approved_sid = self.sid
         self._coverage_approved_task = task
+        self._coverage_approved_data = data_json
 
-    async def _ensure_coverage(self, task=None):
+    async def _ensure_coverage(self, task=None, *, data_json=None):
         if self._coverage_sid != self.sid:
             await self._load_coverage()
-        if (self._coverage_data and self._coverage_data.get('excluded_tasks')
-                and (self._coverage_approved_sid != self.sid or (task is not None and task != self._coverage_approved_task))):
+        if not (self._coverage_data and self._coverage_data.get('excluded_tasks')):
+            return
+        if self._coverage_approved_sid != self.sid:
+            raise ProtocolError('Task coverage requires host review', status_code=400, code='coverage_required')
+        if (task is not None or data_json is not None) and (
+                task != self._coverage_approved_task or data_json != self._coverage_approved_data):
             raise ProtocolError('Task coverage requires host review', status_code=400, code='coverage_required')
 
-    async def _request(self, method, path, *, params, body=None, pinned_endpoint=None, task=None, recover=True):
+    async def _request(self, method, path, *, params, body=None, pinned_endpoint=None, task=None, task_data_json=None, recover=True):
         self._check_resume_owner()
         self._require_bound_account()
         if pinned_endpoint is not None and self.endpoint != pinned_endpoint:
@@ -484,7 +600,7 @@ class SignedOutConversation:
                 try:
                     company = await discover_async(self.domain)
                     if company.protocol_version != self.selected_version and company.identifier == self.issuer:
-                        expected = pinned_endpoint or (self.uncertain_endpoint if self.uncertain_message_id else self._resume_endpoint)
+                        expected = pinned_endpoint or (self.uncertain_endpoint if self.uncertain_message_id else (self._resume_endpoint or self.endpoint))
                         await self._select_company(company, expected_endpoint=expected)
                     else:
                         raise exc
@@ -498,13 +614,13 @@ class SignedOutConversation:
                 raise
         self._rotate_sid()
         try:
-            await self._ensure_coverage(task)
+            await self._ensure_coverage(task, data_json=task_data_json)
         except RetryLater:
             raise
         except Exception as exc:
             raise ProtocolError("Recheck task coverage for the new session", status_code=400, code="coverage_required") from exc
         if self._operations_supported() and method == "POST" and body and isinstance(body.get("message"), dict) and "operations" not in body["message"].get("extensions", {}):
-            self._task_context = (self.sid, task, copy.deepcopy(self._coverage_data))
+            self._task_context = (self.sid, task, task_data_json, copy.deepcopy(self._coverage_data))
         return await self._request_once(method, path, params=params, body=body)
 
     async def _request_once(self, method, path, *, params, body=None):
@@ -546,16 +662,23 @@ class SignedOutConversation:
                 if isinstance(exc, DiscoveryError) and exc.status_code == 429:
                     raise RetryLater(exc.retry_after if exc.retry_after is not None else math.inf) from None
                 raise ProtocolError("Account request was not authorized", status_code=400, code="account_preflight_failed") from None
+        from .session import _extract_auth_challenge, _sign_operator_request
+        body_bytes = _json(body) if body is not None else b""
+        target_url = str(httpx.URL(url, params=params))
+
         def request_headers(nonce=None):
             result = {"Accept-Encoding": "identity", "Poppy-Version": self.version,
                       "Poppy-Session": self.delegation.session(self.client_id, self.issuer, self.sid, self.user_id,
                                                                method, url, tokens.access_token if tokens else None)}
+            if body is not None:
+                result["Content-Type"] = "application/json"
             if self.extensions:
                 result["Poppy-Extensions"] = self.extensions
             if tokens:
                 result["Authorization"] = tokens.token_type + " " + tokens.access_token
                 if tokens.token_type.lower() == "dpop":
                     result["DPoP"] = tokens.dpop(method, url, nonce)
+            _sign_operator_request(self.operator_signer, method, target_url, result, body_bytes)
             return result
 
         async def fetch(nonce=None):
@@ -564,13 +687,13 @@ class SignedOutConversation:
                     and not self.uncertain_message_id and self._approval_expiry <= datetime.now(timezone.utc)):
                 raise _ApprovalExpired("Approval expired; reconcile the outcome")
             self._mark_sid_used()
-            async with self.http.stream(method, url, params=params, json=body, headers=request_headers(nonce), follow_redirects=False, timeout=20) as response:
+            async with self.http.stream(method, url, params=params, content=body_bytes if body is not None else None, headers=request_headers(nonce), follow_redirects=False, timeout=20) as response:
                 status = response.status_code
                 challenge = response.headers.get("www-authenticate", "")[:2048]
                 if tokens and tokens.token_type.lower() == "dpop" and status == 401 and "use_dpop_nonce" in challenge.lower():
                     requested_nonce = response.headers.get("dpop-nonce", "")
                     if requested_nonce and len(requested_nonce) <= 1024:
-                        return status, b"", challenge, requested_nonce
+                        return status, b"", dict(response.headers), requested_nonce
                 if status == 429:
                     delay = _retry_delay(response.headers.get("retry-after", ""))
                     handoff = method == "POST" and path.endswith(("/handoff", "/handoff/cancel"))
@@ -587,25 +710,20 @@ class SignedOutConversation:
                     content.extend(chunk)
                     if len(content) > 1024 * 1024:
                         raise ProtocolError("Conversation response too large")
-                return status, content, challenge, None
-        status, content, challenge, nonce = await asyncio.wait_for(fetch(), timeout=20)
+                return status, content, dict(response.headers), None
+        status, content, resp_headers, nonce = await asyncio.wait_for(fetch(), timeout=20)
         if nonce is not None:
-            status, content, challenge, nonce = await asyncio.wait_for(fetch(nonce), timeout=20)
+            status, content, resp_headers, nonce = await asyncio.wait_for(fetch(nonce), timeout=20)
             if nonce is not None:
                 raise ProtocolError("DPoP nonce rejected", status_code=401, code="invalid_token")
-        match = re.search(r'\berror\s*=\s*"(invalid_token|insufficient_scope)"', challenge)
-        if (status == 401 and re.search(r'\b(?:Bearer|DPoP)\b', challenge, re.IGNORECASE)) or (status == 403 and match and match.group(1) == "insufficient_scope"):
-            code = match.group(1) if match else "insufficient_scope"
-            auth_exc = ProtocolError("Company requires account authorization", status_code=status, code=code)
-            scopes = re.search(r'\bscope\s*=\s*"([\x21\x23-\x5b\x5d-\x7e ]{1,512})"', challenge)
-            auth_exc.required_scope = scopes.group(1) if scopes else None
-            auth_exc.resource_metadata = None
-            metadata = re.search(r'\bresource_metadata\s*=\s*"([^"\s]{1,1024})"', challenge)
-            if metadata:
-                from . import _is_https_url
-                if _is_https_url(metadata.group(1)):
-                    auth_exc.resource_metadata = metadata.group(1)
-            raise auth_exc
+        preferred = tokens.token_type.lower() if tokens and isinstance(tokens.token_type, str) else None
+        auth_error, required_scope, resource_metadata = _extract_auth_challenge(resp_headers, preferred_scheme=preferred)
+        raw_challenge = resp_headers.get("www-authenticate", "")
+        has_auth_scheme = isinstance(raw_challenge, str) and bool(re.search(r'\b(?:Bearer|DPoP)\b', raw_challenge, re.IGNORECASE))
+        if (status == 401 and has_auth_scheme) or (status == 403 and auth_error == "insufficient_scope"):
+            raise ProtocolError("Company requires account authorization", status_code=status,
+                                code=auth_error or "insufficient_scope",
+                                required_scope=required_scope, resource_metadata=resource_metadata)
         try:
             data = json.loads(content)
         except (ValueError, UnicodeDecodeError) as exc:
@@ -614,7 +732,14 @@ class SignedOutConversation:
             code = data.get("error") if isinstance(data, dict) else None
             if not isinstance(code, str) or not re.fullmatch(r"[a-z0-9_]{1,64}", code):
                 code = "protocol_error"
-            raise ProtocolError("Company rejected conversation request", status_code=status, code=code)
+            ext = data.get("extension") if isinstance(data, dict) and code == "extension_required" else None
+            ext = ext if isinstance(ext, str) and 1 <= len(ext) <= 128 else None
+            proto_ver = data.get("protocol_version") if isinstance(data, dict) and code == "version_mismatch" else None
+            proto_ver = proto_ver if isinstance(proto_ver, str) and 1 <= len(proto_ver) <= 64 else None
+            direct_cid = data.get("conversation_id") if isinstance(data, dict) and code == "direct_conversation_open" else None
+            direct_cid = direct_cid if isinstance(direct_cid, str) and _ID.fullmatch(direct_cid) else None
+            raise ProtocolError("Company rejected conversation request", status_code=status, code=code,
+                                extension=ext, protocol_version=proto_ver, conversation_id=direct_cid)
         expected = 200 if method == "GET" else (202 if path else 201)
         if status != expected:
             raise ProtocolError("Unexpected conversation status")
@@ -668,6 +793,7 @@ class SignedOutConversation:
                     message["role"] = "company"
                 if message["author"]["type"] not in ("agent", "human"):
                     message["author"]["type"] = "agent"
+                self._sanitize_message_extensions(message)
             if event_type == "state" and (not isinstance(event["handoff"], str)
                     or not isinstance(event["responder"], str) or not isinstance(event["closed"], bool)):
                 raise ProtocolError("Invalid state event")
@@ -737,6 +863,7 @@ class SignedOutConversation:
                     key = (kind[3]["operation_id"], kind[3]["revision"])
                     if key in self._completed_operations and key in self._uncertain_operations:
                         self.uncertain_message_id = self.uncertain_text = self.uncertain_cursor = self.uncertain_wait = None
+                        self._uncertain_data_json = self._uncertain_context_json = None
                         self.uncertain_endpoint = self._uncertain_path = self._uncertain_identity = None
                         self.uncertain_send_kind = None
                 self._uncertain_operations.difference_update(self._completed_operations)
@@ -758,18 +885,94 @@ class SignedOutConversation:
         self._pending_events = None
 
     @property
+    def uncertain_data(self):
+        return json.loads(self._uncertain_data_json) if self._uncertain_data_json is not None else None
+
+    @property
+    def uncertain_context(self):
+        return json.loads(self._uncertain_context_json) if self._uncertain_context_json is not None else None
+
+    @property
     def enable_operations(self):
         return self._enable_operations
 
     @property
+    def enable_links(self):
+        return self._enable_links
+
+    @property
+    def enable_disclosures(self):
+        return self._enable_disclosures
+
+    @property
+    def operator_signer(self):
+        return self._operator_signer
+
+    def _extension_advertised(self, name, version):
+        extensions = self.company.document.get("extensions", {})
+        entries = extensions.get(name, []) if isinstance(extensions, dict) else []
+        return isinstance(entries, list) and any(isinstance(item, dict) and item.get("version") == version for item in entries)
+
+    def _links_supported(self):
+        return self._enable_links and self._extension_advertised("links", "1")
+
+    def _disclosures_supported(self):
+        return self._enable_disclosures and self._extension_advertised("disclosures", "1")
+
+    def _sanitize_message_extensions(self, message):
+        extensions = message.get("extensions")
+        if not isinstance(extensions, dict):
+            return
+        is_company = message.get("role") == "company"
+        if "links" in extensions:
+            raw = extensions.get("links")
+            items = raw.get("items") if is_company and self._links_supported() and isinstance(raw, dict) else None
+            if isinstance(items, list):
+                valid = []
+                for item in items:
+                    if isinstance(item, dict) and _is_https_link(item.get("url")):
+                        entry = {"url": item["url"]}
+                        if "title" in item and isinstance(item["title"], str):
+                            entry["title"] = item["title"]
+                        valid.append(entry)
+                if valid:
+                    extensions["links"] = {"items": valid}
+                else:
+                    extensions.pop("links", None)
+            else:
+                extensions.pop("links", None)
+        if "disclosures" in extensions:
+            raw = extensions.get("disclosures")
+            items = raw.get("items") if is_company and self._disclosures_supported() and isinstance(raw, dict) else None
+            if isinstance(items, list):
+                valid = [{"text": item["text"]} for item in items
+                         if isinstance(item, dict) and isinstance(item.get("text"), str) and item["text"]]
+                if valid:
+                    extensions["disclosures"] = {"items": valid}
+                else:
+                    extensions.pop("disclosures", None)
+            else:
+                extensions.pop("disclosures", None)
+        if not extensions:
+            message.pop("extensions", None)
+
+    @property
     def extensions(self):
-        return '"operations";v="3"' if self._operations_supported() else None
+        parts = []
+        if self._operations_supported():
+            parts.append('"operations";v="3"')
+        if self._links_supported():
+            parts.append('"links";v="1"')
+        if self._disclosures_supported():
+            parts.append('"disclosures";v="1"')
+        return ", ".join(parts) if parts else None
 
     def _rotate_sid(self):
         self.sid = secrets.token_urlsafe(24)
         self._sid_used = False
         self._sid_extensions = None
-        self._coverage_sid = self._coverage_approved_sid = None
+        self._coverage_sid = self._coverage_approved_sid = self._coverage_unavailable_sid = None
+        self._coverage_approved_task = self._coverage_approved_data = None
         self._operation = self._operation_binding = None
 
     def _mark_sid_used(self):
@@ -782,11 +985,9 @@ class SignedOutConversation:
             self._rotate_sid()
 
     def _operations_supported(self):
-        extensions = self.company.document.get("extensions", {})
-        entries = extensions.get("operations", []) if isinstance(extensions, dict) else []
         return (self.enable_operations and not self._direct_mode and self._direct_parent is None and not self._read_only
                 and self._account_key is None and self._account_tokens is None
-                and isinstance(entries, list) and any(isinstance(item, dict) and item.get("version") == "3" for item in entries))
+                and self._extension_advertised("operations", "3"))
 
     def _operation_owner(self):
         return (self.endpoint, self.conversation_id, self.client_id, self.issuer, self.user_id,
@@ -841,9 +1042,9 @@ class SignedOutConversation:
         self._operation["company"] = self.company.document["organization"]["name"]
         self._operation_binding = self._operation_owner()
         self._operation_context = self._task_context
-        if self._operation_context and self._operation_context[2] and self._operation_context[2].get('excluded_tasks'):
+        if self._operation_context and self._operation_context[3] and self._operation_context[3].get('excluded_tasks'):
             self._operation['task'] = self._operation_context[1]
-            self._operation['coverage'] = copy.deepcopy(self._operation_context[2])
+            self._operation['coverage'] = copy.deepcopy(self._operation_context[3])
 
     def pending_operation(self):
         """Return untrusted terms for host review, detached from the live preview."""
@@ -862,10 +1063,13 @@ class SignedOutConversation:
     def _operation_coverage_current(self, context):
         if context is None:
             return not (self._coverage_data and self._coverage_data.get('excluded_tasks'))
-        sid, task, coverage = context
+        sid, task, data_json, coverage = context
         return (sid == self.sid and self._coverage_sid == self.sid and coverage == self._coverage_data
                 and (not coverage or not coverage.get('excluded_tasks')
-                     or (task is not None and self._coverage_approved_sid == self.sid and self._coverage_approved_task == task)))
+                     or ((task is not None or data_json is not None)
+                         and self._coverage_approved_sid == self.sid
+                         and self._coverage_approved_task == task
+                         and self._coverage_approved_data == data_json)))
 
     async def approve_operation(self, operation_id, revision, *, authorize, input_type="typed", wait=10):
         """Send a user approval only after the host authenticates and displays the terms."""
@@ -887,9 +1091,9 @@ class SignedOutConversation:
             raise ValueError("No uncertain operation approval")
         return await self._send(None, wait=0, message_id=None, kind=kind, retry=True)
 
-    async def send(self, text, *, wait=10, message_id=None):
-        """Send agent-authored text."""
-        return await self._send(text, wait=wait, message_id=message_id, kind=("agent", None, None))
+    async def send(self, text=None, *, data=None, context=None, wait=10, message_id=None):
+        """Send agent-authored text, structured data, and/or user context."""
+        return await self._send(text, data=data, context=context, wait=wait, message_id=message_id, kind=("agent", None, None))
 
     async def retry_message(self):
         """Retry the last uncertain signed-out agent message with its original request."""
@@ -913,9 +1117,14 @@ class SignedOutConversation:
         if path != self._uncertain_path:
             raise ProtocolError("Cannot retry after conversation path changed", status_code=400, code="retry_identity_changed")
         self._check_resume_owner()
-        return {'id': self.uncertain_message_id, 'text': self.uncertain_text,
-                'destination': self.uncertain_endpoint.rstrip('/') + path if path else self.uncertain_endpoint,
-                'cursor': self.uncertain_cursor, 'wait': self.uncertain_wait}
+        preview = {'id': self.uncertain_message_id, 'text': self.uncertain_text,
+                   'destination': self.uncertain_endpoint.rstrip('/') + path if path else self.uncertain_endpoint,
+                   'cursor': self.uncertain_cursor, 'wait': self.uncertain_wait}
+        if self._uncertain_data_json is not None:
+            preview['data'] = json.loads(self._uncertain_data_json)
+        if self._uncertain_context_json is not None:
+            preview['context'] = json.loads(self._uncertain_context_json)
+        return preview
 
     def retryable_message(self):
         """Return a detached preview of an eligible uncertain signed-out message, if any."""
@@ -941,7 +1150,7 @@ class SignedOutConversation:
         return await self._send(text, wait=wait, message_id=request_id,
                                 kind=("human", parent_conversation_id, user_requested_event_id))
 
-    async def _send(self, text, *, wait, message_id, kind, retry=False, operation_preview=None):
+    async def _send(self, text, *, wait, message_id, kind, data=None, context=None, retry=False, operation_preview=None):
         async with self._lock:
             self._require_bound_account()
             if self._direct_parent is not None and self.conversation_id is None and kind[1] != self._direct_parent:
@@ -955,15 +1164,32 @@ class SignedOutConversation:
             identity = (self.client_id, self.issuer, self.user_id, self._account_key, self._account_tokens is not None)
             if retry:
                 self._retryable_message(operation=len(kind) == 4)
-                text, wait, message_id = self.uncertain_text, self.uncertain_wait, self.uncertain_message_id
+                text = self.uncertain_text
+                data_json = self._uncertain_data_json
+                context_json = self._uncertain_context_json
+                data = json.loads(data_json) if data_json is not None else None
+                context = json.loads(context_json) if context_json is not None else None
+                wait, message_id = self.uncertain_wait, self.uncertain_message_id
+            else:
+                data_json = _canonical_json(_validate_message_data(data)) if data is not None else None
+                context_json = _canonical_json(_validate_message_context(context)) if context is not None else None
+                data = json.loads(data_json) if data_json is not None else None
+                context = json.loads(context_json) if context_json is not None else None
             self._commit_events()
             if not isinstance(wait, int) or isinstance(wait, bool) or not 0 <= wait <= 10:
                 raise ValueError("wait must be between 0 and 10 seconds")
-            if not (text is None and kind[1] and kind[2]) and (not isinstance(text, str) or not text):
+            if text is not None and (not isinstance(text, str) or not text):
+                raise ValueError("Message text must be a non-empty string")
+            has_structured = bool(data) or bool(context)
+            if text is None and not (kind[1] and kind[2]) and not (kind[0] == "agent" and has_structured):
                 raise ValueError("Message text is required")
             if kind[1] and self.conversation_id:
                 raise ValueError("Direct conversation must be started on a new instance")
-            if self.uncertain_message_id and (message_id != self.uncertain_message_id or text != self.uncertain_text or wait != self.uncertain_wait or kind != self.uncertain_send_kind):
+            if self.uncertain_message_id and (
+                message_id != self.uncertain_message_id or text != self.uncertain_text
+                or data_json != self._uncertain_data_json or context_json != self._uncertain_context_json
+                or wait != self.uncertain_wait or kind != self.uncertain_send_kind
+            ):
                 raise OutcomeUnknown(self.uncertain_message_id)
             if self.uncertain_message_id and (self._uncertain_identity != identity or self.endpoint != self.uncertain_endpoint):
                 raise ProtocolError("Cannot retry after conversation identity or endpoint changed", status_code=400, code="retry_identity_changed")
@@ -977,8 +1203,14 @@ class SignedOutConversation:
             request_cursor = self.uncertain_cursor if was_uncertain else self.cursor
             latest_cursor = self.cursor
             body = {"id": message_id}
-            if text is not None:
-                message = {"author": {"type": kind[0]}, "text": text}
+            if text is not None or data is not None or context is not None:
+                message = {"author": {"type": kind[0]}}
+                if text is not None:
+                    message["text"] = text
+                if data is not None:
+                    message["data"] = copy.deepcopy(data)
+                if context is not None:
+                    message["context"] = copy.deepcopy(context)
                 if request_cursor and kind[0] == "agent":
                     message["as_of_cursor"] = request_cursor
                 body["message"] = message
@@ -1005,27 +1237,33 @@ class SignedOutConversation:
             if was_uncertain and path != self._uncertain_path:
                 raise ProtocolError("Cannot retry after conversation path changed", status_code=400, code="retry_identity_changed")
             approval_context = self._approval_context if retry and len(kind) == 4 else self._operation_context
-            await self._ensure_coverage(approval_context[1] if len(kind) == 4 and approval_context else (None if len(kind) == 4 else text))
+            await self._ensure_coverage(
+                approval_context[1] if len(kind) == 4 and approval_context else (None if len(kind) == 4 else text),
+                data_json=approval_context[2] if len(kind) == 4 and approval_context else (None if len(kind) == 4 else data_json),
+            )
             if len(kind) == 4 and not self._operation_coverage_current(approval_context):
                 raise ValueError("Operation task coverage changed")
             previous_task_context = self._task_context
             if len(kind) == 4 and not retry:
                 self._approval_context = approval_context
             elif len(kind) != 4 and self._operations_supported():
-                self._task_context = (self.sid, text, copy.deepcopy(self._coverage_data))
+                self._task_context = (self.sid, text, data_json, copy.deepcopy(self._coverage_data))
             if len(kind) == 4 and not retry and self._operation_binding != self._operation_owner():
                 raise ValueError("Operation session changed")
             try:
                 response = await self._request("POST", path, params=params, body=body,
-                                               pinned_endpoint=self.uncertain_endpoint if was_uncertain else None, task=text, recover=len(kind) != 4)
+                                               pinned_endpoint=self.uncertain_endpoint if was_uncertain else None,
+                                               task=text, task_data_json=data_json, recover=len(kind) != 4)
             except BaseException as exc:
-                if isinstance(exc, (RetryLater, _ApprovalExpired)):
+                from .session import _OperatorSignatureError
+                if isinstance(exc, (RetryLater, _ApprovalExpired, _OperatorSignatureError)):
                     self._task_context = previous_task_context
                     raise
                 if isinstance(exc, ProtocolError) and (exc.status_code, exc.code) in _POST_REJECTIONS:
                     self._task_context = previous_task_context
                     if exc.code in ("conversation_closed", "direct_conversation_open", "request_id_conflict"):
                         self.uncertain_message_id = self.uncertain_text = self.uncertain_cursor = self.uncertain_wait = None
+                        self._uncertain_data_json = self._uncertain_context_json = None
                         self.uncertain_endpoint = None
                         self._uncertain_path = None
                         self._uncertain_identity = None
@@ -1034,6 +1272,7 @@ class SignedOutConversation:
                 if len(kind) == 4:
                     self._uncertain_operations.add((kind[3]["operation_id"], kind[3]["revision"]))
                 self.uncertain_message_id, self.uncertain_text = message_id, text
+                self._uncertain_data_json, self._uncertain_context_json = data_json, context_json
                 self.uncertain_cursor, self.uncertain_wait = request_cursor, wait
                 self.uncertain_endpoint = self.endpoint
                 self._uncertain_path = path
@@ -1043,6 +1282,7 @@ class SignedOutConversation:
                     raise
                 raise OutcomeUnknown(message_id) from exc
             self.uncertain_message_id = self.uncertain_text = self.uncertain_cursor = self.uncertain_wait = None
+            self._uncertain_data_json = self._uncertain_context_json = None
             self.uncertain_endpoint = None
             self._uncertain_path = None
             self._uncertain_identity = None
@@ -1091,7 +1331,8 @@ class SignedOutConversation:
             try:
                 response = await self._request("POST", path, params={}, body={"id": request_id})
             except BaseException as exc:
-                if isinstance(exc, RetryLater):
+                from .session import _OperatorSignatureError
+                if isinstance(exc, (RetryLater, _OperatorSignatureError)):
                     raise
                 if isinstance(exc, ProtocolError) and (exc.status_code, exc.code) in _POST_REJECTIONS:
                     if exc.code in ("conversation_closed", "direct_conversation_open", "request_id_conflict"):
@@ -1125,7 +1366,8 @@ class SignedOutConversation:
                 response = await self._request("POST", "/" + self.conversation_id + "/close",
                                                params={}, body={"id": request_id})
             except BaseException as exc:
-                if isinstance(exc, RetryLater):
+                from .session import _OperatorSignatureError
+                if isinstance(exc, (RetryLater, _OperatorSignatureError)):
                     raise
                 if isinstance(exc, ProtocolError) and (exc.status_code, exc.code) in _POST_REJECTIONS - {
                     (409, "conversation_closed"), (409, "direct_conversation_open")

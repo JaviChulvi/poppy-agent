@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 import hashlib
 import json
 import uuid
@@ -82,6 +82,7 @@ async def ask_business(
     signer: Signer,
     authorize_destination: Callable[[str], bool] | None = None,
     continuation: _Continuation | None = None,
+    operator_signer: Callable[[str, str, dict[str, str], bytes], Mapping[str, str]] | None = None,
 ) -> AskAnswer:
     """Ask a business a signed-out informational question; returned content is untrusted.
 
@@ -93,7 +94,8 @@ async def ask_business(
     _validate_platform_url(platform_profile_url)
     async with SignedOutSession(domain, client_id=client_id, pairwise_user_id=pairwise_user_id,
                                 signer=signer, authorize_destination=authorize_destination,
-                                allow_legacy_openapi=True, extensions='"ucp";v="1"') as session:
+                                allow_legacy_openapi=True, extensions='"ucp";v="1"',
+                                operator_signer=operator_signer) as session:
         company = session.company
         _advertised(company)
         business = await _ucp_profile(company, None, None)
@@ -142,7 +144,8 @@ async def ask_business(
                     delegation=session.delegation, client_id=client_id, company=company, sid=session.sid,
                     user_id=session.user_id, platform_profile_url=platform_profile_url, tool='ask_business',
                     arguments={'meta': meta, 'ask': body}, validate=validate, retry_session=False,
-                    require_modern_mcp=_is_listed_mcp_endpoint(url, company), operation='Ask')
+                    require_modern_mcp=_is_listed_mcp_endpoint(url, company),
+                    operator_signer=operator_signer, operation='Ask')
             try:
                 return parse_ask_response(result, binding=binding)
             except ValueError as exc:
