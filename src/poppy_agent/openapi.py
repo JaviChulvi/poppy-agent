@@ -1,7 +1,9 @@
 """Bounded signed-out GET calls described by a company's advertised OpenAPI document."""
+import datetime
 import json
 import math
 import re
+import struct
 from fractions import Fraction
 import httpx
 import jsonschema
@@ -9,6 +11,27 @@ from urllib.parse import quote, urljoin, urlsplit
 
 from . import _authorize_url, _fetch, _safe_client
 from .oauth import Tokens, OAuthError, _resource_for_server
+
+_PRIMITIVE_TYPES = ("string", "integer", "number", "boolean")
+_MAX_PARAM_BYTES = 4096
+_MAX_OP_PARAM_BYTES = 16384
+_MAX_EXPANDED_PARAM_BYTES = 131072
+_MAX_INT_BITS = 1024
+_UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", re.ASCII)
+_DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", re.ASCII)
+_DATETIME_RE = re.compile(
+    r"([0-9]{4})-([0-9]{2})-([0-9]{2})[Tt]([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.[0-9]{1,9})?(?:[Zz]|([+-])([0-9]{2}):([0-9]{2}))",
+    re.ASCII,
+)
+_SUPPORTED_FORMATS = {
+    ("integer", "int32"),
+    ("integer", "int64"),
+    ("number", "float"),
+    ("number", "double"),
+    ("string", "uuid"),
+    ("string", "date"),
+    ("string", "date-time"),
+}
 
 
 class OpenAPIError(ValueError):
@@ -68,53 +91,251 @@ def _challenge_supported(document, security):
     return session_branch and bearer_branch
 
 
+def _is_openapi_30(document):
+    return document["openapi"].startswith("3.0.")
+
+
 def _validator(document):
-    return jsonschema.Draft4Validator if document["openapi"].startswith("3.0.") else jsonschema.Draft202012Validator
+    return jsonschema.Draft4Validator if _is_openapi_30(document) else jsonschema.Draft202012Validator
+
+
+def _resolve_local_ref(document, value, section, *, is_30):
+    if not isinstance(value, dict) or "$ref" not in value:
+        return dict(value) if isinstance(value, dict) else value
+    prefix = f"#/components/{section}/"
+    seen = set()
+    current = value
+    description = None
+    for _ in range(8):
+        ref = current["$ref"]
+        extra = set(current) - {"$ref"}
+        if not isinstance(ref, str) or not ref.startswith(prefix) or (extra and (is_30 or not extra <= {"description", "summary"})):
+            raise OpenAPIError("Unsupported parameter reference")
+        for key in extra:
+            if not isinstance(current[key], str):
+                raise OpenAPIError("Unsupported parameter reference")
+        if description is None and "description" in current:
+            description = current["description"]
+        raw_key = ref[len(prefix):]
+        if not raw_key or len(raw_key) > 200 or "/" in raw_key or re.search(r"~(?![01])", raw_key) or ref in seen:
+            raise OpenAPIError("Unsupported parameter reference")
+        seen.add(ref)
+        key = raw_key.replace("~1", "/").replace("~0", "~")
+        components = document.get("components")
+        definitions = components.get(section) if isinstance(components, dict) else None
+        target = definitions.get(key) if isinstance(definitions, dict) else None
+        if not isinstance(target, dict):
+            raise OpenAPIError("Unsupported parameter reference")
+        current = target
+        if "$ref" not in current:
+            resolved = dict(current)
+            if description is not None:
+                resolved["description"] = description
+            return resolved
+    raise OpenAPIError("Unsupported parameter reference")
+
+
+def _schema_type(schema, *, is_30):
+    raw_type = schema.get("type")
+    if raw_type in _PRIMITIVE_TYPES:
+        nullable = False
+        if "nullable" in schema:
+            if not is_30 or not isinstance(schema["nullable"], bool):
+                raise OpenAPIError("Unsupported parameter constraint")
+            nullable = schema["nullable"]
+        return raw_type, nullable
+    if not is_30 and isinstance(raw_type, list) and len(raw_type) == 2 and "null" in raw_type:
+        others = [item for item in raw_type if item != "null"]
+        if len(others) == 1 and others[0] in _PRIMITIVE_TYPES:
+            return others[0], True
+    raise OpenAPIError("Unsupported parameter")
+
+
+def _check_format(kind, fmt, value):
+    if kind == "integer" and fmt == "int32":
+        return -(2**31) <= value <= 2**31 - 1
+    if kind == "integer" and fmt == "int64":
+        return -(2**63) <= value <= 2**63 - 1
+    if kind == "number" and fmt in ("float", "double"):
+        try:
+            packed = float(value)
+            if not math.isfinite(packed):
+                return False
+            raw = struct.pack("!f" if fmt == "float" else "!d", packed)
+            if fmt == "float" and packed != 0.0 and struct.unpack("!f", raw)[0] == 0.0:
+                return False
+            return True
+        except OverflowError:
+            return False
+    if kind == "string" and fmt == "uuid":
+        return bool(_UUID_RE.fullmatch(value))
+    if kind == "string" and fmt == "date":
+        if not _DATE_RE.fullmatch(value):
+            return False
+        try:
+            datetime.date.fromisoformat(value)
+            return True
+        except ValueError:
+            return False
+    if kind == "string" and fmt == "date-time":
+        match = _DATETIME_RE.fullmatch(value)
+        if match is None:
+            return False
+        try:
+            datetime.datetime(*(int(match.group(i)) for i in range(1, 7)))
+        except ValueError:
+            return False
+        if match.group(7) is not None and (int(match.group(8)) > 23 or int(match.group(9)) > 59):
+            return False
+        return True
+    return False
+
+
+def _valid_path(path, params):
+    names = {p["name"] for p in params if p["in"] == "path"}
+    plain_path = re.sub(r"\{[A-Za-z0-9_.-]+\}", "x", path)
+    return (not ("{" in plain_path or "}" in plain_path)
+            and set(re.findall(r"\{([^{}]+)\}", path)) == names
+            and not any(part in (".", "..") for part in path.split("/"))
+            and "//" not in path)
+
+
+def _within_size(value, limit):
+    total = 0
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            total += len(item) + 2
+        elif isinstance(item, dict):
+            n = len(item)
+            total += 2 + n + max(0, n - 1)
+            for k, v in item.items():
+                stack.append(k)
+                stack.append(v)
+        elif isinstance(item, list):
+            n = len(item)
+            total += 2 + max(0, n - 1)
+            stack.extend(item)
+        elif isinstance(item, bool):
+            total += 4 if item else 5
+        elif item is None:
+            total += 4
+        elif isinstance(item, int):
+            if item.bit_length() > _MAX_INT_BITS:
+                return False
+            total += max(1, (item.bit_length() * 301) // 1000) + (1 if item < 0 else 0)
+        elif isinstance(item, float):
+            if not math.isfinite(item):
+                return False
+            total += 3
+        else:
+            return False
+        if total > limit:
+            return False
+    return True
+
+
+def _validate_parameter(document, item, *, is_30, allowed):
+    if item.get("in") == "header" and item["name"].lower() == "poppy-version":
+        schema = _resolve_local_ref(document, item.get("schema"), "schemas", is_30=is_30)
+        if (not isinstance(schema, dict) or schema.get("type") != "string"
+                or set(schema) - {"type", "pattern", "enum", "minLength", "maxLength", "description", "default", "example"}):
+            raise OpenAPIError("Unsupported Poppy-Version constraint")
+        if not _within_size(schema, _MAX_PARAM_BYTES) or len(json.dumps(schema, ensure_ascii=True)) > _MAX_PARAM_BYTES:
+            raise OpenAPIError("Parameter definition too large")
+        try:
+            jsonschema.Draft202012Validator.check_schema(schema)
+        except (jsonschema.exceptions.SchemaError, re.error, OverflowError, RecursionError) as exc:
+            raise OpenAPIError("Unsupported Poppy-Version constraint") from exc
+        return ("poppy-version", schema)
+    if item.get("in") not in ("path", "query"):
+        raise OpenAPIError("Unsupported parameter")
+    name = item["name"]
+    schema = _resolve_local_ref(document, item.get("schema"), "schemas", is_30=is_30)
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", name) or not isinstance(schema, dict):
+        raise OpenAPIError("Unsupported parameter")
+    kind, nullable = _schema_type(schema, is_30=is_30)
+    if nullable and item["in"] == "path":
+        raise OpenAPIError("Unsupported parameter")
+    if set(schema) - allowed:
+        raise OpenAPIError("Unsupported parameter constraint")
+    if "format" in schema and (not isinstance(schema["format"], str) or (kind, schema["format"]) not in _SUPPORTED_FORMATS):
+        raise OpenAPIError("Unsupported parameter constraint")
+    resolved_item = dict(item)
+    resolved_item["schema"] = schema
+    if not _within_size(resolved_item, _MAX_PARAM_BYTES):
+        raise OpenAPIError("Parameter definition too large")
+    encoded_size = len(json.dumps(resolved_item, ensure_ascii=True))
+    if encoded_size > _MAX_PARAM_BYTES:
+        raise OpenAPIError("Parameter definition too large")
+    checkable = {k: v for k, v in schema.items() if k != "nullable"} if is_30 else schema
+    try:
+        _validator(document).check_schema(checkable)
+    except jsonschema.exceptions.SchemaError as exc:
+        raise OpenAPIError("Unsupported parameter constraint") from exc
+    mult = schema.get("multipleOf")
+    if (isinstance(mult, float) and not math.isfinite(mult)) or (isinstance(mult, int) and not isinstance(mult, bool) and mult.bit_length() > _MAX_INT_BITS):
+        raise OpenAPIError("Unsupported parameter constraint")
+    if item.get("style", "simple" if item["in"] == "path" else "form") != ("simple" if item["in"] == "path" else "form") or item.get("allowReserved", False):
+        raise OpenAPIError("Unsupported parameter serialization")
+    return ("param", resolved_item, encoded_size)
+
+
+def _parameters_with_size(document, path, operation, version="1.0"):
+    is_30 = _is_openapi_30(document)
+    path_items = path.get("parameters", [])
+    op_items = operation.get("parameters", [])
+    if not isinstance(path_items, list) or not isinstance(op_items, list):
+        raise OpenAPIError("Unsupported parameter")
+    if len(path_items) > 33 or len(op_items) > 33:
+        raise OpenAPIError("Parameters too large")
+    allowed = {"type", "enum", "default", "description", "example", "title", "deprecated",
+               "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf",
+               "minLength", "maxLength", "format"}
+    allowed = allowed | ({"nullable"} if is_30 else {"const", "examples"})
+    merged = {}
+    non_header_count = 0
+    for group in (path_items, op_items):
+        seen_in_group = set()
+        for raw_item in group:
+            item = _resolve_local_ref(document, raw_item, "parameters", is_30=is_30)
+            if not isinstance(item, dict) or not isinstance(item.get("name"), str) or not isinstance(item.get("in"), str):
+                raise OpenAPIError("Unsupported parameter")
+            location = item["in"]
+            key = (location, item["name"].lower() if location == "header" else item["name"])
+            if key in seen_in_group:
+                raise OpenAPIError("Duplicate parameter")
+            seen_in_group.add(key)
+            if key not in merged and location != "header":
+                if non_header_count >= 32:
+                    raise OpenAPIError("Parameters too large")
+                non_header_count += 1
+            merged[key] = _validate_parameter(document, item, is_30=is_30, allowed=allowed)
+    params = []
+    op_bytes = 0
+    for entry in merged.values():
+        if entry[0] == "poppy-version":
+            try:
+                if not jsonschema.Draft202012Validator(entry[1]).is_valid(version):
+                    raise OpenAPIError("Unsupported Poppy-Version constraint")
+            except (re.error, OverflowError, RecursionError) as exc:
+                raise OpenAPIError("Unsupported Poppy-Version constraint") from exc
+            continue
+        _, resolved_item, encoded_size = entry
+        if any(p["name"] == resolved_item["name"] for p in params):
+            raise OpenAPIError("Duplicate parameter")
+        op_bytes += encoded_size
+        if op_bytes > _MAX_OP_PARAM_BYTES:
+            raise OpenAPIError("Parameters too large")
+        params.append(resolved_item)
+    if sum(1 for p in params if p.get("required") or p["in"] == "path") > 30:
+        raise OpenAPIError("Too many required parameters")
+    return params, op_bytes
 
 
 def _parameters(document, path, operation, version="1.0"):
-    params = []
-    for item in path.get("parameters", []) + operation.get("parameters", []):
-        if isinstance(item, dict) and set(item) == {"$ref"} and isinstance(item["$ref"], str):
-            match = re.fullmatch(r"#/components/parameters/([A-Za-z0-9_.-]+)", item["$ref"])
-            components = document.get("components", {})
-            definitions = components.get("parameters", {}) if isinstance(components, dict) else {}
-            item = definitions.get(match.group(1)) if match and isinstance(definitions, dict) else None
-            if not isinstance(item, dict) or item.get("in") != "header" or not isinstance(item.get("name"), str) or item["name"].lower() != "poppy-version":
-                raise OpenAPIError("Unsupported parameter reference")
-        if isinstance(item, dict) and item.get("in") == "header" and isinstance(item.get("name"), str) and item["name"].lower() == "poppy-version":
-            schema = item.get("schema")
-            if (not isinstance(schema, dict) or schema.get("type") != "string"
-                    or set(schema) - {"type", "pattern", "enum", "minLength", "maxLength", "description", "default", "example"}):
-                raise OpenAPIError("Unsupported Poppy-Version constraint")
-            try:
-                jsonschema.Draft202012Validator.check_schema(schema)
-                if not jsonschema.Draft202012Validator(schema).is_valid(version):
-                    raise OpenAPIError("Unsupported Poppy-Version constraint")
-            except (jsonschema.exceptions.SchemaError, re.error):
-                raise OpenAPIError("Unsupported Poppy-Version constraint")
-            continue
-        if not isinstance(item, dict) or "$ref" in item or item.get("in") not in ("path", "query"):
-            raise OpenAPIError("Unsupported parameter")
-        name, schema = item.get("name"), item.get("schema")
-        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", name) or not isinstance(schema, dict) or schema.get("type") not in ("string", "integer", "number", "boolean"):
-            raise OpenAPIError("Unsupported parameter")
-        allowed = {"type", "enum", "default", "description", "example", "title", "deprecated",
-                   "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf",
-                   "minLength", "maxLength"}
-        if set(schema) - allowed:
-            raise OpenAPIError("Unsupported parameter constraint")
-        try:
-            _validator(document).check_schema(schema)
-        except jsonschema.exceptions.SchemaError as exc:
-            raise OpenAPIError("Unsupported parameter constraint") from exc
-        if isinstance(schema.get("multipleOf"), float) and not math.isfinite(schema["multipleOf"]):
-            raise OpenAPIError("Unsupported parameter constraint")
-        if item.get("style", "simple" if item["in"] == "path" else "form") != ("simple" if item["in"] == "path" else "form") or item.get("allowReserved", False):
-            raise OpenAPIError("Unsupported parameter serialization")
-        if any(p["name"] == name for p in params):
-            raise OpenAPIError("Duplicate parameter")
-        params.append(item)
+    params, _ = _parameters_with_size(document, path, operation, version)
     return params
 
 
@@ -166,10 +387,11 @@ class ReadOnlyAPI:
         operations_by_id = api._operations()
 
         count = 0
-        for key, operations in (("anonymous_operations", api.operations()), ("account_operations", api.account_operations())):
+        budget = [0]
+        truncated = [False]
+        for key, operations in (("anonymous_operations", api._iter_operations(account=False, operation_id=operation_id, budget=budget, truncated=truncated)),
+                                ("account_operations", api._iter_operations(account=True, operation_id=operation_id, budget=budget, truncated=truncated))):
             for operation in operations:
-                if operation_id is not None and operation["operation_id"] != operation_id:
-                    continue
                 spec = operations_by_id[operation["operation_id"]][2]
                 security = spec.get("security", document.get("security"))
                 operation["other_auth_options_present"] = (isinstance(security, list)
@@ -180,12 +402,14 @@ class ReadOnlyAPI:
                     result[key].pop()
                     result["truncated"] = True
                     return result
+        if truncated[0]:
+            result["truncated"] = True
         return result
 
     def _operations(self):
         operations = {}
         for path, entry in self.document["paths"].items():
-            if not isinstance(path, str) or not path.startswith("/") or not re.fullmatch(r"/[A-Za-z0-9_./{}~-]*", path) or not isinstance(entry, dict):
+            if not isinstance(path, str) or not path.startswith("/") or not re.fullmatch(r"/[A-Za-z0-9_./{}:~-]*", path) or not isinstance(entry, dict):
                 continue
             operation = entry.get("get")
             if not isinstance(operation, dict) or not isinstance(operation.get("operationId"), str):
@@ -211,47 +435,47 @@ class ReadOnlyAPI:
             raise OpenAPIError("Invalid server URL")
         return server
 
-    def operations(self):
-        result = []
-        for name, (path, entry, operation) in self._operations().items():
+    def _iter_operations(self, *, account, operation_id=None, budget=None, truncated=None):
+        budget = [0] if budget is None else budget
+        for name, (path, entry, spec) in self._operations().items():
+            if operation_id is not None and name != operation_id:
+                continue
             try:
-                if None not in _security_options(self.document, operation.get("security", self.document.get("security"))):
+                security = spec.get("security", self.document.get("security"))
+                if account:
+                    if not isinstance(security, list):
+                        continue
+                    options = [option for option in _security_options(self.document, security) if option is not None]
+                    if not options:
+                        continue
+                elif None not in _security_options(self.document, security):
                     continue
-                self._server(entry, operation)
-                params = _parameters(self.document, entry, operation, self.version)
-                names = {p["name"] for p in params if p["in"] == "path"}
-                plain_path = re.sub(r"\{[A-Za-z0-9_.-]+\}", "x", path)
-                if "{" in plain_path or "}" in plain_path or set(re.findall(r"\{([^{}]+)\}", path)) != names or any(part in (".", "..") for part in path.split("/")) or path.startswith("//"):
+                self._server(entry, spec)
+                params, op_bytes = _parameters_with_size(self.document, entry, spec, self.version)
+                if not _valid_path(path, params):
                     continue
-                result.append({"operation_id": name, "summary": str(operation.get("summary", ""))[:500], "description": str(operation.get("description", ""))[:1000], "parameters": params, "challenge_account_read_supported": self.version != "0.4" and _challenge_supported(self.document, operation.get("security", self.document.get("security")))})
+                if budget[0] + op_bytes > _MAX_EXPANDED_PARAM_BYTES:
+                    if truncated is not None:
+                        truncated[0] = True
+                    break
+                budget[0] += op_bytes
+                if account:
+                    yield {"operation_id": name, "summary": str(spec.get("summary", ""))[:500],
+                           "description": str(spec.get("description", ""))[:1000],
+                           "parameters": params, "scope_options": options, "account_read_supported": self.version != "0.4"}
+                else:
+                    yield {"operation_id": name, "summary": str(spec.get("summary", ""))[:500],
+                           "description": str(spec.get("description", ""))[:1000],
+                           "parameters": params, "challenge_account_read_supported": self.version != "0.4" and _challenge_supported(self.document, security)}
             except OpenAPIError:
                 continue
-        return result
+
+    def operations(self):
+        return list(self._iter_operations(account=False))
 
     def account_operations(self):
         """List interpretable OAuth GETs, their scope alternatives and runtime support."""
-        result = []
-        for name, (path, entry, spec) in self._operations().items():
-            try:
-                security = spec.get('security', self.document.get('security'))
-                if not isinstance(security, list):
-                    continue
-                options = [option for option in _security_options(self.document, security) if option is not None]
-                if not options:
-                    continue
-                self._server(entry, spec)
-                params = _parameters(self.document, entry, spec, self.version)
-                names = {p['name'] for p in params if p['in'] == 'path'}
-                plain_path = re.sub(r'\{[A-Za-z0-9_.-]+\}', 'x', path)
-                if ('{' in plain_path or '}' in plain_path or set(re.findall(r'\{([^{}]+)\}', path)) != names
-                        or any(part in ('.', '..') for part in path.split('/')) or path.startswith('//')):
-                    continue
-                result.append({'operation_id': name, 'summary': str(spec.get('summary', ''))[:500],
-                               'description': str(spec.get('description', ''))[:1000],
-                               'parameters': params, 'scope_options': options, 'account_read_supported': self.version != '0.4'})
-            except OpenAPIError:
-                continue
-        return result
+        return list(self._iter_operations(account=True))
 
     async def get(self, operation_id, parameters=None, *, authorize_destination=None):
         return await self._get(operation_id, parameters, authorize_destination=authorize_destination)
@@ -323,8 +547,11 @@ class ReadOnlyAPI:
         if not isinstance(values, dict) or len(values) > 30:
             raise OpenAPIError("Invalid parameters")
         definitions = _parameters(self.document, entry, spec, self.version)
+        if not _valid_path(path, definitions):
+            raise OpenAPIError("Invalid operation path")
         if set(values) - {p["name"] for p in definitions}:
             raise OpenAPIError("Unknown parameter")
+        is_30 = _is_openapi_30(self.document)
         query = {}
         for param in definitions:
             name, schema = param["name"], param["schema"]
@@ -333,24 +560,32 @@ class ReadOnlyAPI:
                     raise OpenAPIError("Missing required parameter")
                 continue
             value = values[name]
-            kind = schema["type"]
+            kind, _ = _schema_type(schema, is_30=is_30)
+            try:
+                finite_number = kind != "number" or (not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value))
+            except OverflowError:
+                finite_number = False
             if ((kind == "string" and (not isinstance(value, str) or len(value) > 1000)) or
                 (kind == "boolean" and not isinstance(value, bool)) or
-                (kind == "integer" and (isinstance(value, bool) or not isinstance(value, int))) or
-                (kind == "number" and (isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value)))):
+                (kind == "integer" and (isinstance(value, bool) or not isinstance(value, int) or value.bit_length() > _MAX_INT_BITS)) or
+                (kind == "number" and not finite_number)):
                 raise OpenAPIError("Invalid parameter value")
-            constraints = {key: val for key, val in schema.items() if key != "multipleOf"}
-            if (not _validator(self.document)(constraints).is_valid(value) or
-                    "multipleOf" in schema and kind in ("integer", "number") and
-                    (Fraction(str(value)) / Fraction(str(schema["multipleOf"]))).denominator != 1):
+            constraints = {key: val for key, val in schema.items() if key not in ("multipleOf", "nullable", "format")}
+            if ("format" in schema and not _check_format(kind, schema["format"], value)) or not _validator(self.document)(constraints).is_valid(value):
                 raise OpenAPIError("Invalid parameter value")
+            if "multipleOf" in schema and kind in ("integer", "number"):
+                numerator = Fraction(value) if isinstance(value, int) else Fraction(str(value))
+                mult = schema["multipleOf"]
+                denominator = Fraction(mult) if isinstance(mult, int) else Fraction(str(mult))
+                if (numerator / denominator).denominator != 1:
+                    raise OpenAPIError("Invalid parameter value")
             if param["in"] == "path":
                 if str(value) in (".", "..") or not re.fullmatch(r"[A-Za-z0-9_.~-]{1,200}", str(value)):
                     raise OpenAPIError("Invalid path parameter")
                 path = path.replace("{" + name + "}", quote(str(value), safe=""))
             else:
                 query[name] = str(value).lower() if isinstance(value, bool) else value
-        if "{" in path or "}" in path or any(part in (".", "..") for part in path.split("/")) or "\\" in path or path.startswith("//"):
+        if "{" in path or "}" in path or any(part in (".", "..") for part in path.split("/")) or "\\" in path or "//" in path:
             raise OpenAPIError("Invalid operation path")
         url = server.rstrip("/") + path
         if urlsplit(url).hostname != urlsplit(self.session.company.source_url).hostname:
