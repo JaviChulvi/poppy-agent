@@ -1062,9 +1062,9 @@ def test_hermes_discovery_reports_protocol_and_api_types(monkeypatch):
         interfaces={"agent": {"protocols": [{"type": "ucp", "description": "Product questions"}]}, "apis": [{"type": "mcp", "description": "Catalog"}], "web": {"disabled": True}},
         document={"extensions": {"ucp": [{"version": "1"}]}}))
     data = json.loads(ctx.tools["poppy_discover"]["handler"]({"domain": "example.com"}))
-    assert data["interfaces"] == {"conversation_protocols": ["ucp"], "api_types": ["mcp"], "openapi": [], "web_advertised": True, "web_disabled": True, "browser_mode": "disabled", "hermes_browser_join_implemented": False}
+    assert data["interfaces"] == {"conversation_protocols": ["ucp"], "api_types": ["mcp"], "openapi": [], "web_advertised": True, "web_disabled": True, "web_unscoped": False, "browser_mode": "disabled", "hermes_browser_join_implemented": False}
     assert data["agent_protocols"][0]["description"] == "Product questions"
-    assert data["apis"][0]["description"] == "Catalog"
+    assert data["apis"][0] == {"type": "mcp", "description": "Catalog"}
     assert data["extensions"] == [{"name": "ucp", "versions": ["1"]}]
     assert data["poppy_conversation_supported"] is False
     assert data["interface_access"] == "not_checked"
@@ -1801,6 +1801,56 @@ def test_discovery_scope_metadata_is_bounded_and_not_authorization(monkeypatch):
     assert module._sign_in_capabilities(company)['scope_descriptions'] == []
     company.document['auth']['scopes'] = 'invalid'
     assert module._sign_in_capabilities(company)['scope_descriptions'] is None
+
+
+def test_discover_surfaces_session_access_resource_scopes_scope_hints_and_web_unscoped(monkeypatch):
+    from types import SimpleNamespace
+    import poppy_hermes as module
+    class Context:
+        def __init__(self): self.tools = {}
+        def register_tool(self, **kwargs): self.tools[kwargs['name']] = kwargs
+    ctx = Context()
+    module.register(ctx)
+    company = SimpleNamespace(
+        organization={'name': 'Shop', 'domain': 'example.com'},
+        source_url='https://example.com/.well-known/poppy.json',
+        protocol_version='1.0',
+        interfaces={
+            'agent': {'protocols': [
+                {'type': 'poppy', 'description': 'Support', 'access': 'session'},
+                {'type': 'poppy', 'description': 'Private', 'access': 'signed_in'},
+                {'type': 'poppy', 'description': 'Legacy', 'access': 'signed_out'},
+            ]},
+            'web': {'unscoped': True, 'browser_session_endpoint': 'https://example.com/join'},
+        },
+        document={'auth': {'scope_hints': {
+            'orders:read': {'changes': 'none', 'personal_data': True, 'extra': 'ignored'},
+            'orders:future': {'changes': 'custom_level', 'personal_data': False},
+            'bad scope': {'changes': 'none', 'personal_data': False},
+            'bad': {'changes': 'none', 'personal_data': 'yes'},
+        }}},
+        identifier='https://issuer.example',
+        issuer_metadata={'issuer': 'https://issuer.example', 'grant_types_supported': ['refresh_token']},
+        protected_resource_metadata={'resource': 'https://example.com', 'scopes_supported': ['orders:read', 'bad scope']},
+    )
+    monkeypatch.setattr(module, 'discover', lambda _: company)
+    data = json.loads(ctx.tools['poppy_discover']['handler']({'domain': 'example.com'}))
+    assert data['agent_protocols'][0]['access'] == 'session'
+    assert data['agent_protocols'][1]['access'] == 'signed_in'
+    assert data['agent_protocols'][2]['access'] is None
+    assert data['interfaces']['web_unscoped'] is True
+    assert data['sign_in']['resource_scopes_supported'] == ['orders:read']
+    assert data['sign_in']['resource_scopes_incomplete'] is True
+    assert data['sign_in']['scope_hints'] == {
+        'orders:read': {'changes': 'none', 'personal_data': True},
+        'orders:future': {'changes': 'irreversible', 'personal_data': False},
+    }
+    assert data['sign_in']['scope_hints_incomplete'] is True
+    many = {f's{i}': {'changes': 'none', 'personal_data': False} for i in range(25)}
+    hints, incomplete = module._normalize_scope_hints(many)
+    assert len(hints) == 20 and incomplete is True
+    company.protected_resource_metadata = {'resource': 'https://other.example', 'scopes_supported': ['orders:read']}
+    assert module._sign_in_capabilities(company)['resource_scopes_supported'] is None
 
 
 def test_sign_in_capabilities_ignore_unverified_issuer_and_preserve_disabled():

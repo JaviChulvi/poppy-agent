@@ -11,7 +11,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import httpx
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 
-from . import _assert_safe_url, _authorize_url, _fetch, _rate_limited, _retry_delay, _safe_client
+from . import _assert_safe_url, _authorize_url, _fetch, _is_https_url, _rate_limited, _retry_delay, _safe_client
 from .conversation import _b64, _jwt
 
 _DEVICE_GRANT = 'urn:ietf:params:oauth:grant-type:device_code'
@@ -48,24 +48,32 @@ async def _resource_for_server(server, company_host, identifier, *, require_issu
     metadata_url = f'{parts.scheme}://{parts.netloc}/.well-known/oauth-protected-resource' + parts.path
     async with _safe_client() as client:
         metadata, _ = await _fetch(client, metadata_url, None, optional=True)
-    if metadata is not None and metadata.get('resource') == server:
+    if metadata is None:
+        return None
+    resource = metadata.get('resource')
+    domain_resource = 'https://' + company_host
+    if resource == server:
         issuers = metadata.get('authorization_servers', [])
-        if not isinstance(issuers, list) or (issuers and identifier not in issuers) or (require_issuer and identifier not in issuers):
+        if not isinstance(issuers, list) or any(not _is_https_url(item, allow_query=False) for item in issuers):
+            raise OAuthError('invalid_metadata')
+        if (issuers and identifier not in issuers) or (require_issuer and identifier not in issuers):
             raise OAuthError('resource_issuer_mismatch')
-        if server != 'https://' + company_host:
-            return server
-    return None
+        return None if server == domain_resource else server
+    if resource == domain_resource:
+        return None
+    raise OAuthError('invalid_metadata')
 
 
 class Tokens:
     """Credentials for one user. Persist securely together with the DPoP key."""
-    def __init__(self, access_token, token_type, refresh_token, scopes, dpop_key, expires_in=None, grant_scopes=None, issuer=None, client_id=None, refresh_status="ready", resource=None, user_id=None):
+    def __init__(self, access_token, token_type, refresh_token, scopes, dpop_key, expires_in=None, grant_scopes=None, issuer=None, client_id=None, refresh_status="ready", resource=None, user_id=None, offline_access_granted=False):
         self.access_token, self.token_type, self.refresh_token = access_token, token_type, refresh_token
         self.scopes, self.dpop_key, self.expires_in = scopes, dpop_key, expires_in
         self.grant_scopes = grant_scopes if grant_scopes is not None else scopes
         self.issuer, self.client_id = issuer, client_id
         self.resource = resource
         self.user_id = user_id
+        self.offline_access_granted = bool(offline_access_granted)
         if refresh_status not in ("ready", "unknown", "replaced", "revoked"):
             raise ValueError("Invalid refresh status")
         self.refresh_status = refresh_status
@@ -84,7 +92,8 @@ class Tokens:
 
 
 def _proof(key, method, url, nonce=None, access_token=None):
-    p = _url(url)
+    _url(url)
+    p = urlsplit(str(httpx.URL(url)))
     numbers = key.public_key().public_numbers()
     jwk = {'kty': 'EC', 'crv': 'P-256', 'x': _b64(numbers.x.to_bytes(32, 'big')), 'y': _b64(numbers.y.to_bytes(32, 'big'))}
     claims = {'jti': secrets.token_urlsafe(24), 'htm': method.upper(), 'htu': urlunsplit((p.scheme, p.netloc, p.path or '/', '', '')), 'iat': int(time.time())}
@@ -112,6 +121,7 @@ class _OAuthClient:
                 raise OAuthError('dpop_unavailable')
             self.dpop_key = ec.generate_private_key(ec.SECP256R1())
         self._device_code = None
+        self._requested_offline_access = False
         self._nonce = None
         self._lock = asyncio.Lock()
 
@@ -177,30 +187,54 @@ class _OAuthClient:
             return parsed
         raise OAuthError('request_failed')
 
-    def _tokens(self, data, requested, previous, key, grant_scopes=None, resource=None, user_id=None):
+    def _needs_offline_access(self):
+        supported = self.metadata.get('scopes_supported')
+        return isinstance(supported, list) and 'offline_access' in supported
+
+    def _business_scopes(self, scopes):
+        requested = _scopes(scopes) - {'offline_access'}
+        if not requested:
+            raise ValueError('At least one valid scope is required')
+        return requested
+
+    def _wire_scope(self, scopes, *, include_offline):
+        wire = set(scopes)
+        if include_offline:
+            wire.add('offline_access')
+        return ' '.join(sorted(wire))
+
+    def _tokens(self, data, requested, previous, key, grant_scopes=None, resource=None, user_id=None, *, offline_access_requested=False, offline_access_granted=False):
         access, kind, refresh = data.get('access_token'), data.get('token_type'), data.get('refresh_token', previous)
         if not isinstance(access, str) or not access or not isinstance(refresh, str) or not refresh or not isinstance(kind, str) or kind.lower() not in ('bearer', 'dpop') or (kind.lower() == 'dpop' and key is None):
             raise OAuthError('invalid_response')
         scope = data.get('scope')
-        try:
-            granted = _scopes(scope.split(' ') if isinstance(scope, str) else requested if scope is None else [])
-        except ValueError:
-            raise OAuthError('invalid_response') from None
+        if scope is None:
+            granted = requested
+        else:
+            try:
+                raw_granted = _scopes(scope.split(' ') if isinstance(scope, str) else [])
+            except ValueError:
+                raise OAuthError('invalid_response') from None
+            granted = raw_granted - {'offline_access'}
+            if not granted:
+                raise OAuthError('access_denied' if previous is None else 'invalid_response')
         if not granted <= requested:
             raise OAuthError('invalid_response')
+        grant_offline = bool(offline_access_requested) if previous is None else bool(offline_access_granted)
         expiry = data.get('expires_in')
         if expiry is not None and (isinstance(expiry, bool) or not isinstance(expiry, int) or expiry < 0):
             raise OAuthError('invalid_response')
-        return Tokens(access, kind, refresh, granted, key, expiry, grant_scopes, self.company.identifier, self.client_id, resource=resource, user_id=user_id)
+        return Tokens(access, kind, refresh, granted, key, expiry, grant_scopes, self.company.identifier, self.client_id,
+                      resource=resource, user_id=user_id, offline_access_granted=grant_offline)
 
     async def refresh(self, tokens, *, scopes=None, resource=None):
         self._check_tokens(tokens)
-        requested = tokens.grant_scopes if scopes is None else _scopes(scopes)
+        requested = tokens.grant_scopes if scopes is None else self._business_scopes(scopes)
         if not requested <= tokens.grant_scopes:
             raise ValueError('Refresh scopes exceed the grant')
         form = {'grant_type': 'refresh_token', 'refresh_token': tokens.refresh_token}
         if scopes is not None:
-            form['scope'] = ' '.join(sorted(requested))
+            form['scope'] = self._wire_scope(requested, include_offline=tokens.offline_access_granted and self._needs_offline_access())
         if resource is not None:
             _url(resource)
             form['resource'] = resource
@@ -210,7 +244,8 @@ class _OAuthClient:
             tokens.refresh_status = 'unknown'
             try:
                 data = await self._post(self.metadata['token_endpoint'], form, dpop_key=tokens.dpop_key)
-                refreshed = self._tokens(data, requested, tokens.refresh_token, tokens.dpop_key, tokens.grant_scopes, resource, tokens.user_id)
+                refreshed = self._tokens(data, requested, tokens.refresh_token, tokens.dpop_key, tokens.grant_scopes,
+                                         resource, tokens.user_id, offline_access_granted=tokens.offline_access_granted)
             except OAuthError as exc:
                 if exc.code in {'retry_later', 'invalid_grant', 'invalid_scope', 'invalid_client', 'unauthorized_client', 'invalid_target', 'use_dpop_nonce'}:
                     tokens.refresh_status = 'ready'
@@ -247,8 +282,9 @@ class DeviceSignIn(_OAuthClient):
                 raise OAuthError('sign_in_disabled')
             if _DEVICE_GRANT not in self.metadata.get('grant_types_supported', []):
                 raise OAuthError('device_sign_in_unavailable')
-            requested_scopes = _scopes(scopes)
-            data = await self._post(self.metadata['device_authorization_endpoint'], {'scope': ' '.join(sorted(requested_scopes))})
+            requested_scopes = self._business_scopes(scopes)
+            offline_requested = self._needs_offline_access()
+            data = await self._post(self.metadata['device_authorization_endpoint'], {'scope': self._wire_scope(requested_scopes, include_offline=offline_requested)})
             device, user, uri = data.get('device_code'), data.get('user_code'), data.get('verification_uri')
             expires, interval = data.get('expires_in'), data.get('interval', 5)
             if any(not isinstance(v, str) or not v for v in (device, user, uri)) or any(isinstance(v, bool) or not isinstance(v, int) or v <= 0 for v in (expires, interval)):
@@ -260,6 +296,7 @@ class DeviceSignIn(_OAuthClient):
             if not valid_link(uri) or (data.get('verification_uri_complete') is not None and not valid_link(data['verification_uri_complete'])):
                 raise OAuthError('invalid_verification_uri')
             self.requested_scopes = requested_scopes
+            self._requested_offline_access = offline_requested
             self._device_code, self._deadline, self._interval = device, time.monotonic() + expires, interval
             self._next_poll = time.monotonic() + interval
             return {'organization': self.company.organization['name'], 'domain': self.company.organization['domain'], 'user_code': user, 'verification_uri': uri, 'verification_uri_complete': data.get('verification_uri_complete'), 'expires_in': expires, 'interval': interval}
@@ -287,9 +324,9 @@ class DeviceSignIn(_OAuthClient):
                 if exc.code in ('access_denied', 'expired_token'):
                     self._device_code = None
                 raise
-            tokens = self._tokens(data, self.requested_scopes, None, self.dpop_key)
             self._device_code = None
-            return tokens
+            return self._tokens(data, self.requested_scopes, None, self.dpop_key,
+                                offline_access_requested=self._requested_offline_access)
 
 
 
@@ -349,7 +386,8 @@ class DirectSignIn(_OAuthClient):
                 raise OAuthError('sign_in_disabled')
             if 'authorization_code' not in self.metadata.get('grant_types_supported', []):
                 raise OAuthError('direct_sign_in_unavailable')
-            requested = _scopes(scopes)
+            requested = self._business_scopes(scopes)
+            offline_requested = self._needs_offline_access()
             endpoint = self.metadata.get('authorization_endpoint')
             parts = _url(endpoint)
             if self.authorize_destination is not None:
@@ -364,7 +402,7 @@ class DirectSignIn(_OAuthClient):
             verifier = secrets.token_urlsafe(64)
             state = secrets.token_urlsafe(32)
             params = {'response_type': 'code', 'client_id': self.client_id, 'redirect_uri': self.redirect_uri,
-                      'scope': ' '.join(sorted(requested)), 'state': state,
+                      'scope': self._wire_scope(requested, include_offline=offline_requested), 'state': state,
                       'code_challenge': _b64(hashlib.sha256(verifier.encode('ascii')).digest()),
                       'code_challenge_method': 'S256', 'prompt': 'consent'}
             par = self.metadata.get('pushed_authorization_request_endpoint')
@@ -384,6 +422,7 @@ class DirectSignIn(_OAuthClient):
             else:
                 expires = None
             self._state, self._verifier, self._requested_scopes = state, verifier, requested
+            self._requested_offline_access = offline_requested
             url = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(existing + list(params.items())), ''))
             return {'authorization_url': url, 'expires_in': expires}
 
@@ -423,4 +462,5 @@ class DirectSignIn(_OAuthClient):
                 raise OAuthError('access_denied' if values['error'] == 'access_denied' else 'authorization_failed')
             data = await self._post(self.metadata['token_endpoint'], {'grant_type': 'authorization_code', 'code': values['code'],
                                     'redirect_uri': self.redirect_uri, 'code_verifier': verifier}, dpop_key=self.dpop_key)
-            return self._tokens(data, requested, None, self.dpop_key)
+            return self._tokens(data, requested, None, self.dpop_key,
+                                offline_access_requested=self._requested_offline_access)

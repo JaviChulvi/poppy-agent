@@ -125,13 +125,13 @@ def test_user_binding_cannot_be_changed_and_must_match_session():
 
 
 def test_resource_origin_slash_is_not_default(monkeypatch):
-    company = SimpleNamespace(identifier='issuer', source_url='https://example.com/.well-known/poppy.json')
+    company = SimpleNamespace(identifier='https://issuer.example', source_url='https://example.com/.well-known/poppy.json')
     session = SimpleNamespace(company=company, company_host='example.com', client_id='client')
     doc = {'openapi': '3.1.0', 'servers': [{'url': 'https://example.com/'}], 'paths': {'/x': {'get': {'operationId': 'x'}}}}
     seen = []
     async def fetch(client, url, *args, **kwargs):
         seen.append(url)
-        return {'resource': 'https://example.com/', 'authorization_servers': ['issuer']}, None
+        return {'resource': 'https://example.com/', 'authorization_servers': ['https://issuer.example']}, None
     monkeypatch.setattr(module, '_fetch', fetch)
     api = ReadOnlyAPI(session, doc, 'https://example.com/openapi.json')
     assert asyncio.run(api.resource_for('x')) == 'https://example.com/'
@@ -305,3 +305,25 @@ def test_account_binding_during_resource_resolution(change):
                 await task
     asyncio.run(run())
     assert session.calls == (['access'] if change == 'unchanged' else [])
+
+
+def test_signed_in_get_rejects_invalid_resource_metadata_before_sending_token(monkeypatch):
+    company = SimpleNamespace(identifier='https://auth.example', source_url='https://example.com/.well-known/poppy.json')
+    class Session:
+        client_id, user_id, sid, company_host = 'client', 'user', 'session', 'example.com'
+        def __init__(self): self.company, self.calls = company, []
+        async def _request(self, method, url, **kwargs):
+            self.calls.append((method, url))
+    async def fake_fetch(client, url, authorize, *, optional=False):
+        return {'resource': 'https://other.example/v1', 'authorization_servers': ['https://auth.example']}, url
+    monkeypatch.setattr('poppy_agent.oauth._fetch', fake_fetch)
+    doc = {'openapi': '3.1.0', 'servers': [{'url': 'https://example.com/v1'}],
+           'components': {'securitySchemes': {'oauth': {'type': 'oauth2'}}},
+           'paths': {'/orders': {'get': {'operationId': 'orders', 'security': [{'oauth': ['read']}]}}}}
+    session = Session()
+    api = ReadOnlyAPI(session, doc, 'https://example.com/openapi.json')
+    token = Tokens('access', 'Bearer', 'refresh', frozenset({'read'}), None, issuer='https://auth.example',
+                   client_id='client', user_id='user')
+    with pytest.raises(OpenAPIError, match='Invalid protected resource metadata'):
+        asyncio.run(api.signed_in_get('orders', token, authorize_account=lambda _: True))
+    assert not session.calls

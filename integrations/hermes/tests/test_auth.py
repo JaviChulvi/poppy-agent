@@ -1255,3 +1255,17 @@ def test_account_refresh_transaction_preserves_recovery_state(tmp_path, failure)
     assert saved['cleanup_pending'] == {'refresh_token': 'old'} and saved['grant_instance'] == 'grant'
     assert saved['refresh_status'] == ('unknown' if failure else 'ready')
     assert saved['access_expires_at'] == 160 if failure else saved['access_expires_at'] > 160
+
+
+def test_pack_unpack_roundtrips_offline_access_granted():
+    token = Tokens('access', 'Bearer', 'refresh', frozenset({'read'}), None,
+                   expires_in=60, issuer='issuer', client_id='client', user_id='user', offline_access_granted=True)
+    packed = auth._pack(token, 'example.com')
+    assert packed['offline_access_granted'] is True
+    assert auth._unpack(packed).offline_access_granted is True
+    legacy = dict(packed)
+    legacy.pop('offline_access_granted')
+    assert auth._unpack(legacy).offline_access_granted is False
+    bad = dict(packed, offline_access_granted='yes')
+    with pytest.raises(ValueError, match='offline_access_granted'):
+        auth._unpack(bad)

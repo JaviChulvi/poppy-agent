@@ -74,6 +74,29 @@ def _conversation_supported(result):
     return result.protocol_version.startswith("1.") and protocol is not None and protocol.get("access") != "signed_in"
 
 
+def _valid_scope(name):
+    return isinstance(name, str) and len(name) <= 200 and re.fullmatch(r"[\x21\x23-\x5b\x5d-\x7e]+", name) is not None
+
+
+def _normalize_scope_hints(raw, *, limit=20):
+    if not isinstance(raw, dict):
+        return None, False
+    entries = list(islice(raw.items(), limit))
+    hints = {}
+    for name, value in entries:
+        if not _valid_scope(name) or not isinstance(value, dict):
+            continue
+        changes = value.get("changes")
+        personal_data = value.get("personal_data")
+        if not isinstance(changes, str) or not isinstance(personal_data, bool):
+            continue
+        hints[name] = {
+            "changes": changes if changes in ("none", "reversible", "irreversible") else "irreversible",
+            "personal_data": personal_data,
+        }
+    return hints, len(raw) > limit or len(hints) != len(entries)
+
+
 def _sign_in_capabilities(result):
     """Report public grants without returning issuer metadata or account state."""
     auth = result.document.get("auth", {})
@@ -87,15 +110,25 @@ def _sign_in_capabilities(result):
         return grant in grants if known else None
     descriptions = auth.get("scopes") if isinstance(auth, dict) else None
     entries = list(islice(descriptions.items(), 20)) if isinstance(descriptions, dict) else []
-    valid_scope = lambda name: isinstance(name, str) and len(name) <= 200 and re.fullmatch(r"[\x21\x23-\x5b\x5d-\x7e]+", name) is not None
     scopes = [{"name": name, "description": description[:500], "description_truncated": len(description) > 500}
-              for name, description in entries if valid_scope(name) and isinstance(description, str)]
+              for name, description in entries if _valid_scope(name) and isinstance(description, str)]
+    hints, hints_incomplete = _normalize_scope_hints(auth.get("scope_hints") if isinstance(auth, dict) else None)
     supported = metadata.get("scopes_supported") if verified else None
-    names = [name for name in supported[:20] if valid_scope(name)] if isinstance(supported, list) else []
+    names = [name for name in supported[:20] if _valid_scope(name)] if isinstance(supported, list) else []
+    prm = getattr(result, "protected_resource_metadata", None)
+    domain = result.organization.get("domain") if isinstance(getattr(result, "organization", None), dict) else None
+    prm_verified = (isinstance(prm, dict) and isinstance(domain, str)
+                    and prm.get("resource") == f"https://{domain.lower()}")
+    resource_supported = prm.get("scopes_supported") if prm_verified else None
+    resource_names = [name for name in resource_supported[:20] if _valid_scope(name)] if isinstance(resource_supported, list) else []
     return {"scope_descriptions": scopes if isinstance(descriptions, dict) else None,
             "scope_descriptions_incomplete": isinstance(descriptions, dict) and (len(descriptions) > 20 or len(scopes) != len(entries)),
+            "scope_hints": hints,
+            "scope_hints_incomplete": hints_incomplete,
             "issuer_scopes_supported": names if isinstance(supported, list) else None,
             "issuer_scopes_incomplete": isinstance(supported, list) and (len(supported) > 20 or len(names) != len(supported)),
+            "resource_scopes_supported": resource_names if isinstance(resource_supported, list) else None,
+            "resource_scopes_incomplete": isinstance(resource_supported, list) and (len(resource_supported) > 20 or len(resource_names) != len(resource_supported)),
             "sign_in_disabled": disabled,
             "issuer_metadata_verified": verified,
             "direct": {"advertised": advertised("authorization_code"),
@@ -164,13 +197,19 @@ def register(ctx):
                 return [item["type"][:100] for item in items[:20] if isinstance(item, dict) and isinstance(item.get("type"), str)] if isinstance(items, list) else []
             web = result.interfaces.get("web")
             name = result.organization.get("name")
-            def descriptions(items):
+            def descriptions(items, *, include_access=False):
                 if not isinstance(items, list):
                     return []
-                return [{"type": item["type"][:100],
-                         "description": item.get("description", "")[:500] if isinstance(item.get("description", ""), str) else "",
-                         "access": item.get("access") if item.get("access") in ("signed_in", "signed_out") else None}
-                        for item in items[:20] if isinstance(item, dict) and isinstance(item.get("type"), str)]
+                result_items = []
+                for item in items[:20]:
+                    if not isinstance(item, dict) or not isinstance(item.get("type"), str):
+                        continue
+                    entry = {"type": item["type"][:100],
+                             "description": item.get("description", "")[:500] if isinstance(item.get("description", ""), str) else ""}
+                    if include_access:
+                        entry["access"] = item.get("access") if item.get("access") in ("signed_in", "session") else None
+                    result_items.append(entry)
+                return result_items
             extensions = result.document.get("extensions", {})
             extensions = [{"name": key[:100], "versions": [entry["version"][:40] for entry in value[:10]
                            if isinstance(entry, dict) and isinstance(entry.get("version"), str)] if isinstance(value, list) else []}
@@ -184,11 +223,12 @@ def register(ctx):
                                               "openapi": [{"index": i, "description": str(item.get("description", ""))[:500]} for i, item in enumerate([a for a in apis if isinstance(a, dict) and a.get("type") == "openapi"][:20])] if isinstance(apis, list) else [],
                                               "web_advertised": isinstance(web, dict),
                                               "web_disabled": isinstance(web, dict) and web.get("disabled") is True,
+                                              "web_unscoped": isinstance(web, dict) and web.get("unscoped") is True,
                                               "browser_mode": ("disabled" if isinstance(web, dict) and web.get("disabled") is True else
                                                                "join_required" if isinstance(web, dict) and "browser_session_endpoint" in web else
                                                                "ordinary_signed_out"),
                                               "hermes_browser_join_implemented": False},
-                               "agent_protocols": descriptions(protocols), "apis": descriptions(apis),
+                               "agent_protocols": descriptions(protocols, include_access=True), "apis": descriptions(apis),
                                "extensions": extensions,
                                "poppy_conversation_supported": _conversation_supported(result),
                                "sign_in": _sign_in_capabilities(result)}

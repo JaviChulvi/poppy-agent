@@ -76,16 +76,20 @@ def _pack(tokens, domain, *, issued_at=None):
             'resource': tokens.resource,
             'user_id': tokens.user_id,
             'refresh_status': tokens.refresh_status,
+            'offline_access_granted': bool(getattr(tokens, 'offline_access_granted', False)),
             'dpop_key': key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
                                          serialization.NoEncryption()).decode() if key else None}
 
 
 def _unpack(data):
+    offline = data.get('offline_access_granted', False)
+    if not isinstance(offline, bool):
+        raise ValueError('Invalid offline_access_granted field')
     key = serialization.load_pem_private_key(data['dpop_key'].encode(), password=None) if data['dpop_key'] else None
     return Tokens(data['access_token'], data['token_type'], data['refresh_token'],
                   frozenset(data['scopes']), key, data['expires_in'], frozenset(data['grant_scopes']),
                   data['issuer'], data['client_id'], data['refresh_status'], resource=data.get('resource'),
-                  user_id=data.get('user_id'))
+                  user_id=data.get('user_id'), offline_access_granted=offline)
 
 
 async def _direct_sign_in(company, client_id, signer, authorize, scopes, port):

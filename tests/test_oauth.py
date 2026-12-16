@@ -434,3 +434,180 @@ def test_refresh_records_requested_resource_on_returned_token(monkeypatch):
         assert token.refresh_status == 'replaced'
         await flow.http.aclose()
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('server,payload,expected', [
+    ('https://api.example/v1', None, None),
+    ('https://api.example/v1', {'resource': 'https://example.com', 'authorization_servers': ['https://auth.example']}, None),
+    ('https://api.example/v1', {'resource': 'https://example.com', 'authorization_servers': ['https://other.example']}, None),
+    ('https://example.com', {'resource': 'https://example.com', 'authorization_servers': ['https://auth.example']}, None),
+    ('https://example.com', {'resource': 'https://example.com', 'authorization_servers': ['https://other.example']}, 'resource_issuer_mismatch'),
+    ('https://api.example/v1', {'resource': 'https://api.example/v1', 'authorization_servers': ['https://auth.example']}, 'https://api.example/v1'),
+    ('https://api.example/v1', {'resource': 'https://api.example/v1', 'authorization_servers': ['https://auth.example', None]}, 'invalid_metadata'),
+    ('https://api.example/v1', {'resource': 'https://api.example/v1', 'authorization_servers': ['https://auth.example', 'http://bad.example']}, 'invalid_metadata'),
+    ('https://api.example/v1', {'resource': 'https://other.example/v1', 'authorization_servers': ['https://auth.example']}, 'invalid_metadata'),
+    ('https://api.example/v1', {'authorization_servers': ['https://auth.example']}, 'invalid_metadata'),
+])
+def test_resource_for_server_fails_closed_on_mismatched_metadata(monkeypatch, server, payload, expected):
+    from poppy_agent.oauth import _resource_for_server
+    async def fake_fetch(client, url, authorize, *, optional=False):
+        return payload, url
+    monkeypatch.setattr('poppy_agent.oauth._fetch', fake_fetch)
+    async def run():
+        if expected in ('invalid_metadata', 'resource_issuer_mismatch'):
+            with pytest.raises(OAuthError, match=expected):
+                await _resource_for_server(server, 'example.com', 'https://auth.example')
+        else:
+            assert await _resource_for_server(server, 'example.com', 'https://auth.example') == expected
+    asyncio.run(run())
+
+
+def test_offline_access_requested_and_excluded_from_business_scopes(monkeypatch):
+    from urllib.parse import urlencode, urlsplit
+    seen_scopes = []
+    async def handler(request):
+        form = parse_qs(request.content.decode())
+        if 'scope' in form:
+            seen_scopes.append((request.url.path, form['scope'][0]))
+        if request.url.path == '/par':
+            return httpx.Response(201, json={'request_uri': 'urn:par:1', 'expires_in': 60})
+        if form.get('grant_type') == ['refresh_token']:
+            return httpx.Response(200, json={'access_token': 'a2', 'token_type': 'Bearer', 'refresh_token': 'r2', 'scope': 'offline_access read'})
+        return httpx.Response(200, json={'access_token': 'a1', 'token_type': 'Bearer', 'refresh_token': 'r1', 'scope': 'offline_access read write'})
+    flow = direct_setup(monkeypatch, handler)
+    flow.metadata['scopes_supported'] = ['read', 'write', 'offline_access']
+    flow.metadata['pushed_authorization_request_endpoint'] = 'https://auth.example/par'
+    async def run():
+        started = await flow.start(['read', 'write'])
+        assert seen_scopes[-1] == ('/par', 'offline_access read write')
+        auth_q = parse_qs(urlsplit(started['authorization_url']).query)
+        assert auth_q['request_uri'] == ['urn:par:1']
+        callback = 'https://agent.example/callback?' + urlencode({'state': flow._state, 'iss': 'https://auth.example', 'code': 'c'})
+        tokens = await flow.finish(callback, provenance='trusted')
+        assert tokens.scopes == {'read', 'write'} and tokens.grant_scopes == {'read', 'write'}
+        assert tokens.offline_access_granted is True
+        refreshed = await flow.refresh(tokens, scopes=['read'])
+        assert seen_scopes[-1] == ('/token', 'offline_access read')
+        assert refreshed.scopes == {'read'} and refreshed.grant_scopes == {'read', 'write'}
+        assert refreshed.offline_access_granted is True
+        with pytest.raises(ValueError):
+            await flow.start(['offline_access'])
+        await flow.http.aclose()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('sign_in_advertised,sign_in_scope,refresh_advertised,expected_refresh_scope,expected_offline', [
+    (True, 'read write', True, 'offline_access read', True),
+    (True, None, True, 'offline_access read', True),
+    (True, 'offline_access read write', False, 'read', True),
+    (False, 'read write', True, 'read', False),
+])
+def test_offline_access_refresh_respects_original_grant(monkeypatch, sign_in_advertised, sign_in_scope, refresh_advertised, expected_refresh_scope, expected_offline):
+    from urllib.parse import urlencode, urlsplit
+    refresh_scopes = []
+    async def handler(request):
+        form = parse_qs(request.content.decode())
+        if form.get('grant_type') == ['refresh_token']:
+            refresh_scopes.append(form['scope'][0])
+            return httpx.Response(200, json={'access_token': 'a2', 'token_type': 'Bearer', 'refresh_token': 'r2', 'scope': 'read'})
+        payload = {'access_token': 'a1', 'token_type': 'Bearer', 'refresh_token': 'r1'}
+        if sign_in_scope is not None:
+            payload['scope'] = sign_in_scope
+        return httpx.Response(200, json=payload)
+    flow = direct_setup(monkeypatch, handler)
+    flow.metadata['scopes_supported'] = ['read', 'write', 'offline_access'] if sign_in_advertised else ['read', 'write']
+    async def run():
+        started = await flow.start(['read', 'write'])
+        auth_q = parse_qs(urlsplit(started['authorization_url']).query)
+        assert auth_q['scope'] == ['offline_access read write' if sign_in_advertised else 'read write']
+        callback = 'https://agent.example/callback?' + urlencode({'state': auth_q['state'][0], 'iss': 'https://auth.example', 'code': 'c'})
+        tokens = await flow.finish(callback, provenance='trusted')
+        assert tokens.offline_access_granted is expected_offline
+        flow.metadata['scopes_supported'] = ['read', 'write', 'offline_access'] if refresh_advertised else ['read', 'write']
+        refreshed = await flow.refresh(tokens, scopes=['read'])
+        assert refresh_scopes == [expected_refresh_scope]
+        assert refreshed.scopes == {'read'} and refreshed.offline_access_granted is expected_offline
+        await flow.http.aclose()
+    asyncio.run(run())
+
+
+def test_offline_access_excluded_even_when_unadvertised(monkeypatch):
+    from urllib.parse import urlencode, urlsplit
+    mode = {'scope': 'read'}
+    async def handler(request):
+        return httpx.Response(200, json={'access_token': 'a1', 'token_type': 'Bearer', 'refresh_token': 'r1', 'scope': mode['scope']})
+    flow = direct_setup(monkeypatch, handler)
+    flow.metadata.pop('scopes_supported', None)
+    async def run():
+        with pytest.raises(ValueError):
+            await flow.start(['offline_access'])
+        started = await flow.start(['offline_access', 'read'])
+        auth_q = parse_qs(urlsplit(started['authorization_url']).query)
+        assert auth_q['scope'] == ['read']
+        callback = 'https://agent.example/callback?' + urlencode({'state': auth_q['state'][0], 'iss': 'https://auth.example', 'code': 'c'})
+        tokens = await flow.finish(callback, provenance='trusted')
+        assert tokens.scopes == {'read'} and tokens.grant_scopes == {'read'} and tokens.offline_access_granted is False
+        mode['scope'] = 'offline_access'
+        started = await flow.start(['read'])
+        auth_q = parse_qs(urlsplit(started['authorization_url']).query)
+        callback = 'https://agent.example/callback?' + urlencode({'state': auth_q['state'][0], 'iss': 'https://auth.example', 'code': 'c'})
+        with pytest.raises(OAuthError, match='access_denied'):
+            await flow.finish(callback, provenance='trusted')
+        await flow.http.aclose()
+    asyncio.run(run())
+
+
+def test_offline_access_device_wire_scope_and_only_grant_decline(monkeypatch):
+    device_scopes = []
+    async def handler(request):
+        form = parse_qs(request.content.decode())
+        if request.url.path == '/device':
+            device_scopes.append(form['scope'][0])
+            return httpx.Response(200, json={'device_code': 'dev', 'user_code': 'CODE',
+                                             'verification_uri': 'https://auth.example/v', 'expires_in': 60, 'interval': 1})
+        return httpx.Response(200, json={'access_token': 'a1', 'token_type': 'Bearer', 'refresh_token': 'r1', 'scope': 'offline_access'})
+    flow = setup(monkeypatch, handler)
+    flow.metadata['scopes_supported'] = ['read', 'offline_access']
+    async def run():
+        await flow.start(['read'])
+        assert device_scopes == ['offline_access read']
+        flow._next_poll = 0
+        with pytest.raises(OAuthError, match='access_denied'):
+            await flow.poll()
+        with pytest.raises(OAuthError, match='expired_token'):
+            await flow.poll()
+        await flow.http.aclose()
+    asyncio.run(run())
+
+
+def test_offline_access_only_refresh_marks_unknown_and_blocks_retry(monkeypatch):
+    from poppy_agent.oauth import Tokens
+    async def handler(request):
+        return httpx.Response(200, json={'access_token': 'a2', 'token_type': 'Bearer', 'refresh_token': 'r2', 'scope': 'offline_access'})
+    flow = setup(monkeypatch, handler)
+    flow.metadata['scopes_supported'] = ['read', 'offline_access']
+    tokens = Tokens('a1', 'Bearer', 'r1', frozenset({'read'}), None, issuer='https://auth.example',
+                    client_id='https://agent.example/client.json', offline_access_granted=True)
+    async def run():
+        with pytest.raises(OAuthError, match='refresh_outcome_unknown'):
+            await flow.refresh(tokens, scopes=['read'])
+        assert tokens.refresh_status == 'unknown'
+        with pytest.raises(OAuthError, match='refresh_outcome_unknown'):
+            await flow.refresh(tokens, scopes=['read'])
+        await flow.http.aclose()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('raw_url,expected_htu', [
+    ('https://API.EXAMPLE.COM:443', 'https://api.example.com/'),
+    ('https://API.EXAMPLE.COM:443/v1/items%20list?a=1', 'https://api.example.com/v1/items%20list'),
+    ('https://example.com/caf\u00e9?x=2', 'https://example.com/caf%C3%A9'),
+])
+def test_dpop_and_session_htu_normalize_root_and_host(raw_url, expected_htu):
+    from poppy_agent.oauth import _proof
+    key = ec.generate_private_key(ec.SECP256R1())
+    dpop_claims = claims(_proof(key, 'get', raw_url))
+    assert dpop_claims['htu'] == expected_htu and dpop_claims['htm'] == 'GET'
+    delegation = Signer(key, 'k').delegate('https://agent.example/client.json')
+    session_claims = claims(delegation.session('https://agent.example/client.json', 'https://example.com', 's' * 24, 'u', 'GET', raw_url))
+    assert session_claims['htu'] == expected_htu
