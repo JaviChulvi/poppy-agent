@@ -8,31 +8,123 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from referencing import Registry, Resource
 
-from poppy_agent import catalog
+from poppy_agent import catalog, session
 from poppy_agent.conversation import ProtocolError, Signer
 
 
-@pytest.mark.parametrize(('version', 'coverage'), [
-    ('1.0', {'tasks': {'endpoint': 'https://example.com/tasks'}}),
-    ('0.4', {'tasks': {'endpoint': 'https://example.com/tasks'}}),
-    ('0.4', {'excluded_tasks': {'url': 'https://example.com/excluded'}}),
+def _catalog_fixture(*, shopify_business=True, shopify_platform=True, endpoint='https://example.com/mcp',
+                     business_version=None, supported_versions=None):
+    version = business_version or catalog.VERSION
+    capability = {'version': catalog.VERSION, 'spec': catalog.SPEC, 'schema': catalog.SCHEMA}
+    extension = {'version': catalog.VERSION, 'spec': catalog.EXTENSION_SPEC, 'schema': catalog.EXTENSION_SCHEMA,
+                 'extends': [catalog.CAPABILITY]}
+    business_caps = {catalog.CAPABILITY: [capability]}
+    if shopify_business:
+        business_caps[catalog.EXTENSION] = [extension]
+    platform_caps = {catalog.CAPABILITY: [capability]}
+    if shopify_platform:
+        platform_caps[catalog.EXTENSION] = [extension]
+    service = {'version': catalog.VERSION, 'transport': 'mcp', 'schema': catalog.SERVICE_SCHEMA}
+    business_ucp = {'version': version, 'capabilities': business_caps,
+                    'services': {'dev.ucp.shopping': [dict(service, endpoint=endpoint)]}}
+    if supported_versions is not None:
+        business_ucp['supported_versions'] = supported_versions
+    business = {'ucp': business_ucp}
+    platform = {'ucp': {'version': catalog.VERSION, 'capabilities': platform_caps, 'services': {'dev.ucp.shopping': [service]}}}
+    ucp_id = f'https://ucp.dev/{catalog.VERSION}/schemas/ucp.json'
+    basic = {'$schema': 'https://json-schema.org/draft/2020-12/schema', '$id': ucp_id,
+             '$defs': {'business_schema': {}, 'platform_schema': {}}}
+    base_schema = {'$schema': basic['$schema'], '$id': catalog.SCHEMA,
+                   '$defs': {'search_request': {'type': 'object', 'required': ['query']},
+                             'search_response': {'type': 'object', 'required': ['ucp', 'products']}}}
+    extension_schema = {'$schema': basic['$schema'], '$id': catalog.EXTENSION_SCHEMA,
+                        '$defs': {'dev.ucp.shopping.catalog.search': {'$defs': {
+                            'search_request': {'type': 'object', 'required': ['query']},
+                            'search_response': {'type': 'object', 'required': ['ucp', 'products']}}}}}
+    registry = (Registry()
+                .with_resource(ucp_id, Resource.from_contents(basic))
+                .with_resource(catalog.SCHEMA, Resource.from_contents(base_schema))
+                .with_resource(catalog.EXTENSION_SCHEMA, Resource.from_contents(extension_schema)))
+    return business, platform, registry
+
+
+@pytest.mark.parametrize(('version', 'coverage_doc', 'tasks_response', 'mcp_session_ended', 'expect_ok'), [
+    ('1.0', {'tasks': {'endpoint': 'https://example.com/tasks'}}, (200, {'excluded_tasks': [{'task': 'pricing'}]}), False, False),
+    ('1.0', {'tasks': {'endpoint': 'https://example.com/tasks'}}, (500, {'error': 'boom'}), False, False),
+    ('0.4', {'excluded_tasks': {'url': 'https://example.com/excluded'}}, None, False, False),
+    ('1.0', {'tasks': {'endpoint': 'https://example.com/tasks'}}, (200, {'excluded_tasks': []}), False, True),
+    ('1.0', {'tasks': {'endpoint': 'https://example.com/tasks'}}, (200, {'excluded_tasks': []}), True, False),
 ])
-def test_catalog_does_not_bypass_advertised_task_coverage(version, coverage, monkeypatch):
-    from types import SimpleNamespace
+def test_catalog_task_coverage_gate(version, coverage_doc, tasks_response, mcp_session_ended, expect_ok, monkeypatch):
+    import poppy_agent
+    monkeypatch.setattr(poppy_agent, '_rate_limits', {})
+    business, platform, registry = _catalog_fixture()
+    mcp_calls = []
+    seen_sids = []
 
-    async def discover(_):
-        return SimpleNamespace(protocol_version=version, document=coverage)
+    def handle(req):
+        if req.url.path == '/.well-known/poppy.json':
+            doc = {'protocol_version': version, 'organization': {'name': 'Example', 'domain': 'example.com'},
+                   'web': {}, 'extensions': {'ucp': [{'version': '1'}]}, **coverage_doc}
+            return httpx.Response(200, json=doc)
+        if req.url.path.endswith('oauth-protected-resource'):
+            return httpx.Response(404)
+        if req.url.host == 'example.com' and req.url.path == '/.well-known/ucp':
+            return httpx.Response(200, json=business)
+        if req.url.host == 'agent.example':
+            return httpx.Response(200, json=platform)
+        payload = req.headers['poppy-session'].split('.')[1]
+        sid = json.loads(base64.urlsafe_b64decode(payload + '=' * (-len(payload) % 4)))['sid']
+        seen_sids.append((req.method, req.url.path, sid, req.headers.get('poppy-extensions')))
+        if req.url.path == '/tasks':
+            status, body = tasks_response
+            return httpx.Response(status, json=body)
+        if req.method == 'DELETE':
+            return httpx.Response(204)
+        msg = json.loads(req.content)
+        mcp_calls.append(msg['method'])
+        if msg['method'] == 'initialize':
+            return httpx.Response(200, headers={'Mcp-Session-Id': 'sess'}, json={'jsonrpc': '2.0', 'id': 1, 'result': {'protocolVersion': '2025-11-25'}})
+        if msg['method'] == 'notifications/initialized':
+            return httpx.Response(202)
+        if mcp_session_ended:
+            return httpx.Response(200, json={'jsonrpc': '2.0', 'id': 2, 'error': {'code': -32000, 'data': {'code': 'session_ended'}}})
+        return httpx.Response(200, json={'jsonrpc': '2.0', 'id': 2, 'result': {'structuredContent': {
+            'ucp': {'version': catalog.VERSION, 'capabilities': {
+                catalog.CAPABILITY: [{'version': catalog.VERSION}],
+                catalog.EXTENSION: [{'version': catalog.VERSION}],
+            }},
+            'products': [{'id': 'shoe'}]}}})
 
-    monkeypatch.setattr(catalog, 'discover_async', discover)
+    def client(**kwargs): return httpx.AsyncClient(transport=httpx.MockTransport(handle))
+    async def resolve(host): return ['93.184.216.34']
+    async def schemas(client, roots): return registry, {}
+    monkeypatch.setattr(poppy_agent, '_safe_client', client)
+    monkeypatch.setattr(session, '_safe_client', client)
+    monkeypatch.setattr(catalog, '_safe_client', client)
+    monkeypatch.setattr(poppy_agent, '_resolve_addresses', resolve)
+    monkeypatch.setattr(catalog, '_cached_schema_registry', schemas)
     signer = Signer(ec.generate_private_key(ec.SECP256R1()), 'key')
-    with pytest.raises(ProtocolError, match='task coverage'):
-        asyncio.run(catalog.search_catalog('example.com', 'shoes',
-            platform_profile_url='https://agent.example/.well-known/ucp', client_id='https://agent.example',
-            pairwise_user_id='user', signer=signer))
+    kwargs = dict(platform_profile_url='https://agent.example/.well-known/ucp', client_id='https://agent.example',
+                  pairwise_user_id='user', signer=signer)
+    if expect_ok:
+        result = asyncio.run(catalog.search_catalog('example.com', 'shoes', **kwargs))
+        assert result['products'][0]['id'] == 'shoe'
+        assert seen_sids[0][:2] == ('GET', '/tasks')
+        assert len({item[2] for item in seen_sids}) == 1
+        assert all(item[3] == '"ucp";v="1"' for item in seen_sids)
+    else:
+        with pytest.raises(ProtocolError) as error:
+            asyncio.run(catalog.search_catalog('example.com', 'shoes', **kwargs))
+        if mcp_session_ended:
+            assert error.value.code == 'session_ended'
+            assert mcp_calls.count('tools/call') == 1
+        else:
+            assert mcp_calls == []
 
 
 @pytest.mark.parametrize('version', ['0.4', '1.0', '1.0-rsa'])
-@pytest.mark.parametrize('mode', ['combined_ask', 'sse', 'sse_cr_fragmented', 'sse_large', 'prior_rate', 'invalid_init', 'init_cancelled', 'cleanup_failure', 'cleanup_rate_limit', 'http_error', 'rpc_error', 'session_ended', 'session_ended_flat', 'rate_limit', 'rate_limit_date', 'rate_limit_invalid'])
+@pytest.mark.parametrize('mode', ['combined_ask', 'sse', 'sse_cr_fragmented', 'sse_large', 'prior_rate', 'invalid_init', 'init_cancelled', 'cleanup_failure', 'cleanup_rate_limit', 'http_error', 'rpc_error', 'session_ended', 'session_ended_flat', 'session_ended_rpc_200', 'invalid_session_rpc_200', 'rate_limit', 'rate_limit_date', 'rate_limit_invalid'])
 def test_sdk_discovery_authorization_and_mcp_stream(mode, version, monkeypatch):
     import poppy_agent
     monkeypatch.setattr(poppy_agent, '_rate_limits', {})
@@ -104,18 +196,24 @@ def test_sdk_discovery_authorization_and_mcp_stream(mode, version, monkeypatch):
         if message['method'] == 'initialize' and mode == 'invalid_init':
             return httpx.Response(200, headers={'Mcp-Session-Id': 'session'}, content=b'invalid')
         if message['method'] == 'initialize':
-            return httpx.Response(200, headers={'Mcp-Session-Id': 'session'}, json={'jsonrpc': '2.0', 'id': 1, 'result': {'protocolVersion': '2025-03-26'}})
+            assert message['params']['protocolVersion'] == '2025-11-25'
+            return httpx.Response(200, headers={'Mcp-Session-Id': 'session'}, json={'jsonrpc': '2.0', 'id': message['id'], 'result': {'protocolVersion': '2025-03-26'}})
         if message['method'] == 'notifications/initialized':
+            assert req.headers['mcp-protocol-version'] == '2025-03-26'
             return httpx.Response(200, json={})
         searches.append(req)
         if mode in ('session_ended', 'session_ended_flat') and len(searches) == 1:
             error = 'session_ended' if mode == 'session_ended_flat' else {'data': {'code': 'session_ended'}}
             return httpx.Response(400, json={'error': error})
+        if mode == 'session_ended_rpc_200' and len(searches) == 1:
+            return httpx.Response(200, json={'jsonrpc': '2.0', 'id': message['id'], 'error': {'code': -32000, 'data': {'code': 'session_ended'}}})
+        if mode == 'invalid_session_rpc_200':
+            return httpx.Response(200, json={'jsonrpc': '2.0', 'id': message['id'], 'error': {'code': -32000, 'data': {'code': 'invalid_session'}}})
         if mode == 'http_error':
             return httpx.Response(401, json={'error': 'identity_required'})
         if mode == 'rpc_error':
-            return httpx.Response(200, json={'jsonrpc': '2.0', 'id': 2, 'error': {'code': -32603}})
-        result = {'jsonrpc': '2.0', 'id': 2, 'result': {'structuredContent': {'ucp': {'version': catalog.VERSION, 'capabilities': {catalog.CAPABILITY: [{'version': catalog.VERSION}], catalog.EXTENSION: [{'version': catalog.VERSION}]}}, 'products': [{'id': 'shoe'}]}}}
+            return httpx.Response(200, json={'jsonrpc': '2.0', 'id': message['id'], 'error': {'code': -32603}})
+        result = {'jsonrpc': '2.0', 'id': message['id'], 'result': {'structuredContent': {'ucp': {'version': catalog.VERSION, 'capabilities': {catalog.CAPABILITY: [{'version': catalog.VERSION}], catalog.EXTENSION: [{'version': catalog.VERSION}]}}, 'products': [{'id': 'shoe'}]}}}
         if mode == 'combined_ask':
             result['result']['structuredContent']['ucp']['capabilities'][ask.CAPABILITY] = [{'version': ask.VERSION}]
         if mode in ('sse_cr_fragmented', 'sse_large'):
@@ -130,11 +228,12 @@ def test_sdk_discovery_authorization_and_mcp_stream(mode, version, monkeypatch):
         return httpx.Response(200, headers={'Content-Type': 'text/event-stream'}, content=('event: message\ndata: ' + json.dumps(result) + '\n\n').encode())
     def client(**kwargs): return httpx.AsyncClient(transport=httpx.MockTransport(handle))
     async def resolve(host): return ['93.184.216.34']
-    async def schemas(client): return registry, {}
+    async def schemas(client, roots): return registry, {}
     monkeypatch.setattr(poppy_agent, '_safe_client', client)
+    monkeypatch.setattr(session, '_safe_client', client)
     monkeypatch.setattr(catalog, '_safe_client', client)
     monkeypatch.setattr(poppy_agent, '_resolve_addresses', resolve)
-    monkeypatch.setattr(catalog, '_schemas', schemas)
+    monkeypatch.setattr(catalog, '_cached_schema_registry', schemas)
     kwargs = dict(platform_profile_url='https://agent.example:443/profiles/agent%20one.json?version=1&mode=public', client_id='https://agent.example',
                   pairwise_user_id='pairwise', signer=Signer(key, 'key-1'))
     async def run():
@@ -149,7 +248,7 @@ def test_sdk_discovery_authorization_and_mcp_stream(mode, version, monkeypatch):
                 with pytest.raises(RetryLater) as error:
                     await catalog.search_catalog('example.com', 'shoes', **kwargs)
                 assert error.value.retry_after is None if mode == 'rate_limit_invalid' else error.value.retry_after > 0
-        elif mode in ('combined_ask', 'sse', 'sse_cr_fragmented', 'sse_large', 'session_ended', 'session_ended_flat'):
+        elif mode in ('combined_ask', 'sse', 'sse_cr_fragmented', 'sse_large', 'session_ended', 'session_ended_flat', 'session_ended_rpc_200'):
             result = await catalog.search_catalog('example.com', 'shoes', **kwargs)
             assert result['products'][0]['id'] == 'shoe'
         elif mode == 'cleanup_rate_limit':
@@ -158,8 +257,10 @@ def test_sdk_discovery_authorization_and_mcp_stream(mode, version, monkeypatch):
                 await catalog.search_catalog('example.com', 'shoes', **kwargs)
             assert error.value.retry_after > 0
         else:
-            with pytest.raises(asyncio.CancelledError if mode == 'init_cancelled' else ProtocolError):
+            with pytest.raises(asyncio.CancelledError if mode == 'init_cancelled' else ProtocolError) as error:
                 await catalog.search_catalog('example.com', 'shoes', **kwargs)
+            if mode == 'invalid_session_rpc_200':
+                assert error.value.code == 'invalid_session'
         assert allowed == ['https://partner.example/mcp'] * (2 if mode.startswith('rate_limit') or mode == 'prior_rate' else 1)
     asyncio.run(run())
     assert any(str(r.url) == 'https://agent.example/profiles/agent%20one.json?version=1&mode=public' for r in seen)
@@ -178,11 +279,12 @@ def test_sdk_discovery_authorization_and_mcp_stream(mode, version, monkeypatch):
     if mode in ('invalid_init', 'init_cancelled'):
         assert len(requests) == 1
         return
-    assert len(requests) == (4 if mode in ('session_ended', 'session_ended_flat') else 3)
-    if mode in ('session_ended', 'session_ended_flat'):
+    assert len(requests) == (4 if mode in ('session_ended', 'session_ended_flat', 'session_ended_rpc_200') else 3)
+    if mode in ('session_ended', 'session_ended_flat', 'session_ended_rpc_200'):
         first = json.loads(base64.urlsafe_b64decode(searches[0].headers['poppy-session'].split('.')[1] + '=='))
         second = json.loads(base64.urlsafe_b64decode(searches[1].headers['poppy-session'].split('.')[1] + '=='))
         assert first['sid'] != second['sid']
+        assert json.loads(searches[0].content)['id'] != json.loads(searches[1].content)['id']
     assert all(r.headers['poppy-session'] and 'authorization' not in r.headers for r in requests)
     assert requests[-1].headers['mcp-session-id'] == 'session'
     assert json.loads(requests[-1].content)['params']['arguments']['catalog'] == {'query': 'shoes'}
@@ -196,17 +298,16 @@ def test_sdk_discovery_authorization_and_mcp_stream(mode, version, monkeypatch):
 
 
 def test_schema_loads_are_shared_between_concurrent_requests(monkeypatch):
-    monkeypatch.setattr(catalog, '_schema_cache', None)
+    monkeypatch.setattr(catalog, '_registry_cache', {})
+    monkeypatch.setattr(catalog, '_registry_pending', {})
     calls = []
-    async def load(client):
-        calls.append(client)
+    async def load(client, roots):
+        calls.append((client, roots))
         await asyncio.sleep(0)
-        value = (object(), {})
-        catalog._schema_cache = (catalog.time.monotonic() + 60, value)
-        return value
-    monkeypatch.setattr(catalog, '_load_schemas', load)
+        return object(), {}
+    monkeypatch.setattr(catalog, '_schema_registry', load)
     async def run():
-        results = await asyncio.gather(*(catalog._schemas(object()) for _ in range(20)))
+        results = await asyncio.gather(*(catalog._cached_schema_registry(object(), [catalog.SCHEMA, catalog.EXTENSION_SCHEMA]) for _ in range(20)))
         assert all(value is results[0] for value in results)
     asyncio.run(run())
     assert len(calls) == 1
@@ -215,20 +316,18 @@ def test_schema_loads_are_shared_between_concurrent_requests(monkeypatch):
 def test_schema_load_is_shared_across_event_loops(monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     import threading
-    import time
-    monkeypatch.setattr(catalog, '_schema_cache', None)
+    monkeypatch.setattr(catalog, '_registry_cache', {})
+    monkeypatch.setattr(catalog, '_registry_pending', {})
     calls = []
     barrier = threading.Barrier(2)
-    async def load(client):
-        calls.append(client)
+    async def load(client, roots):
+        calls.append((client, roots))
         await asyncio.sleep(0.05)
-        value = (object(), {})
-        catalog._schema_cache = (time.monotonic() + 60, value)
-        return value
-    monkeypatch.setattr(catalog, '_load_schemas', load)
+        return object(), {}
+    monkeypatch.setattr(catalog, '_schema_registry', load)
     def worker():
         barrier.wait()
-        return asyncio.run(catalog._schemas(object()))
+        return asyncio.run(catalog._cached_schema_registry(object(), [catalog.SCHEMA, catalog.EXTENSION_SCHEMA]))
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = list(pool.map(lambda _: worker(), range(2)))
     assert len(calls) == 1
@@ -240,7 +339,7 @@ def test_poppy_04_rejects_rsa_identity(monkeypatch):
     from cryptography.hazmat.primitives.asymmetric import rsa
     async def discover(_):
         return SimpleNamespace(protocol_version='0.4')
-    monkeypatch.setattr(catalog, 'discover_async', discover)
+    monkeypatch.setattr(session, 'discover_async', discover)
     signer = Signer(rsa.generate_private_key(public_exponent=65537, key_size=2048), 'rsa-key')
     with pytest.raises(ValueError, match='requires a P-256'):
         asyncio.run(catalog.search_catalog('example.com', 'shoes',
@@ -248,42 +347,304 @@ def test_poppy_04_rejects_rsa_identity(monkeypatch):
             pairwise_user_id='user', signer=signer))
 
 
-@pytest.mark.parametrize(('listed_url', 'endpoint'), [
-    ('https://example.com:443/mcp', 'https://example.com/mcp'),
-    ('https://example.com/%6dcp/', 'https://example.com/mcp'),
-    ('https://example.com/mcp?variant=1', 'https://example.com/mcp'),
-    ('https://example.com/mcp', 'https://example.com/foo/../mcp'),
-    ('https://example.com/mcp', 'https://example.com/foo/%2e%2e/mcp'),
-    ('https://example.com/mcp', 'https://example.com/foo/%252e%252e/mcp'),
-    ('https://example.com/foo/../mcp', 'https://example.com/mcp'),
-    ('https://example.com/foo/%2e%2e/mcp', 'https://example.com/mcp'),
-    ('https://example.com/foo/%252e%252e/mcp', 'https://example.com/mcp'),
+@pytest.mark.parametrize('endpoint', [
+    'https://example.com/foo/../mcp',
+    'https://example.com/foo/%2e%2e/mcp',
+    'https://example.com/foo/%252e%252e/mcp',
 ])
-def test_poppy_listed_mcp_endpoint_is_rejected_before_any_mcp_call(monkeypatch, listed_url, endpoint):
+def test_invalid_catalog_endpoint_is_rejected_before_any_mcp_call(monkeypatch, endpoint):
     from types import SimpleNamespace
-    entry = {'version': catalog.VERSION, 'spec': catalog.SPEC, 'schema': catalog.SCHEMA}
-    extension = {'version': catalog.VERSION, 'spec': catalog.EXTENSION_SPEC, 'schema': catalog.EXTENSION_SCHEMA, 'extends': [catalog.CAPABILITY]}
-    caps = {catalog.CAPABILITY: [entry], catalog.EXTENSION: [extension]}
-    service = {'version': catalog.VERSION, 'transport': 'mcp', 'schema': catalog.SERVICE_SCHEMA}
-    business = {'ucp': {'version': catalog.VERSION, 'capabilities': caps, 'services': {'dev.ucp.shopping': [dict(service, endpoint=endpoint)]}}}
-    platform = {'ucp': {'version': catalog.VERSION, 'capabilities': caps, 'services': {'dev.ucp.shopping': [service]}}}
-    company = SimpleNamespace(protocol_version='1.0', organization={'domain': 'example.com'}, document={'apis': [{'type': 'mcp', 'url': listed_url}]})
+    business, platform, _ = _catalog_fixture(endpoint=endpoint)
+    company = SimpleNamespace(
+        protocol_version='1.0', identifier='https://example.com',
+        source_url='https://example.com/.well-known/poppy.json',
+        organization={'domain': 'example.com'},
+        document={'extensions': {'ucp': [{'version': '1'}]}, 'apis': [{'type': 'mcp', 'url': 'https://example.com/mcp'}]},
+    )
     calls = []
     def handler(request):
         calls.append(str(request.url))
         return httpx.Response(200, json=platform)
-    def client(): return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    def client(**kwargs): return httpx.AsyncClient(transport=httpx.MockTransport(handler))
     async def discover(_): return company
     async def profile(*_): return business
     async def fetch(*_): return platform, 'https://agent.example/.well-known/ucp'
-    monkeypatch.setattr(catalog, 'discover_async', discover)
+    monkeypatch.setattr(session, 'discover_async', discover)
+    monkeypatch.setattr(session, '_safe_client', client)
     monkeypatch.setattr(catalog, '_ucp_profile', profile)
     monkeypatch.setattr(catalog, '_fetch', fetch)
     monkeypatch.setattr(catalog, '_safe_client', client)
-    with pytest.raises(ProtocolError, match='2025-06-18|Invalid catalog endpoint'):
+    with pytest.raises(ProtocolError, match='Invalid catalog endpoint'):
         asyncio.run(catalog.search_catalog('example.com', 'shoes', platform_profile_url='https://agent.example/.well-known/ucp',
             client_id='https://agent.example', pairwise_user_id='user', signer=Signer(ec.generate_private_key(ec.SECP256R1()), 'key')))
     assert calls == []
+
+
+@pytest.mark.parametrize('listed_url', [
+    'https://example.com:443/mcp',
+    'https://example.com/%6dcp/',
+    'https://example.com/mcp?variant=1',
+    'https://example.com/foo/../mcp',
+    'https://example.com/foo/%2e%2e/mcp',
+    'https://example.com/foo/%252e%252e/mcp',
+])
+@pytest.mark.parametrize('server_version', ['2025-11-25', '2025-06-18', '2025-03-26'])
+def test_poppy_listed_mcp_endpoint_negotiates_modern_mcp(monkeypatch, listed_url, server_version):
+    from types import SimpleNamespace
+    import poppy_agent
+    monkeypatch.setattr(poppy_agent, '_rate_limits', {})
+    business, platform, registry = _catalog_fixture(endpoint='https://example.com/mcp')
+    company = SimpleNamespace(
+        protocol_version='1.0', identifier='https://example.com',
+        source_url='https://example.com/.well-known/poppy.json',
+        organization={'domain': 'example.com'},
+        document={'extensions': {'ucp': [{'version': '1'}]}, 'apis': [{'type': 'mcp', 'url': listed_url}]},
+    )
+    seen = []
+    def handler(request):
+        seen.append(request)
+        if request.method == 'DELETE':
+            return httpx.Response(204)
+        msg = json.loads(request.content)
+        if msg['method'] == 'initialize':
+            assert msg['params']['protocolVersion'] == '2025-11-25'
+            return httpx.Response(200, headers={'Mcp-Session-Id': 'sess'},
+                                  json={'jsonrpc': '2.0', 'id': 1, 'result': {'protocolVersion': server_version}})
+        if msg['method'] == 'notifications/initialized':
+            assert request.headers['mcp-protocol-version'] == server_version
+            return httpx.Response(202)
+        assert request.headers['mcp-protocol-version'] == server_version
+        return httpx.Response(200, json={'jsonrpc': '2.0', 'id': 2, 'result': {'structuredContent': {
+            'ucp': {'version': catalog.VERSION, 'capabilities': {
+                catalog.CAPABILITY: [{'version': catalog.VERSION}],
+                catalog.EXTENSION: [{'version': catalog.VERSION}],
+            }},
+            'products': [{'id': 'shoe'}]}}})
+    def client(**kwargs): return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    async def discover(_): return company
+    async def profile(*_): return business
+    async def fetch(*_): return platform, 'https://agent.example/.well-known/ucp'
+    async def schemas(*_): return registry, {}
+    async def safe(*_): pass
+    monkeypatch.setattr(session, 'discover_async', discover)
+    monkeypatch.setattr(session, '_safe_client', client)
+    monkeypatch.setattr(catalog, '_ucp_profile', profile)
+    monkeypatch.setattr(catalog, '_fetch', fetch)
+    monkeypatch.setattr(catalog, '_safe_client', client)
+    monkeypatch.setattr(catalog, '_cached_schema_registry', schemas)
+    monkeypatch.setattr(catalog, '_assert_safe_url', safe)
+    signer = Signer(ec.generate_private_key(ec.SECP256R1()), 'key')
+    kwargs = dict(platform_profile_url='https://agent.example/.well-known/ucp',
+                  client_id='https://agent.example', pairwise_user_id='user', signer=signer)
+    if server_version == '2025-03-26':
+        with pytest.raises(ProtocolError, match='2025-06-18') as error:
+            asyncio.run(catalog.search_catalog('example.com', 'shoes', **kwargs))
+        assert error.value.code == 'unsupported_mcp_version'
+        assert [r.method for r in seen] == ['POST', 'DELETE']
+    else:
+        result = asyncio.run(catalog.search_catalog('example.com', 'shoes', **kwargs))
+        assert result['products'][0]['id'] == 'shoe'
+        delete_reqs = [r for r in seen if r.method == 'DELETE']
+        assert len(delete_reqs) == 1 and delete_reqs[0].headers['mcp-protocol-version'] == server_version
+
+
+@pytest.mark.parametrize('shopify_platform', [False, True])
+@pytest.mark.parametrize('response_includes_ext', [False, True])
+def test_standard_ucp_catalog_search_without_shopify_extension(monkeypatch, shopify_platform, response_includes_ext):
+    import poppy_agent
+    monkeypatch.setattr(poppy_agent, '_rate_limits', {})
+    business, platform, registry = _catalog_fixture(shopify_business=False, shopify_platform=shopify_platform)
+    loaded_roots = []
+
+    def handle(req):
+        if req.url.path == '/.well-known/poppy.json':
+            return httpx.Response(200, json={'protocol_version': '1.0', 'organization': {'name': 'Example', 'domain': 'example.com'},
+                                             'web': {}, 'extensions': {'ucp': [{'version': '1'}]}})
+        if req.url.path.endswith('oauth-protected-resource'):
+            return httpx.Response(404)
+        if req.url.host == 'example.com' and req.url.path == '/.well-known/ucp':
+            return httpx.Response(200, json=business)
+        if req.url.host == 'agent.example':
+            return httpx.Response(200, json=platform)
+        if req.method == 'DELETE':
+            return httpx.Response(204)
+        msg = json.loads(req.content)
+        if msg['method'] == 'initialize':
+            return httpx.Response(200, headers={'Mcp-Session-Id': 'sess'}, json={'jsonrpc': '2.0', 'id': 1, 'result': {'protocolVersion': '2025-11-25'}})
+        if msg['method'] == 'notifications/initialized':
+            return httpx.Response(202)
+        caps = {catalog.CAPABILITY: [{'version': catalog.VERSION}]}
+        if response_includes_ext:
+            caps[catalog.EXTENSION] = [{'version': catalog.VERSION}]
+        return httpx.Response(200, json={'jsonrpc': '2.0', 'id': 2, 'result': {'structuredContent': {
+            'ucp': {'version': catalog.VERSION, 'capabilities': caps},
+            'products': [{'id': 'tea'}]}}})
+
+    def client(**kwargs): return httpx.AsyncClient(transport=httpx.MockTransport(handle))
+    async def resolve(host): return ['93.184.216.34']
+    async def schemas(client, roots):
+        loaded_roots.append(list(roots))
+        return registry, {}
+    monkeypatch.setattr(poppy_agent, '_safe_client', client)
+    monkeypatch.setattr(session, '_safe_client', client)
+    monkeypatch.setattr(catalog, '_safe_client', client)
+    monkeypatch.setattr(poppy_agent, '_resolve_addresses', resolve)
+    monkeypatch.setattr(catalog, '_cached_schema_registry', schemas)
+    signer = Signer(ec.generate_private_key(ec.SECP256R1()), 'key')
+    kwargs = dict(platform_profile_url='https://agent.example/.well-known/ucp',
+                  client_id='https://agent.example', pairwise_user_id='user', signer=signer)
+    if response_includes_ext:
+        with pytest.raises(ProtocolError, match='not negotiated'):
+            asyncio.run(catalog.search_catalog('example.com', 'tea', **kwargs))
+    else:
+        result = asyncio.run(catalog.search_catalog('example.com', 'tea', **kwargs))
+        assert result['products'][0]['id'] == 'tea'
+    assert loaded_roots == [[catalog.SCHEMA]]
+
+
+@pytest.mark.parametrize('mode', ['same_host', 'cross_host', 'traversal', 'nested_versions', 'wrong_version'])
+def test_catalog_ucp_supported_versions_lookup(monkeypatch, mode):
+    import poppy_agent
+    monkeypatch.setattr(poppy_agent, '_rate_limits', {})
+    leaf_business, platform, registry = _catalog_fixture(shopify_business=False, shopify_platform=False)
+    if mode == 'nested_versions':
+        leaf_business['ucp']['supported_versions'] = {'2026-04-08': 'https://example.com/.well-known/ucp/2026-04-08'}
+    elif mode == 'wrong_version':
+        leaf_business['ucp']['version'] = '2026-04-08'
+    version_url = {
+        'same_host': 'https://example.com/.well-known/ucp/2026-08-25',
+        'cross_host': 'https://evil.example/.well-known/ucp/2026-08-25',
+        'traversal': 'https://example.com/.well-known/../ucp/2026-08-25',
+        'nested_versions': 'https://example.com/.well-known/ucp/2026-08-25',
+        'wrong_version': 'https://example.com/.well-known/ucp/2026-08-25',
+    }[mode]
+    root_business = {'ucp': {'version': '2026-10-01', 'supported_versions': {catalog.VERSION: version_url}}}
+    fetched_hosts = []
+
+    def handle(req):
+        fetched_hosts.append((req.url.host, req.url.path))
+        if req.url.path == '/.well-known/poppy.json':
+            return httpx.Response(200, json={'protocol_version': '1.0', 'organization': {'name': 'Example', 'domain': 'example.com'},
+                                             'web': {}, 'extensions': {'ucp': [{'version': '1'}]}})
+        if req.url.path.endswith('oauth-protected-resource'):
+            return httpx.Response(404)
+        if req.url.host == 'example.com' and req.url.path == '/.well-known/ucp':
+            return httpx.Response(200, json=root_business)
+        if req.url.host == 'example.com' and req.url.path == '/.well-known/ucp/2026-08-25':
+            return httpx.Response(200, json=leaf_business)
+        if req.url.host == 'agent.example':
+            return httpx.Response(200, json=platform)
+        if req.method == 'DELETE':
+            return httpx.Response(204)
+        msg = json.loads(req.content)
+        if msg['method'] == 'initialize':
+            return httpx.Response(200, headers={'Mcp-Session-Id': 'sess'}, json={'jsonrpc': '2.0', 'id': 1, 'result': {'protocolVersion': '2025-11-25'}})
+        if msg['method'] == 'notifications/initialized':
+            return httpx.Response(202)
+        return httpx.Response(200, json={'jsonrpc': '2.0', 'id': 2, 'result': {'structuredContent': {
+            'ucp': {'version': catalog.VERSION, 'capabilities': {catalog.CAPABILITY: [{'version': catalog.VERSION}]}},
+            'products': [{'id': 'tea'}]}}})
+
+    def client(**kwargs): return httpx.AsyncClient(transport=httpx.MockTransport(handle))
+    async def resolve(host): return ['93.184.216.34']
+    async def schemas(client, roots): return registry, {}
+    monkeypatch.setattr(poppy_agent, '_safe_client', client)
+    monkeypatch.setattr(session, '_safe_client', client)
+    monkeypatch.setattr(catalog, '_safe_client', client)
+    monkeypatch.setattr(poppy_agent, '_resolve_addresses', resolve)
+    monkeypatch.setattr(catalog, '_cached_schema_registry', schemas)
+    signer = Signer(ec.generate_private_key(ec.SECP256R1()), 'key')
+    kwargs = dict(platform_profile_url='https://agent.example/.well-known/ucp',
+                  client_id='https://agent.example', pairwise_user_id='user', signer=signer)
+    if mode == 'same_host':
+        result = asyncio.run(catalog.search_catalog('example.com', 'tea', **kwargs))
+        assert result['products'][0]['id'] == 'tea'
+        assert ('example.com', '/.well-known/ucp/2026-08-25') in fetched_hosts
+    else:
+        with pytest.raises(ProtocolError):
+            asyncio.run(catalog.search_catalog('example.com', 'tea', **kwargs))
+        assert not any(host == 'evil.example' for host, _ in fetched_hosts)
+
+
+@pytest.mark.parametrize(('listed_url', 'endpoint', 'expected'), [
+    ('https://example.com:443/mcp', 'https://example.com/mcp', True),
+    ('https://example.com/%6dcp/', 'https://example.com/mcp', True),
+    ('https://example.com/mcp?variant=1', 'https://example.com/mcp', True),
+    ('https://example.com/mcp%3Ffoo', 'https://example.com/mcp', True),
+    ('https://example.com/mcp%23bar', 'https://example.com/mcp', True),
+    ('https://example.com/foo/../mcp', 'https://example.com/mcp', True),
+    ('https://example.com/foo/%2e%2e/mcp', 'https://example.com/mcp', True),
+    ('https://example.com/foo/%252e%252e/mcp', 'https://example.com/mcp', True),
+    ('https://example.com/café', 'https://example.com/caf%C3%A9', True),
+    ('https://bücher.example/mcp', 'https://xn--bcher-kva.example/mcp', True),
+    ('https://example.com/other%20tool', 'https://example.com/mcp', False),
+    ('https://example.com/other%3Ftool', 'https://example.com/mcp', False),
+    ('https://example.com/other%23tool', 'https://example.com/mcp', False),
+])
+def test_is_listed_mcp_endpoint_classification(listed_url, endpoint, expected):
+    from types import SimpleNamespace
+    company = SimpleNamespace(document={'apis': [{'type': 'mcp', 'url': listed_url}]})
+    assert catalog._is_listed_mcp_endpoint(endpoint, company) is expected
+
+
+def test_initialize_session_ended_cleans_up_first_session_and_rotates_id(monkeypatch):
+    import poppy_agent
+    monkeypatch.setattr(poppy_agent, '_rate_limits', {})
+    business, platform, registry = _catalog_fixture(shopify_business=False, shopify_platform=False)
+    init_calls = []
+    deletes = []
+    rpc_ids = []
+
+    def handle(req):
+        if req.url.path == '/.well-known/poppy.json':
+            return httpx.Response(200, json={'protocol_version': '1.0', 'organization': {'name': 'Example', 'domain': 'example.com'},
+                                             'web': {}, 'extensions': {'ucp': [{'version': '1'}]}})
+        if req.url.path.endswith('oauth-protected-resource'):
+            return httpx.Response(404)
+        if req.url.host == 'example.com' and req.url.path == '/.well-known/ucp':
+            return httpx.Response(200, json=business)
+        if req.url.host == 'agent.example':
+            return httpx.Response(200, json=platform)
+        payload = req.headers['poppy-session'].split('.')[1]
+        sid = json.loads(base64.urlsafe_b64decode(payload + '=' * (-len(payload) % 4)))['sid']
+        if req.method == 'DELETE':
+            deletes.append((req.headers['mcp-session-id'], sid))
+            return httpx.Response(204)
+        msg = json.loads(req.content)
+        if 'id' in msg:
+            rpc_ids.append(msg['id'])
+        if msg['method'] == 'initialize':
+            assert 'mcp-session-id' not in req.headers
+            init_calls.append(sid)
+            if len(init_calls) == 1:
+                return httpx.Response(200, headers={'Mcp-Session-Id': 'sess-1'},
+                                      json={'jsonrpc': '2.0', 'id': msg['id'], 'error': {'code': -32000, 'data': {'code': 'session_ended'}}})
+            return httpx.Response(200, headers={'Mcp-Session-Id': 'sess-2'},
+                                  json={'jsonrpc': '2.0', 'id': msg['id'], 'result': {'protocolVersion': '2025-11-25'}})
+        if msg['method'] == 'notifications/initialized':
+            assert req.headers['mcp-session-id'] == 'sess-2'
+            return httpx.Response(202)
+        assert req.headers['mcp-session-id'] == 'sess-2'
+        return httpx.Response(200, json={'jsonrpc': '2.0', 'id': msg['id'], 'result': {'structuredContent': {
+            'ucp': {'version': catalog.VERSION, 'capabilities': {catalog.CAPABILITY: [{'version': catalog.VERSION}]}},
+            'products': [{'id': 'tea'}]}}})
+
+    def client(**kwargs): return httpx.AsyncClient(transport=httpx.MockTransport(handle))
+    async def resolve(host): return ['93.184.216.34']
+    async def schemas(client, roots): return registry, {}
+    monkeypatch.setattr(poppy_agent, '_safe_client', client)
+    monkeypatch.setattr(session, '_safe_client', client)
+    monkeypatch.setattr(catalog, '_safe_client', client)
+    monkeypatch.setattr(poppy_agent, '_resolve_addresses', resolve)
+    monkeypatch.setattr(catalog, '_cached_schema_registry', schemas)
+    signer = Signer(ec.generate_private_key(ec.SECP256R1()), 'key')
+    result = asyncio.run(catalog.search_catalog(
+        'example.com', 'tea', platform_profile_url='https://agent.example/.well-known/ucp',
+        client_id='https://agent.example', pairwise_user_id='user', signer=signer))
+    assert result['products'][0]['id'] == 'tea'
+    assert len(init_calls) == 2 and init_calls[0] != init_calls[1]
+    assert len(rpc_ids) == 3 and len(set(rpc_ids)) == 3
+    assert deletes == [('sess-1', init_calls[0]), ('sess-2', init_calls[1])]
 
 
 def test_catalog_discovery_respects_metadata_retry_after(monkeypatch):

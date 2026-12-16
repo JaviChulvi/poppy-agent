@@ -122,3 +122,76 @@ def test_schema_fetches_coalesce_and_cache_by_root(monkeypatch):
         await catalog._cached_schema_registry(object(), [catalog.SCHEMA])
     asyncio.run(run())
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize('server_version', ['2025-11-25', '2025-06-18', '2025-03-26'])
+def test_ask_supports_ucp_supported_versions_and_listed_mcp_negotiation(monkeypatch, server_version):
+    cap = {'version': ask.VERSION, 'spec': ask.SPEC, 'schema': ask.SCHEMA}
+    service = {'version': ask.VERSION, 'transport': 'mcp', 'schema': ask.SERVICE_SCHEMA}
+    leaf_profile = {'ucp': {'version': ask.VERSION, 'capabilities': {ask.CAPABILITY: [cap]},
+                            'services': {'dev.ucp.common': [dict(service, endpoint='https://example.com/mcp')]}}}
+    root_profile = {'ucp': {'version': '2026-10-01',
+                            'supported_versions': {ask.VERSION: 'https://example.com/.well-known/ucp/2026-08-25'}}}
+    platform = {'ucp': {'version': ask.VERSION, 'capabilities': {ask.CAPABILITY: [cap]},
+                        'services': {'dev.ucp.common': [service]}}}
+    company = SimpleNamespace(
+        protocol_version='1.0', identifier='https://example.com', source_url='https://example.com/.well-known/poppy.json',
+        organization={'domain': 'example.com'},
+        document={'extensions': {'ucp': [{'version': '1'}]},
+                  'apis': [{'type': 'mcp', 'url': 'https://example.com/mcp'}],
+                  'agent': {'protocols': [{'type': 'ucp', 'endpoint': 'https://example.com/.well-known/ucp'}]}})
+    seen_versions = []
+
+    def handle(req):
+        if req.method == 'DELETE':
+            seen_versions.append(('DELETE', req.headers['mcp-protocol-version']))
+            return httpx.Response(204)
+        msg = json.loads(req.content)
+        if msg['method'] == 'initialize':
+            assert msg['params']['protocolVersion'] == '2025-11-25'
+            return httpx.Response(200, headers={'Mcp-Session-Id': 'sess'},
+                                  json={'jsonrpc': '2.0', 'id': 1, 'result': {'protocolVersion': server_version}})
+        if msg['method'] == 'notifications/initialized':
+            seen_versions.append(('notify', req.headers['mcp-protocol-version']))
+            return httpx.Response(202)
+        seen_versions.append(('call', req.headers['mcp-protocol-version']))
+        return httpx.Response(200, json={'jsonrpc': '2.0', 'id': 2, 'result': {'structuredContent': {
+            'ucp': {'version': ask.VERSION, 'capabilities': {ask.CAPABILITY: [{'version': ask.VERSION}]}},
+            'answer': {'plain': 'Ships worldwide.'}, 'messages': [], 'links': []}}})
+
+    def client(**kwargs): return httpx.AsyncClient(transport=httpx.MockTransport(handle))
+    async def discover(_): return company
+    async def business(*_): return root_profile
+    async def fetch(_client, url, _auth):
+        if url == 'https://example.com/.well-known/ucp/2026-08-25':
+            return leaf_profile, url
+        return platform, url
+    async def safe(*_): pass
+    ucp_id = f'https://ucp.dev/{ask.VERSION}/schemas/ucp.json'
+    def resource(id, defs): return Resource.from_contents({'$schema': 'https://json-schema.org/draft/2020-12/schema', '$id': id, '$defs': defs})
+    registry = Registry().with_resource(ucp_id, resource(ucp_id, {'business_schema': {}, 'platform_schema': {}})).with_resource(ask.SCHEMA, resource(ask.SCHEMA, {'ask_request': {}, 'ask_response': {}}))
+    async def schemas(*_): return registry, {}
+
+    monkeypatch.setattr(session, 'discover_async', discover)
+    monkeypatch.setattr(session, '_safe_client', client)
+    monkeypatch.setattr(session, '_assert_safe_url', safe)
+    monkeypatch.setattr(session, '_rate_limited', lambda *_: 0)
+    monkeypatch.setattr(ask, '_safe_client', client)
+    monkeypatch.setattr(ask, '_ucp_profile', business)
+    monkeypatch.setattr(ask, '_fetch', fetch)
+    monkeypatch.setattr(ask, '_cached_schema_registry', schemas)
+    monkeypatch.setattr(ask, '_assert_safe_url', safe)
+    monkeypatch.setattr(catalog, '_assert_safe_url', safe)
+    monkeypatch.setattr(catalog, '_rate_limited', lambda *_: 0)
+    signer = Signer(ec.generate_private_key(ec.SECP256R1()), 'key')
+    kwargs = {'platform_profile_url': 'https://agent.example/profile', 'client_id': 'https://agent.example/client',
+              'pairwise_user_id': 'user', 'signer': signer}
+    if server_version == '2025-03-26':
+        with pytest.raises(ProtocolError, match='2025-06-18') as error:
+            asyncio.run(ask.ask_business('example.com', 'Do you ship worldwide?', **kwargs))
+        assert error.value.code == 'unsupported_mcp_version'
+        assert seen_versions == [('DELETE', '2025-11-25')]
+    else:
+        answer = asyncio.run(ask.ask_business('example.com', 'Do you ship worldwide?', **kwargs))
+        assert answer.answer == 'Ships worldwide.'
+        assert seen_versions == [('notify', server_version), ('call', server_version), ('DELETE', server_version)]
