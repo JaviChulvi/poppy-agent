@@ -411,3 +411,110 @@ def test_operation_approval_binds_original_task_and_coverage(monkeypatch):
             await conv.retry_operation()
             assert posts[1] == posts[2]
     asyncio.run(run())
+
+
+def test_operations_poppy_extensions_constant_across_tasks_and_rotates_sid_on_mode_change(monkeypatch):
+    import base64
+    import poppy_agent.oauth as oauth
+    import poppy_agent.session as sessions
+    from poppy_agent.oauth import Tokens
+
+    seen = []
+    def jwt_sid(request):
+        payload = request.headers['poppy-session'].split('.')[1]
+        return json.loads(base64.urlsafe_b64decode(payload + '=' * (-len(payload) % 4)))['sid']
+
+    async def discover(domain):
+        return SimpleNamespace(identifier='https://issuer.example', protocol_version='1.0', document={
+            'organization': {'name': 'Example', 'domain': 'example.com'},
+            'tasks': {'endpoint': 'https://example.com/tasks'},
+            'extensions': {'operations': [{'version': '3'}]},
+            'agent': {'protocols': [{'type': 'poppy', 'endpoint': 'https://example.com/conversations'}]}})
+    async def safe(url): pass
+    async def resource(*args, **kwargs): return None
+    async def handler(request):
+        seen.append((request.url.path, jwt_sid(request), request.headers.get('poppy-extensions')))
+        if request.url.path == '/tasks':
+            return httpx.Response(200, json={'excluded_tasks': []})
+        return httpx.Response(201 if request.url.path == '/conversations' else 200, json={
+            'conversation_id': 'conv', 'cursor': 'c1', 'events': [],
+            'has_more': False, 'working': False, 'closed': False, 'handoff': 'none', 'responder': 'agent'})
+    monkeypatch.setattr(poppy_agent, 'discover_async', discover)
+    monkeypatch.setattr(poppy_agent, '_assert_safe_url', safe)
+    monkeypatch.setattr(sessions, '_assert_safe_url', safe)
+    monkeypatch.setattr(sessions, '_rate_limited', lambda *args: 0)
+    monkeypatch.setattr(oauth, '_resource_for_server', resource)
+    monkeypatch.setattr(poppy_agent, '_safe_client', lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+
+    async def run():
+        signer = Signer(ec.generate_private_key(ec.SECP256R1()), 'key')
+        args = dict(client_id='https://agent.example/id', pairwise_user_id='user', signer=signer)
+        # 1. tasks + send share sid and both declare operations v3; attach_account rotates sid and drops extension.
+        async with SignedOutConversation('example.com', enable_operations=True, **args) as conv:
+            with pytest.raises(AttributeError):
+                conv.enable_operations = False
+            await conv.task_coverage()
+            await conv.send('Hello', wait=0)
+            sid_before = conv.sid
+            token = Tokens('tok', 'Bearer', 'ref', frozenset({'orders:read'}), None,
+                           issuer='https://issuer.example', client_id='https://agent.example/id', user_id='user')
+            await conv.attach_account(token, account_key='acct', required_scopes={'orders:read'}, authorize_account=lambda *_: True)
+            assert conv.sid != sid_before
+            await conv.read_events(wait=0)
+        # 2. tasks + start_direct rotates sid before direct coverage and send.
+        async with SignedOutConversation('example.com', enable_operations=True, **args) as conv:
+            await conv.task_coverage()
+            sid_before = conv.sid
+            await conv.start_direct('parent', text='Hello', wait=0)
+            assert conv.sid != sid_before
+        # 3. enable_operations=False keeps the same sid on attach_account.
+        async with SignedOutConversation('example.com', enable_operations=False, **args) as conv:
+            await conv.send('Hello', wait=0)
+            sid_before = conv.sid
+            token = Tokens('tok', 'Bearer', 'ref', frozenset({'orders:read'}), None,
+                           issuer='https://issuer.example', client_id='https://agent.example/id', user_id='user')
+            await conv.attach_account(token, account_key='acct', required_scopes={'orders:read'}, authorize_account=lambda *_: True)
+            assert conv.sid == sid_before
+    asyncio.run(run())
+
+    by_sid = {}
+    for path, sid, ext in seen:
+        by_sid.setdefault(sid, set()).add(ext)
+    assert all(len(exts) == 1 for exts in by_sid.values())
+    assert seen[0][0] == '/tasks' and seen[0][2] == '"operations";v="3"'
+    assert seen[1][0] == '/conversations' and seen[1][1] == seen[0][1] and seen[1][2] == '"operations";v="3"'
+    assert seen[2][0] == '/tasks' and seen[2][1] != seen[0][1] and seen[2][2] is None
+    assert seen[3][0] == '/conversations/conv/events' and seen[3][1] == seen[2][1] and seen[3][2] is None
+
+
+def test_failed_coverage_blocks_checkpoint_restoration_on_used_sid(monkeypatch):
+    import poppy_agent.session as sessions
+    from poppy_agent.conversation import ProtocolError
+
+    async def discover(domain):
+        return SimpleNamespace(identifier='https://issuer.example', protocol_version='1.0', document={
+            'organization': {'name': 'Example', 'domain': 'example.com'},
+            'tasks': {'endpoint': 'https://example.com/tasks'},
+            'extensions': {'operations': [{'version': '3'}]},
+            'agent': {'protocols': [{'type': 'poppy', 'endpoint': 'https://example.com/conversations'}]}})
+    async def safe(url): pass
+    async def handler(request):
+        return httpx.Response(500, json={'error': 'server_error'})
+    monkeypatch.setattr(poppy_agent, 'discover_async', discover)
+    monkeypatch.setattr(poppy_agent, '_assert_safe_url', safe)
+    monkeypatch.setattr(sessions, '_assert_safe_url', safe)
+    monkeypatch.setattr(sessions, '_rate_limited', lambda *args: 0)
+    monkeypatch.setattr(poppy_agent, '_safe_client', lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+
+    checkpoint = {'version': 2, 'domain': 'example.com', 'client_id': 'https://agent.example/id',
+                  'issuer': 'https://issuer.example', 'endpoint': 'https://example.com/conversations',
+                  'user_id': 'user', 'account_key': None, 'conversation_id': 'conv', 'cursor': 'c1',
+                  'protocol_version': '1.0'}
+    async def run():
+        signer = Signer(ec.generate_private_key(ec.SECP256R1()), 'key')
+        async with SignedOutConversation('example.com', client_id='https://agent.example/id', pairwise_user_id='user', signer=signer, enable_operations=True) as conv:
+            with pytest.raises(ProtocolError):
+                await conv.task_coverage()
+            with pytest.raises(ValueError, match='fresh signed-out session'):
+                conv.resume_checkpoint(checkpoint)
+    asyncio.run(run())

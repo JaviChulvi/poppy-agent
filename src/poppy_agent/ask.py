@@ -92,7 +92,7 @@ async def ask_business(
     _validate_platform_url(platform_profile_url)
     async with SignedOutSession(domain, client_id=client_id, pairwise_user_id=pairwise_user_id,
                                 signer=signer, authorize_destination=authorize_destination,
-                                allow_legacy_openapi=True) as session:
+                                allow_legacy_openapi=True, extensions='"ucp";v="1"') as session:
         company = session.company
         _advertised(company)
         business = await _ucp_profile(company, None, None)

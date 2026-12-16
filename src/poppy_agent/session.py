@@ -18,6 +18,146 @@ from .conversation import ProtocolError, RetryLater
 
 
 _SSE_LINE_END = re.compile(rb'[\r\n]')
+_SF_STRING = r'"((?:[\x20\x21\x23-\x5b\x5d-\x7e]|\\["\\])+)"'
+_EXTENSION_ITEM = re.compile(rf'{_SF_STRING}; *v={_SF_STRING}')
+_EXTENSION_SEP = re.compile(r'[ \t]*,[ \t]*')
+_AUTH_TOKEN = r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+"
+_AUTH_PARAM = re.compile(rf'({_AUTH_TOKEN})[ \t]*=[ \t]*(?:"((?:[\x20\x21\x23-\x5b\x5d-\x7e\t]|\\[\x20-\x7e\t])*)"|({_AUTH_TOKEN}))')
+_AUTH_SCHEME = re.compile(rf'({_AUTH_TOKEN})(?=[ \t,]|$)')
+
+
+def _parse_poppy_extensions(header):
+    if not isinstance(header, str) or not header or len(header) > 2048 or not header.isascii():
+        raise ValueError('Invalid Poppy-Extensions header')
+    pos, items, seen = 0, [], set()
+    while True:
+        match = _EXTENSION_ITEM.match(header, pos)
+        if match is None:
+            raise ValueError('Invalid Poppy-Extensions header')
+        name = re.sub(r'\\(["\\])', r'\1', match.group(1))
+        version = re.sub(r'\\(["\\])', r'\1', match.group(2))
+        if not name or not version or name in seen:
+            raise ValueError('Invalid Poppy-Extensions header')
+        seen.add(name)
+        items.append((name, version))
+        pos = match.end()
+        if pos == len(header):
+            return tuple(items)
+        sep = _EXTENSION_SEP.match(header, pos)
+        if sep is None or sep.end() == len(header):
+            raise ValueError('Invalid Poppy-Extensions header')
+        pos = sep.end()
+
+
+def _parse_auth_challenges(text):
+    challenges = []
+    text = text[:2048]
+    pos, n = 0, len(text)
+    while pos < n:
+        while pos < n and text[pos] in ' \t,':
+            pos += 1
+        if pos >= n:
+            break
+        scheme_match = _AUTH_SCHEME.match(text, pos)
+        if scheme_match is None:
+            break
+        scheme = scheme_match.group(1).lower()
+        pos = scheme_match.end()
+        params = {}
+        while pos < n and text[pos] in ' \t':
+            pos += 1
+        if pos < n and text[pos] != ',':
+            if _AUTH_PARAM.match(text, pos) is None:
+                while pos < n and text[pos] != ',':
+                    pos += 1
+            else:
+                while True:
+                    param = _AUTH_PARAM.match(text, pos)
+                    if param is None:
+                        break
+                    key = param.group(1).lower()
+                    val = re.sub(r'\\(.)', r'\1', param.group(2)) if param.group(2) is not None else param.group(3)
+                    params.setdefault(key, val)
+                    pos = param.end()
+                    while pos < n and text[pos] in ' \t':
+                        pos += 1
+                    if pos >= n or text[pos] != ',':
+                        break
+                    next_pos = pos + 1
+                    while next_pos < n and text[next_pos] in ' \t':
+                        next_pos += 1
+                    if _AUTH_PARAM.match(text, next_pos) is None:
+                        pos = next_pos
+                        break
+                    pos = next_pos
+        challenges.append((scheme, params))
+    return challenges
+
+
+def _extract_auth_challenge(headers, *, preferred_scheme=None):
+    raw = headers.get('www-authenticate', '')
+    if not isinstance(raw, str) or not raw:
+        return None, None, None
+    challenges = [c for c in _parse_auth_challenges(raw) if c[0] in ('bearer', 'dpop')]
+    if not challenges:
+        return None, None, None
+    chosen = next((c for c in challenges if preferred_scheme and c[0] == preferred_scheme), challenges[0])[1]
+    error = chosen.get('error')
+    error = error if error in ('invalid_token', 'insufficient_scope') else None
+    scope = chosen.get('scope')
+    required_scope = scope if isinstance(scope, str) and 1 <= len(scope) <= 512 and re.fullmatch(r'[\x21\x23-\x5b\x5d-\x7e ]+', scope) else None
+    metadata = chosen.get('resource_metadata')
+    metadata_url = (metadata if isinstance(metadata, str) and 1 <= len(metadata) <= 1024
+                    and not any(c.isspace() or c == '"' for c in metadata) and _is_https_url(metadata) else None)
+    return error, required_scope, metadata_url
+
+
+async def _iter_sse_payloads(response, *, too_large_message='Response too large'):
+    content = bytearray()
+    total = scan = last_yield = lines_processed = 0
+    first_line, skip_lf = True, False
+    event_data = []
+    async for chunk in response.aiter_bytes():
+        total += len(chunk)
+        if total > 1024 * 1024:
+            raise ProtocolError(too_large_message)
+        content.extend(chunk)
+        if total - last_yield >= 65536:
+            last_yield = total
+            await asyncio.sleep(0)
+        start = 0
+        while True:
+            if skip_lf:
+                if start == len(content):
+                    scan = start
+                    break
+                if content[start] == 10:
+                    start += 1
+                scan, skip_lf = start, False
+            match = _SSE_LINE_END.search(content, scan)
+            if match is None:
+                scan = len(content)
+                break
+            end = match.start()
+            line = bytes(content[start:end])
+            skip_lf = content[end] == 13
+            start = scan = end + 1
+            if first_line:
+                line, first_line = line.removeprefix(b'\xef\xbb\xbf'), False
+            lines_processed += 1
+            if lines_processed % 256 == 0:
+                await asyncio.sleep(0)
+            if line.startswith(b'data:'):
+                value = line[5:]
+                event_data.append(value[1:] if value.startswith(b' ') else value)
+            elif not line:
+                payload = b'\n'.join(event_data)
+                event_data.clear()
+                if payload:
+                    yield payload
+        if start:
+            del content[:start]
+            scan -= start
 
 
 @dataclass
@@ -154,12 +294,29 @@ def _page_excluded(url, company, client_id, skill_index):
 class SignedOutSession:
     """A host-owned signed-out session for authorized reads and explicit feedback."""
 
-    def __init__(self, domain, *, client_id, pairwise_user_id, signer, authorize_destination=None, allow_legacy_openapi=False):
+    def __init__(self, domain, *, client_id, pairwise_user_id, signer, authorize_destination=None, allow_legacy_openapi=False, extensions=None):
+        self._extension_pairs = _parse_poppy_extensions(extensions) if extensions is not None else ()
+        self._extensions = extensions
         self.domain, self.client_id = domain, client_id
         self.pairwise_user_id, self.signer = pairwise_user_id, signer
         self.authorize_destination = authorize_destination
         self.allow_legacy_openapi = allow_legacy_openapi
         self._lock = asyncio.Lock()
+
+    @property
+    def extensions(self):
+        return self._extensions
+
+    def _check_advertised_extensions(self, company):
+        if not self._extension_pairs:
+            return
+        advertised = company.document.get('extensions')
+        if not isinstance(advertised, dict):
+            raise ValueError('Declared extension is not advertised by the company')
+        for name, version in self._extension_pairs:
+            entries = advertised.get(name)
+            if not isinstance(entries, list) or not any(isinstance(item, dict) and item.get('version') == version for item in entries):
+                raise ValueError('Declared extension is not advertised by the company')
 
     async def __aenter__(self):
         self.company = await discover_async(self.domain)
@@ -168,6 +325,7 @@ class SignedOutSession:
                 raise ValueError('Signed-out sessions require Poppy 1.x or explicit 0.4 OpenAPI opt-in')
             if not (isinstance(self.signer.key, ec.EllipticCurvePrivateKey) and isinstance(self.signer.key.curve, ec.SECP256R1)):
                 raise ValueError('Poppy 0.4 requires a P-256 identity key')
+        self._check_advertised_extensions(self.company)
         self.company_host = self.company.organization['domain'].lower().rstrip('.')
         if self.company_host != self.domain.lower().rstrip('.'):
             if self.authorize_destination is None:
@@ -241,6 +399,8 @@ class SignedOutSession:
                                 headers.update({'Poppy-Version': '1.0',
                                                 'Poppy-Session': self.delegation.session(self.client_id, self.company.identifier,
                                                                                          self.sid, self.user_id, 'GET', url, None)})
+                                if self.extensions:
+                                    headers['Poppy-Extensions'] = self.extensions
                             async with _safe_client() as client:
                                 async with client.stream('GET', url, headers=headers, follow_redirects=False, timeout=20) as response:
                                     if response.status_code == 429:
@@ -355,6 +515,9 @@ class SignedOutSession:
                    'Poppy-Session': self.delegation.session(self.client_id, self.company.identifier,
                                                             self.sid, self.user_id, method, url,
                                                             tokens.access_token if tokens else None)}
+        extensions = getattr(self, 'extensions', None)
+        if extensions:
+            headers['Poppy-Extensions'] = extensions
         if mcp_headers:
             headers.update(mcp_headers)
         if tokens:
@@ -385,67 +548,22 @@ class SignedOutSession:
                     raise RetryLater(float('inf') if remaining is None else remaining)
                 if response.headers.get('content-encoding', 'identity').lower().strip() != 'identity':
                     raise ProtocolError('Compressed response is not supported', status_code=response.status_code)
-                content = bytearray()
                 is_sse = (mcp_body is not None and response.status_code == 200 and
                           response.headers.get('content-type', '').lower().split(';')[0].strip() == 'text/event-stream')
-                total = scan = last_yield = 0
-                event_data = []
-                lines_processed = 0
-                first_line = True
-                skip_lf = False
-                async for chunk in response.aiter_bytes():
-                    total += len(chunk)
-                    if total > 1024 * 1024:
-                        raise ProtocolError('Response too large')
-                    content.extend(chunk)
-                    if is_sse and total - last_yield >= 65536:
-                        last_yield = total
-                        await asyncio.sleep(0)
-                    if not is_sse:
-                        continue
-                    start = 0
-                    while True:
-                        if skip_lf:
-                            if start == len(content):
-                                scan = start
-                                break
-                            if content[start] == 10:
-                                start += 1
-                            scan = start
-                            skip_lf = False
-                        match = _SSE_LINE_END.search(content, scan)
-                        if match is None:
-                            scan = len(content)
-                            break
-                        end = match.start()
-                        line = bytes(content[start:end])
-                        skip_lf = content[end] == 13
-                        start = scan = end + 1
-                        if first_line:
-                            line = line.removeprefix(b'\xef\xbb\xbf')
-                            first_line = False
-                        lines_processed += 1
-                        if lines_processed % 256 == 0:
-                            await asyncio.sleep(0)
-                        if line.startswith(b'data:'):
-                            value = line[5:]
-                            event_data.append(value[1:] if value.startswith(b' ') else value)
-                        elif not line:
-                            payload = b'\n'.join(event_data)
-                            event_data.clear()
-                            if not payload:
-                                continue
-                            try:
-                                message = json.loads(payload)
-                            except (ValueError, UnicodeDecodeError) as exc:
-                                raise ProtocolError('Invalid MCP event') from exc
-                            if isinstance(message, dict) and message.get('id') == mcp_body.get('id') and ('result' in message or 'error' in message):
-                                return SessionResponse(response.status_code, message, None if tokens else dict(response.headers))
-                    if start:
-                        del content[:start]
-                        scan -= start
                 if is_sse:
+                    async for payload in _iter_sse_payloads(response):
+                        try:
+                            message = json.loads(payload)
+                        except (ValueError, UnicodeDecodeError) as exc:
+                            raise ProtocolError('Invalid MCP event') from exc
+                        if isinstance(message, dict) and message.get('id') == mcp_body.get('id') and ('result' in message or 'error' in message):
+                            return SessionResponse(response.status_code, message, None if tokens else dict(response.headers))
                     raise ProtocolError('MCP stream ended without a response')
+                content = bytearray()
+                async for chunk in response.aiter_bytes():
+                    content.extend(chunk)
+                    if len(content) > 1024 * 1024:
+                        raise ProtocolError('Response too large')
                 if 300 <= response.status_code < 400:
                     raise ProtocolError('Redirect refused', status_code=response.status_code)
                 if body is not None and response.status_code == 204 and method == 'POST':
@@ -457,21 +575,16 @@ class SignedOutSession:
                 if capture_challenge and response.status_code in (401, 403):
                     return SessionResponse(response.status_code, None, dict(response.headers))
                 error = required_scope = metadata_url = None
-                if tokens and response.status_code in (401, 403):
-                    challenge = response.headers.get('www-authenticate', '')[:2048]
-                    match = re.search(r'\berror\s*=\s*"(invalid_token|insufficient_scope)"', challenge)
-                    scope = re.search(r'\bscope\s*=\s*"([\x21\x23-\x5b\x5d-\x7e ]{1,512})"', challenge)
-                    metadata = re.search(r'\bresource_metadata\s*=\s*"([^"\s]{1,1024})"', challenge)
-                    error = match.group(1) if match else None
-                    required_scope = scope.group(1) if scope else None
-                    if metadata and _is_https_url(metadata.group(1)):
-                        metadata_url = metadata.group(1)
+                parse_auth_challenge = response.status_code in (401, 403) and (tokens or mcp_body is not None)
+                if parse_auth_challenge:
+                    preferred = tokens.token_type.lower() if tokens and isinstance(tokens.token_type, str) else None
+                    error, required_scope, metadata_url = _extract_auth_challenge(response.headers, preferred_scheme=preferred)
                     if not content:
                         return SessionResponse(response.status_code, None, None, error, required_scope, metadata_url)
                 try:
                     data = json.loads(content)
                 except (ValueError, UnicodeDecodeError) as exc:
-                    if tokens and response.status_code in (401, 403):
+                    if parse_auth_challenge:
                         return SessionResponse(response.status_code, None, None, error, required_scope, metadata_url)
                     if mcp_body is not None and mcp_body.get('method') == 'server/discover' and response.status_code in (400, 404, 405):
                         return SessionResponse(response.status_code, None, dict(response.headers), error, required_scope, metadata_url)
@@ -503,9 +616,19 @@ class SignedOutSession:
         if not recover:
             raise ProtocolError('Company rejected retry', status_code=400, code=error)
         if error == 'version_unsupported':
-            await self._rediscover_version()
+            if mcp_body is not None or mcp_cleanup:
+                try:
+                    await self._rediscover_version()
+                except Exception as exc:
+                    if isinstance(exc, ProtocolError):
+                        raise
+                    raise ProtocolError('Company version is unsupported', status_code=400, code='version_unsupported') from exc
+            else:
+                await self._rediscover_version()
         self.sid = secrets.token_urlsafe(24)
         self._coverage_sid = None
+        if mcp_body is not None or mcp_cleanup:
+            raise ProtocolError('Session changed; start a new MCP client after checking task coverage', status_code=400, code=error)
         raise ProtocolError('Session changed; check task coverage again', status_code=400, code='coverage_required')
 
     async def _rediscover_version(self):
@@ -518,6 +641,10 @@ class SignedOutSession:
             if self.authorize_destination is None:
                 raise ValueError('Company discovery redirected to a different domain')
             await _authorize_url(company.source_url, self.authorize_destination)
+        try:
+            self._check_advertised_extensions(company)
+        except ValueError as exc:
+            raise ProtocolError('Company version does not advertise declared extensions', status_code=400, code='version_unsupported') from exc
         self.company, self.company_host = company, host
         self.selected_version = company.protocol_version
 
@@ -646,6 +773,8 @@ class SignedOutSession:
                 headers = {'Accept-Encoding': 'identity', 'Poppy-Version': '1.0',
                            'Poppy-Session': self.delegation.session(self.client_id, self.company.identifier,
                                                                     self.sid, self.user_id, 'POST', endpoint, None)}
+                if self.extensions:
+                    headers['Poppy-Extensions'] = self.extensions
             except Exception as exc:
                 raise FeedbackNotSent('Feedback could not be signed and was not sent') from exc
             self._feedback_reports[report_key] = 'unknown'
