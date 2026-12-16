@@ -636,3 +636,156 @@ def test_dpop_nonce_is_reused_across_mcp_requests_without_replaying_tools(monkey
             assert client._dpop_nonce is None
     asyncio.run(run())
     assert state['seen'] == ['server/discover', 'server/discover', 'initialize', 'notifications/initialized', 'tools/list', 'tools/call', 'tools/call', 'close']
+
+
+@pytest.mark.parametrize('phase', ['probe', 'notification', 'connected'])
+@pytest.mark.parametrize('error_code', ['invalid_session', 'session_ended', 'version_unsupported'])
+def test_mcp_preserves_poppy_session_errors_through_real_session(monkeypatch, phase, error_code):
+    import base64
+    endpoint = 'https://example.com/mcp'
+    versions = ['1.0', '1.1']
+    async def discover(_):
+        version = versions.pop(0) if versions else '1.1'
+        return SimpleNamespace(protocol_version=version, organization={'domain': 'example.com'},
+            source_url='https://example.com/.well-known/poppy.json', identifier='https://example.com',
+            document={'tasks': {'endpoint': 'https://example.com/tasks'}, 'apis': [{'type': 'mcp', 'url': endpoint}]})
+    async def safe(_): pass
+    monkeypatch.setattr(module, 'discover_async', discover)
+    monkeypatch.setattr(module, '_assert_safe_url', safe)
+    monkeypatch.setattr(module, '_rate_limited', lambda *args: 0)
+    seen = []
+    def handler(req):
+        payload = req.headers['poppy-session'].split('.')[1]
+        sid = json.loads(base64.urlsafe_b64decode(payload + '=' * (-len(payload) % 4)))['sid']
+        if req.url.path == '/tasks':
+            seen.append(('tasks', sid))
+            return httpx.Response(200, json={'excluded_tasks': []})
+        body = json.loads(req.content)
+        seen.append((body['method'], sid))
+        if phase == 'probe' and body['method'] == 'server/discover':
+            return httpx.Response(400, json={'error': error_code})
+        if body['method'] == 'server/discover':
+            return httpx.Response(400, json={})
+        if body['method'] == 'initialize':
+            return httpx.Response(200, json={'jsonrpc': '2.0', 'id': body['id'], 'result': {'protocolVersion': '2025-11-25', 'capabilities': {'tools': {}}}})
+        if body['method'] == 'notifications/initialized':
+            if phase == 'notification':
+                return httpx.Response(400, json={'error': error_code})
+            return httpx.Response(202)
+        if body['method'] == 'tools/list':
+            return httpx.Response(400, json={'error': error_code})
+        return httpx.Response(500)
+    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    async def run():
+        async with SignedOutSession('example.com', client_id='https://agent.example/client', pairwise_user_id='user', signer=Signer(ec.generate_private_key(ec.SECP256R1()), 'key')) as session:
+            await session.task_coverage()
+            old_sid = session.sid
+            client = MCPClient(session, endpoint, authorize_tool=lambda *args: False)
+            if phase == 'connected':
+                await client.connect()
+                with pytest.raises(ProtocolError) as exc:
+                    await client.list_tools()
+            else:
+                with pytest.raises(ProtocolError) as exc:
+                    await client.connect()
+            assert (exc.value.status_code, exc.value.code) == (400, error_code)
+            if error_code in ('session_ended', 'version_unsupported'):
+                assert session._coverage_sid is None
+                assert session.sid != old_sid
+                assert not client._ready
+                if error_code == 'version_unsupported':
+                    assert session.selected_version == '1.1'
+                await session.task_coverage()
+                assert seen[-1] == ('tasks', session.sid) and seen[-1][1] != old_sid
+                if phase == 'connected':
+                    count_before = len(seen)
+                    with pytest.raises(ValueError, match='not connected'):
+                        await client.list_tools()
+                    assert len(seen) == count_before
+    asyncio.run(run())
+    methods = [m for m, _ in seen if m != 'tasks']
+    expected = {'probe': ['server/discover'], 'notification': ['server/discover', 'initialize', 'notifications/initialized'],
+                'connected': ['server/discover', 'initialize', 'notifications/initialized', 'tools/list']}[phase]
+    assert methods == expected
+
+
+def test_mcp_failed_rediscovery_preserves_version_unsupported_and_invalidates_client(monkeypatch):
+    from poppy_agent import DiscoveryError
+    endpoint = 'https://example.com/mcp'
+    calls = 0
+    async def discover(_):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return SimpleNamespace(protocol_version='1.0', organization={'domain': 'example.com'},
+                source_url='https://example.com/.well-known/poppy.json', identifier='https://example.com',
+                document={'tasks': {'endpoint': 'https://example.com/tasks'}, 'apis': [{'type': 'mcp', 'url': endpoint}]})
+        raise DiscoveryError('network_error', 'Timed out')
+    async def safe(_): pass
+    monkeypatch.setattr(module, 'discover_async', discover)
+    monkeypatch.setattr(module, '_assert_safe_url', safe)
+    monkeypatch.setattr(module, '_rate_limited', lambda *args: 0)
+    seen = []
+    def handler(req):
+        if req.url.path == '/tasks':
+            seen.append('tasks')
+            return httpx.Response(200, json={'excluded_tasks': []})
+        body = json.loads(req.content)
+        seen.append(body['method'])
+        if body['method'] == 'server/discover':
+            return httpx.Response(400, json={})
+        if body['method'] == 'initialize':
+            return httpx.Response(200, json={'jsonrpc': '2.0', 'id': body['id'], 'result': {'protocolVersion': '2025-11-25', 'capabilities': {'tools': {}}}})
+        if body['method'] == 'notifications/initialized':
+            return httpx.Response(202)
+        return httpx.Response(400, json={'error': 'version_unsupported'})
+    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    async def run():
+        async with SignedOutSession('example.com', client_id='https://agent.example/client', pairwise_user_id='user', signer=Signer(ec.generate_private_key(ec.SECP256R1()), 'key')) as session:
+            await session.task_coverage()
+            client = MCPClient(session, endpoint, authorize_tool=lambda *args: False)
+            await client.connect()
+            with pytest.raises(ProtocolError) as exc:
+                await client.list_tools()
+            assert (exc.value.status_code, exc.value.code) == (400, 'version_unsupported')
+            assert isinstance(exc.value.__cause__, DiscoveryError)
+            assert not client._ready and session._coverage_sid is None
+            await session.task_coverage()
+            count_before = len(seen)
+            with pytest.raises(ValueError, match='not connected'):
+                await client.list_tools()
+            assert len(seen) == count_before
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('status,headers,body,expected_code,expected_ext,expected_scope,expected_meta', [
+    (403, {}, json.dumps({'error': 'extension_required', 'extension': 'example.com/custom'}).encode(), 'extension_required', 'example.com/custom', None, None),
+    (401, {'www-authenticate': 'Bearer error="invalid_token", scope="orders:read", resource_metadata="https://example.com/.well-known/oauth-protected-resource/mcp"'}, b'', 'invalid_token', None, 'orders:read', 'https://example.com/.well-known/oauth-protected-resource/mcp'),
+    (403, {'www-authenticate': 'Bearer ERROR=insufficient_scope, Scope="orders:write"'}, b'denied', 'insufficient_scope', None, 'orders:write', None),
+    (401, {'www-authenticate': 'Basic realm="legacy", scope="wrong", Bearer scope="right", resource_metadata="https://example.com/.well-known/oauth-protected-resource/mcp"'}, b'', 'mcp_http_error', None, 'right', 'https://example.com/.well-known/oauth-protected-resource/mcp'),
+])
+def test_mcp_surfaces_auth_challenges_and_extension_required(monkeypatch, status, headers, body, expected_code, expected_ext, expected_scope, expected_meta):
+    endpoint = 'https://example.com/mcp'
+    company = SimpleNamespace(protocol_version='1.0', organization={'domain': 'example.com'},
+        source_url='https://example.com/.well-known/poppy.json', identifier='https://example.com',
+        document={'apis': [{'type': 'mcp', 'url': endpoint}]})
+    async def discover(_): return company
+    async def safe(_): pass
+    monkeypatch.setattr(module, 'discover_async', discover)
+    monkeypatch.setattr(module, '_assert_safe_url', safe)
+    monkeypatch.setattr(module, '_rate_limited', lambda *args: 0)
+    def handler(req):
+        return httpx.Response(status, headers=headers, content=body)
+    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    async def run():
+        async with SignedOutSession('example.com', client_id='https://agent.example/client', pairwise_user_id='user', signer=Signer(ec.generate_private_key(ec.SECP256R1()), 'key')) as session:
+            await session.task_coverage()
+            client = MCPClient(session, endpoint, authorize_tool=lambda *args: False)
+            with pytest.raises(ProtocolError) as exc:
+                await client.connect()
+            assert exc.value.status_code == status
+            assert exc.value.code == expected_code
+            assert exc.value.extension == expected_ext
+            assert exc.value.required_scope == expected_scope
+            assert exc.value.resource_metadata == expected_meta
+    asyncio.run(run())

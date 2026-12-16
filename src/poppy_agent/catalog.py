@@ -24,7 +24,7 @@ from referencing import Registry, Resource
 
 from . import _assert_safe_url, _authorize_url, _fetch, _rate_limited, _retry_delay, _safe_client, _ucp_profile, discover_async
 from .conversation import ProtocolError, RetryLater, Signer, _json
-from .session import _SSE_LINE_END
+from .session import _iter_sse_payloads
 
 VERSION = "2026-08-25"
 CAPABILITY = "dev.ucp.shopping.catalog.search"
@@ -320,59 +320,19 @@ async def _mcp_call(client, *, url, poppy_version, delegation, client_id, compan
             if response.headers.get("content-encoding", "identity").lower() != "identity":
                 raise ProtocolError(f"Compressed {operation.lower()} response is not supported")
             async def read_body():
-                data = bytearray()
-                total = scan = last_yield = lines_processed = 0
-                first_line, skip_lf = True, False
-                event_data = []
                 event_stream = response.headers.get("content-type", "").split(";")[0].strip().lower() == "text/event-stream"
                 request_id = message.get("id")
-                async for chunk in response.aiter_bytes():
-                    total += len(chunk)
-                    if total > 1024 * 1024:
-                        raise ProtocolError(f"{operation} response too large")
-                    data.extend(chunk)
-                    if event_stream and total - last_yield >= 65536:
-                        last_yield = total
-                        await asyncio.sleep(0)
-                    if not event_stream or request_id is None:
-                        continue
-                    start = 0
-                    while True:
-                        if skip_lf:
-                            if start == len(data):
-                                scan = start
-                                break
-                            if data[start] == 10:
-                                start += 1
-                            scan, skip_lf = start, False
-                        match = _SSE_LINE_END.search(data, scan)
-                        if match is None:
-                            scan = len(data)
-                            break
-                        end = match.start()
-                        line = bytes(data[start:end])
-                        skip_lf = data[end] == 13
-                        start = scan = end + 1
-                        if first_line:
-                            line, first_line = line.removeprefix(b"\xef\xbb\xbf"), False
-                        lines_processed += 1
-                        if lines_processed % 256 == 0:
-                            await asyncio.sleep(0)
-                        if line.startswith(b"data:"):
-                            value = line[5:]
-                            event_data.append(value[1:] if value.startswith(b" ") else value)
-                        elif not line:
-                            payload = b"\n".join(event_data)
-                            event_data.clear()
-                            if payload:
-                                parsed = parse(payload)
-                                if isinstance(parsed, dict) and parsed.get("id") == request_id:
-                                    return payload
-                    if start:
-                        del data[:start]
-                        scan -= start
                 if event_stream and request_id is not None:
+                    async for payload in _iter_sse_payloads(response, too_large_message=f"{operation} response too large"):
+                        parsed = parse(payload)
+                        if isinstance(parsed, dict) and parsed.get("id") == request_id:
+                            return payload
                     raise ProtocolError("MCP response stream ended without a result")
+                data = bytearray()
+                async for chunk in response.aiter_bytes():
+                    data.extend(chunk)
+                    if len(data) > 1024 * 1024:
+                        raise ProtocolError(f"{operation} response too large")
                 return bytes(data)
             data = await asyncio.wait_for(read_body(), timeout=20)
             return response.status_code, response.headers, data

@@ -641,3 +641,59 @@ async def test_feedback_version_rediscovery_uses_uncached_discovery_and_no_repos
         ('GET', '/tasks'), ('POST', '/feedback'), ('GET', '/.well-known/poppy.json'),
         ('GET', '/.well-known/oauth-protected-resource'), ('GET', '/tasks')]
     assert all(cache == 'no-cache' for method, path, cache in seen if path.startswith('/.well-known/'))
+
+
+@pytest.mark.parametrize('bad', ['', 'ucp', '"ucp";v=1', '"ucp";v="1", "ucp";v="2"', '"ucp";v="1",', 'bad\r\nheader'])
+def test_session_rejects_malformed_extensions_header(bad):
+    with pytest.raises(ValueError, match='Poppy-Extensions'):
+        session(extensions=bad)
+
+
+def test_parse_poppy_extensions_allows_rfc9651_parameter_spaces():
+    assert module._parse_poppy_extensions('"ucp"; v="1"') == (('ucp', '1'),)
+    assert module._parse_poppy_extensions('"ucp";  v="1", "operations"; v="3"') == (('ucp', '1'), ('operations', '3'))
+
+
+@run_async
+async def test_session_extensions_header_validation_and_consistency(setup, monkeypatch):
+    with pytest.raises(ValueError, match='not advertised'):
+        async with session(extensions='"ucp";v="1"'):
+            pass
+    setup.document['extensions'] = {'ucp': [{'version': '1'}]}
+    seen = []
+    def handler(request):
+        seen.append((request.method, request.url.path, request.headers.get('poppy-extensions')))
+        if request.url.path == '/tasks':
+            return httpx.Response(200, json={'feedback': {'endpoint': 'https://example.com/feedback'}})
+        if request.url.path == '/page':
+            return httpx.Response(200, headers={'content-type': 'text/html'}, text='<html><body>Hello</body></html>')
+        if request.url.path == '/feedback':
+            return httpx.Response(202)
+        return httpx.Response(200, json={'ok': True})
+    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    async with session(extensions='"ucp";v="1"') as s:
+        with pytest.raises(AttributeError):
+            s.extensions = None
+        await s.task_coverage()
+        await s.request('GET', 'https://example.com/items', authorize_url=lambda _: True)
+        await s.read_page('https://example.com/page', authorize_page=lambda _: True)
+        await s.send_feedback('Find shop', 'Missing search', authorize_report=lambda *_: True)
+    assert [(m, p) for m, p, _ in seen] == [('GET', '/tasks'), ('GET', '/items'), ('GET', '/page'), ('POST', '/feedback')]
+    assert all(ext == '"ucp";v="1"' for _, _, ext in seen)
+
+
+def test_extract_auth_challenge_handles_mixed_challenges_unquoted_and_case():
+    headers = httpx.Headers([
+        ('WWW-Authenticate', 'Basic realm="legacy, scope=wrong", scope="wrong"'),
+        ('WWW-Authenticate', 'BEARER ERROR=insufficient_scope, Scope="orders:read", RESOURCE_METADATA="https://example.com/.well-known/oauth-protected-resource"'),
+    ])
+    assert module._extract_auth_challenge(headers) == (
+        'insufficient_scope', 'orders:read', 'https://example.com/.well-known/oauth-protected-resource')
+    mixed = httpx.Headers([('WWW-Authenticate', 'DPoP error="invalid_token", scope="dpop:read", Bearer error="insufficient_scope", scope="bearer:read"')])
+    assert module._extract_auth_challenge(mixed, preferred_scheme='bearer') == ('insufficient_scope', 'bearer:read', None)
+    assert module._extract_auth_challenge(mixed, preferred_scheme='dpop') == ('invalid_token', 'dpop:read', None)
+    split_lines = httpx.Headers([
+        ('WWW-Authenticate', 'Bearer error=insufficient_scope'),
+        ('WWW-Authenticate', 'scope="orders:read", resource_metadata="https://example.com/meta"'),
+    ])
+    assert module._extract_auth_challenge(split_lines) == ('insufficient_scope', 'orders:read', 'https://example.com/meta')

@@ -13,6 +13,7 @@ from poppy_agent.conversation import ProtocolError, Signer
 
 @pytest.mark.parametrize('abbreviated', [False, True])
 def test_ask_real_transport_and_bound_followup(monkeypatch, abbreviated):
+    import base64
     cap = {'version': ask.VERSION, 'spec': ask.SPEC, 'schema': ask.SCHEMA}
     service = {'version': ask.VERSION, 'transport': 'mcp', 'schema': ask.SERVICE_SCHEMA}
     profile = {'ucp': {'version': ask.VERSION, 'capabilities': {ask.CAPABILITY: [cap]},
@@ -24,10 +25,17 @@ def test_ask_real_transport_and_bound_followup(monkeypatch, abbreviated):
         del profile['ucp']['services']['dev.ucp.common'][0]['schema']
     company = SimpleNamespace(protocol_version='1.0', identifier='https://example.com', source_url='https://example.com/.well-known/poppy.json',
         organization={'domain': 'example.com'}, document={'extensions': {'ucp': [{'version': '1'}]},
+        'tasks': {'endpoint': 'https://example.com/tasks'},
         'agent': {'protocols': [{'type': 'ucp', 'endpoint': 'https://example.com/.well-known/ucp'}]}})
     requests = []
+    seen_headers = []
     def handle(req):
         assert 'authorization' not in req.headers
+        payload = req.headers['poppy-session'].split('.')[1]
+        sid = json.loads(base64.urlsafe_b64decode(payload + '=' * (-len(payload) % 4)))['sid']
+        seen_headers.append((req.method, req.url.path, sid, req.headers.get('poppy-extensions')))
+        if req.url.path == '/tasks':
+            return httpx.Response(200, json={'excluded_tasks': []})
         if req.method == 'DELETE':
             return httpx.Response(204)
         msg = json.loads(req.content)
@@ -51,6 +59,8 @@ def test_ask_real_transport_and_bound_followup(monkeypatch, abbreviated):
     async def schemas(*_): return registry, {}
     monkeypatch.setattr(session, 'discover_async', discover)
     monkeypatch.setattr(session, '_safe_client', client)
+    monkeypatch.setattr(session, '_assert_safe_url', safe)
+    monkeypatch.setattr(session, '_rate_limited', lambda *_: 0)
     monkeypatch.setattr(ask, '_safe_client', client)
     monkeypatch.setattr(ask, '_ucp_profile', business)
     monkeypatch.setattr(ask, '_fetch', fetch)
@@ -80,8 +90,14 @@ def test_ask_real_transport_and_bound_followup(monkeypatch, abbreviated):
     assert 'conversation' not in initial['ask']
     assert followup['ask']['conversation'] == {'id': 'merchant-id'}
     assert initial['meta']['idempotency-key'] != followup['meta']['idempotency-key']
-    for req, _ in requests:
-        assert req.headers['poppy-session'] and req.headers['poppy-extensions'] == '"ucp";v="1"'
+    by_sid = {}
+    for method, path, sid, ext in seen_headers:
+        assert ext == '"ucp";v="1"'
+        by_sid.setdefault(sid, []).append((method, path))
+    completed = [paths for paths in by_sid.values() if len(paths) > 1]
+    assert len(completed) == 2
+    for paths in completed:
+        assert paths == [('GET', '/tasks'), ('POST', '/mcp'), ('POST', '/mcp'), ('POST', '/mcp'), ('DELETE', '/mcp')]
 
 
 def test_active_rejects_unnegotiated():

@@ -85,24 +85,29 @@ class MCPClient:
 
     async def _request(self, method, **kwargs):
         account = self._account
-        if account is None:
-            return await self.session._request(method, self.endpoint, **kwargs)
-        tokens, scopes, authorize, binding = account
-        def validate():
-            if self._account is not account or self._binding(tokens) != binding or self.sid != self.session.sid:
-                self._dpop_nonce = None
-                raise ProtocolError('Account binding changed', code='account_preflight_failed')
-        async def preflight():
-            validate()
-            if await asyncio.to_thread(authorize, method, self.endpoint, scopes) is not True:
-                raise ProtocolError('Account request was not authorized', code='account_preflight_failed')
-            validate()
-        def save_nonce(nonce):
-            validate()
-            self._dpop_nonce = nonce
-        async with tokens._refresh_lock:
-            return await self.session._request(method, self.endpoint, tokens=tokens, validate_binding=validate,
-                                               account_preflight=preflight, dpop_nonce=self._dpop_nonce, on_dpop_nonce=save_nonce, **kwargs)
+        try:
+            if account is None:
+                return await self.session._request(method, self.endpoint, **kwargs)
+            tokens, scopes, authorize, binding = account
+            def validate():
+                if self._account is not account or self._binding(tokens) != binding or self.sid != self.session.sid:
+                    self._dpop_nonce = None
+                    raise ProtocolError('Account binding changed', code='account_preflight_failed')
+            async def preflight():
+                validate()
+                if await asyncio.to_thread(authorize, method, self.endpoint, scopes) is not True:
+                    raise ProtocolError('Account request was not authorized', code='account_preflight_failed')
+                validate()
+            def save_nonce(nonce):
+                validate()
+                self._dpop_nonce = nonce
+            async with tokens._refresh_lock:
+                return await self.session._request(method, self.endpoint, tokens=tokens, validate_binding=validate,
+                                                   account_preflight=preflight, dpop_nonce=self._dpop_nonce, on_dpop_nonce=save_nonce, **kwargs)
+        except ProtocolError as exc:
+            if exc.code in ('session_ended', 'version_unsupported'):
+                self._ready = False
+            raise
 
     async def _exchange(self, method, params, *, notification=False, probe=False, extra_headers=None):
         if self.sid != self.session.sid:
@@ -129,12 +134,32 @@ class MCPClient:
         result = await self._request('POST', authorize_url=lambda url: url == self.endpoint,
                                              mcp_body=body, mcp_headers=headers,
                                              mcp_on_headers=self._capture_session if method == 'initialize' else None)
+        def raise_http_error(message):
+            error = result.data.get('error') if isinstance(result.data, dict) else None
+            if result.status_code == 400 and isinstance(error, str) and error in ('invalid_session', 'session_ended', 'version_unsupported'):
+                raise ProtocolError(message, status_code=400, code=error)
+            if result.status_code == 403 and error == 'extension_required':
+                ext = result.data.get('extension')
+                raise ProtocolError('MCP request requires an extension', status_code=403, code='extension_required',
+                                    extension=ext if isinstance(ext, str) and ext else None)
+            auth_error = getattr(result, 'auth_error', None)
+            required_scope = getattr(result, 'required_scope', None)
+            resource_metadata = getattr(result, 'resource_metadata', None)
+            if result.status_code in (401, 403) and (auth_error or required_scope or resource_metadata):
+                raise ProtocolError(message, status_code=result.status_code,
+                                    code=auth_error or 'mcp_http_error',
+                                    required_scope=required_scope, resource_metadata=resource_metadata)
+            code = 'unsupported_mcp_version' if isinstance(error, dict) and error.get('code') == -32022 else 'mcp_http_error'
+            raise ProtocolError(message, status_code=result.status_code, code=code)
+
         if notification:
             if result.status_code != 202:
-                raise ProtocolError('MCP notification failed', status_code=result.status_code)
+                raise_http_error('MCP notification failed')
             return None
         if probe and result.status_code in (400, 404, 405):
             error = result.data.get('error') if isinstance(result.data, dict) else None
+            if result.status_code == 400 and isinstance(error, str) and error in ('invalid_session', 'session_ended', 'version_unsupported'):
+                raise ProtocolError('MCP request failed', status_code=400, code=error)
             code = error.get('code') if isinstance(error, dict) else None
             if code in (-32601, -32020, -32021, -32022):
                 if result.data.get('jsonrpc') != '2.0' or result.data.get('id') != body['id']:
@@ -149,9 +174,7 @@ class MCPClient:
                 raise ProtocolError('MCP version negotiation failed', code='mcp_error')
             return None, None
         if result.status_code != 200:
-            error = result.data.get('error') if isinstance(result.data, dict) else None
-            code = 'unsupported_mcp_version' if isinstance(error, dict) and error.get('code') == -32022 else 'mcp_http_error'
-            raise ProtocolError('MCP request failed', status_code=result.status_code, code=code)
+            raise_http_error('MCP request failed')
         data = result.data
         if not isinstance(data, dict) or data.get('jsonrpc') != '2.0' or data.get('id') != body['id']:
             raise ProtocolError('Invalid MCP response')

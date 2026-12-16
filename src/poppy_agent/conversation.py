@@ -121,10 +121,13 @@ class HandoffOutcomeUnknown(Exception):
 
 
 class ProtocolError(Exception):
-    def __init__(self, message, *, status_code=None, code="protocol_error"):
+    def __init__(self, message, *, status_code=None, code="protocol_error", extension=None, required_scope=None, resource_metadata=None):
         super().__init__(message)
         self.status_code = status_code
         self.code = code
+        self.extension = extension
+        self.required_scope = required_scope
+        self.resource_metadata = resource_metadata
 
 
 class RetryLater(ProtocolError):
@@ -149,7 +152,7 @@ class SignedOutConversation:
     """One in-memory Session. The host supplies a published identity and pairwise ID."""
     def __init__(self, domain, *, client_id, pairwise_user_id, signer, tenant_id="poppy-agent", authorize_destination=None, allow_signed_in_only=False, enable_operations=False):
         self.allow_signed_in_only = allow_signed_in_only is True
-        self.enable_operations = enable_operations is True
+        self._enable_operations = enable_operations is True
         self._account_tokens = self._account_key = self._authorize_account = None
         self._account_scopes = frozenset()
         self.domain, self.client_id = domain, client_id
@@ -178,6 +181,8 @@ class SignedOutConversation:
         self._checkpoint_account_required = False
         self._read_only = False
         self._active = False
+        self._sid_used = False
+        self._sid_extensions = None
         self._retry_after = 0.0
         self._operation = None
         self._operation_binding = None
@@ -212,6 +217,8 @@ class SignedOutConversation:
             if not isinstance(self.user_id, str) or not self.user_id:
                 raise ValueError("Pairwise user ID is required")
             self.sid = secrets.token_urlsafe(24)
+            self._sid_used = False
+            self._sid_extensions = None
             self.delegation = self.signer.delegate(self.client_id)
             self._active = True
             return self
@@ -256,7 +263,7 @@ class SignedOutConversation:
         await self.http.aclose()
 
     async def attach_account(self, tokens, *, account_key, required_scopes, authorize_account):
-        """Attach host-verified account credentials without changing the current Session."""
+        """Attach host-verified account credentials; starts a new Session if declared extensions change."""
         from .oauth import Tokens
         async with self._lock:
             if self._read_only and self._account_key is None:
@@ -278,6 +285,7 @@ class SignedOutConversation:
                 raise ValueError("Use a new Session for a different account")
             self._account_key, self._account_tokens = account_key, tokens
             self._account_scopes, self._authorize_account = frozenset(required_scopes), authorize_account
+            self._sync_session_extensions()
 
     async def detach_account(self):
         """Stop sending the access token; this does not revoke any refresh token."""
@@ -334,7 +342,7 @@ class SignedOutConversation:
         if (self._lock.locked() or not self._active or not getattr(self, 'sid', None) or self._resume_attempted or self.conversation_id is not None
                 or self._account_key is not None or self._account_tokens is not None or self.uncertain_message_id
                 or self.uncertain_handoff or self.uncertain_close_id or self._pending_events is not None
-                or self._coverage_sid is not None):
+                or self._coverage_sid is not None or self._sid_used):
             raise ValueError("Resume requires a fresh signed-out session")
         self._resume_attempted = True
         if (not isinstance(checkpoint, dict) or set(checkpoint) != keys or type(checkpoint['version']) is not int
@@ -418,6 +426,7 @@ class SignedOutConversation:
         if not isinstance(tasks, dict) or not isinstance(tasks.get('endpoint'), str):
             raise ProtocolError('Invalid task coverage')
         endpoint = str(httpx.URL(tasks['endpoint']))
+        self._mark_sid_used()
         try:
             result = await SignedOutSession._request_locked(self, 'GET', endpoint, lambda url: url == endpoint, False)
         except ProtocolError as exc:
@@ -430,8 +439,7 @@ class SignedOutConversation:
                     raise
                 await self._select_company(company, expected_endpoint=self.uncertain_endpoint if self.uncertain_message_id else self._resume_endpoint)
                 self.company, self.selected_version = company, company.protocol_version
-            self.sid = secrets.token_urlsafe(24)
-            self._coverage_sid = self._coverage_approved_sid = None
+            self._rotate_sid()
             tasks = self.company.document.get('tasks')
             if tasks is None:
                 self._coverage_sid, self._coverage_data = self.sid, None
@@ -439,6 +447,7 @@ class SignedOutConversation:
             if not isinstance(tasks, dict) or not isinstance(tasks.get('endpoint'), str):
                 raise ProtocolError('Invalid task coverage')
             endpoint = str(httpx.URL(tasks['endpoint']))
+            self._mark_sid_used()
             result = await SignedOutSession._request_locked(self, 'GET', endpoint, lambda url: url == endpoint, False)
         if result.status_code != 200 or not isinstance(result.data, dict):
             raise ProtocolError('Task coverage request failed', status_code=result.status_code)
@@ -487,8 +496,7 @@ class SignedOutConversation:
                 self.selected_version = company.protocol_version
             elif (exc.status_code, exc.code) != (400, "session_ended"):
                 raise
-        self.sid = secrets.token_urlsafe(24)
-        self._coverage_sid = self._coverage_approved_sid = None
+        self._rotate_sid()
         try:
             await self._ensure_coverage(task)
         except RetryLater:
@@ -542,8 +550,8 @@ class SignedOutConversation:
             result = {"Accept-Encoding": "identity", "Poppy-Version": self.version,
                       "Poppy-Session": self.delegation.session(self.client_id, self.issuer, self.sid, self.user_id,
                                                                method, url, tokens.access_token if tokens else None)}
-            if self._operations_supported():
-                result["Poppy-Extensions"] = '"operations";v="3"'
+            if self.extensions:
+                result["Poppy-Extensions"] = self.extensions
             if tokens:
                 result["Authorization"] = tokens.token_type + " " + tokens.access_token
                 if tokens.token_type.lower() == "dpop":
@@ -555,6 +563,7 @@ class SignedOutConversation:
                     and "operations" in body["message"].get("extensions", {})
                     and not self.uncertain_message_id and self._approval_expiry <= datetime.now(timezone.utc)):
                 raise _ApprovalExpired("Approval expired; reconcile the outcome")
+            self._mark_sid_used()
             async with self.http.stream(method, url, params=params, json=body, headers=request_headers(nonce), follow_redirects=False, timeout=20) as response:
                 status = response.status_code
                 challenge = response.headers.get("www-authenticate", "")[:2048]
@@ -748,6 +757,30 @@ class SignedOutConversation:
         self._discard_operation_page()
         self._pending_events = None
 
+    @property
+    def enable_operations(self):
+        return self._enable_operations
+
+    @property
+    def extensions(self):
+        return '"operations";v="3"' if self._operations_supported() else None
+
+    def _rotate_sid(self):
+        self.sid = secrets.token_urlsafe(24)
+        self._sid_used = False
+        self._sid_extensions = None
+        self._coverage_sid = self._coverage_approved_sid = None
+        self._operation = self._operation_binding = None
+
+    def _mark_sid_used(self):
+        if not self._sid_used:
+            self._sid_used = True
+            self._sid_extensions = self.extensions
+
+    def _sync_session_extensions(self):
+        if self._sid_used and self.extensions != self._sid_extensions:
+            self._rotate_sid()
+
     def _operations_supported(self):
         extensions = self.company.document.get("extensions", {})
         entries = extensions.get("operations", []) if isinstance(extensions, dict) else []
@@ -939,6 +972,7 @@ class SignedOutConversation:
                 raise ValueError("Invalid message ID")
             if kind[1]:
                 self._direct_mode = True
+                self._sync_session_extensions()
             was_uncertain = bool(self.uncertain_message_id)
             request_cursor = self.uncertain_cursor if was_uncertain else self.cursor
             latest_cursor = self.cursor

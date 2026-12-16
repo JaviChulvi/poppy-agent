@@ -38,13 +38,14 @@ def test_sdk_discovery_authorization_and_mcp_stream(mode, version, monkeypatch):
     monkeypatch.setattr(poppy_agent, '_rate_limits', {})
     scanned = []
     if mode == 'sse_large':
-        compiled = catalog._SSE_LINE_END
+        import poppy_agent.session as session_module
+        compiled = session_module._SSE_LINE_END
         class Counting:
             def search(self, data, offset):
                 match = compiled.search(data, offset)
                 scanned.append((match.start() + 1 if match else len(data)) - offset)
                 return match
-        monkeypatch.setattr(catalog, '_SSE_LINE_END', Counting())
+        monkeypatch.setattr(session_module, '_SSE_LINE_END', Counting())
     if mode == 'prior_rate':
         poppy_agent._rate_limited('https://partner.example', 60)
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048) if version == '1.0-rsa' else ec.generate_private_key(ec.SECP256R1())
