@@ -68,7 +68,7 @@ def _ask_profile():
 
 
 def identity_error(*, catalog=False):
-    missing = [name for name in _IDENTITY_VARIABLES if not os.environ.get(name)]
+    missing = [] if identity_configured() else [name for name in _IDENTITY_VARIABLES if not os.environ.get(name)]
     if os.environ.get("POPPY_SINGLE_USER") != "1":
         missing.insert(0, "POPPY_SINGLE_USER=1")
     if catalog and not os.environ.get("POPPY_UCP_PROFILE_URL"):
@@ -808,14 +808,17 @@ class Host:
                 if (isinstance(scope, str) and 0 < len(scope) <= 512 and all(re.fullmatch(r'[\x21\x23-\x5b\x5d-\x7e]+', part) for part in scope.split(' '))
                         and isinstance(error, str) and 0 < len(error) <= 128 and isinstance(event_id, str) and event_id
                         and isinstance(task, str) and task):
+                    from . import _normalize_scope_hints
                     auth = conversation.company.document.get("auth", {})
                     descriptions = auth.get("scopes", {}) if isinstance(auth, dict) else {}
                     hints = auth.get("scope_hints", {}) if isinstance(auth, dict) else {}
                     descriptions = descriptions if isinstance(descriptions, dict) else {}
                     hints = hints if isinstance(hints, dict) else {}
+                    selected_hints = {part: hints[part] for part in scope.split(' ') if part in hints}
+                    normalized_hints, _ = _normalize_scope_hints(selected_hints, limit=len(selected_hints) or 1, max_scope_length=None)
                     conversation.pending_authorization = {"scope": scope, "error": error, "event_id": event_id, "task": task,
                         "scope_descriptions": {part: descriptions[part] for part in scope.split(' ') if isinstance(descriptions.get(part), str)},
-                        "scope_hints": {part: hints[part] for part in scope.split(' ') if isinstance(hints.get(part), dict)},
+                        "scope_hints": normalized_hints or {},
                         "company_name": conversation.company.organization.get("name", conversation.domain)}
                     payload["message"] = "The company requested account authorization after accepting the message. Do not resend it or poll while waiting for sign-in. Keep the conversation open and offer private continuation if the user wants it; the user can also decline and continue signed out."
                     if error not in ("invalid_token", "insufficient_scope"):

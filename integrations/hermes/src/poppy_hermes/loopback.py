@@ -1,9 +1,12 @@
 """Single-use loopback browser binding for an operator's Direct Sign-In."""
 import asyncio
+import re
 import secrets
 from http.cookies import CookieError, SimpleCookie
 from urllib.parse import urlsplit
 from poppy_agent.oauth import OAuthError
+
+_HEADER_NAME = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 
 
 class DirectLoopback:
@@ -12,11 +15,14 @@ class DirectLoopback:
         self.cookie_name = 'poppy_' + secrets.token_hex(12)
         self.cookie = secrets.token_urlsafe(32)
         self.authorization_url = None
+        self.start = None
         self.opened = False
         self.claimed = False
         self.complete = None
         self.handlers = set()
-        self.callback = asyncio.get_running_loop().create_future()
+        loop = asyncio.get_running_loop()
+        self.launched = loop.create_future()
+        self.callback = loop.create_future()
 
     async def open(self, port):
         self.server = await asyncio.start_server(self._accept, '127.0.0.1', port, limit=16384)
@@ -36,6 +42,8 @@ class DirectLoopback:
         if handlers:
             await asyncio.gather(*handlers, return_exceptions=True)
         await self.server.wait_closed()
+        if not self.launched.done():
+            self.launched.cancel()
         if not self.callback.done():
             self.callback.cancel()
 
@@ -52,6 +60,7 @@ class DirectLoopback:
 
     async def _handle(self, reader, writer):
         completion = None
+        launch_consumed = False
         try:
             raw = await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), 5)
             lines = raw.decode('iso-8859-1').split('\r\n')
@@ -62,9 +71,18 @@ class DirectLoopback:
                     continue
                 name, value = line.split(':', 1)
                 name = name.lower()
-                if name in headers:
-                    raise ValueError('duplicate header')
-                headers[name] = value.strip()
+                if not _HEADER_NAME.fullmatch(name):
+                    raise ValueError('invalid header')
+                if name == 'transfer-encoding':
+                    raise ValueError('unexpected transfer-encoding')
+                if name == 'content-length':
+                    if name in headers or value.strip(' \t') != '0':
+                        raise ValueError('invalid content-length')
+                    headers[name] = '0'
+                elif name in ('host', 'cookie'):
+                    if name in headers:
+                        raise ValueError('duplicate header')
+                    headers[name] = value.strip(' \t')
             if (method != 'GET' or version not in ('HTTP/1.0', 'HTTP/1.1')
                     or headers.get('host') != f'127.0.0.1:{self.port}' or not target.startswith('/')
                     or target.startswith('//') or len(target) > 8192):
@@ -73,11 +91,23 @@ class DirectLoopback:
             extra = []
             content_type = 'text/plain; charset=utf-8'
             policy = "default-src 'none'"
-            if path.path == '/start/' + self.ticket and not path.query and not self.opened and self.authorization_url:
-                self.opened = True
-                location = self.authorization_url
-                if '\r' in location or '\n' in location:
-                    raise ValueError('invalid authorization URL')
+            if path.path == '/start/' + self.ticket and not path.query and not self.opened and (self.authorization_url or self.start):
+                self.opened = launch_consumed = True
+                if self.authorization_url is None:
+                    try:
+                        location = await self.start()
+                    except Exception as exc:
+                        completion = (False, exc)
+                        raise ValueError('start failed') from None
+                    if not isinstance(location, str) or not location or not location.isascii() or '\r' in location or '\n' in location:
+                        completion = (False, ValueError('Invalid authorization URL'))
+                        raise ValueError('invalid authorization URL')
+                    self.authorization_url = location
+                else:
+                    location = self.authorization_url
+                    if not isinstance(location, str) or not location or not location.isascii() or '\r' in location or '\n' in location:
+                        completion = (False, ValueError('Invalid authorization URL'))
+                        raise ValueError('invalid authorization URL')
                 extra = [('Location', location), ('Set-Cookie', f'{self.cookie_name}={self.cookie}; HttpOnly; SameSite=Lax; Path=/; Max-Age=180')]
                 status, body = '302 Found', b'Continue in your browser.'
             elif path.path == '/callback' and self.opened and not self.claimed and not self.callback.done() and self.complete:
@@ -116,11 +146,22 @@ class DirectLoopback:
             lines.extend(f'{key}: {value}' for key, value in extra)
             writer.write(('\r\n'.join(lines) + '\r\n\r\n').encode('ascii') + body)
             await writer.drain()
-        except (asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, UnicodeError, ValueError, CookieError):
+            if status == '302 Found' and not self.launched.done():
+                self.launched.set_result(None)
+        except (asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, UnicodeError, ValueError, CookieError) as exc:
+            if launch_consumed and completion is None and not self.launched.done():
+                completion = (False, exc)
             writer.write(b'HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
             await writer.drain()
+        except Exception as exc:
+            if launch_consumed and completion is None and not self.launched.done():
+                completion = (False, exc)
+            raise
         finally:
-            if completion is not None and not self.callback.done():
-                (self.callback.set_result if completion[0] else self.callback.set_exception)(completion[1])
+            if completion is not None:
+                if not self.launched.done():
+                    self.launched.set_result(None)
+                if not self.callback.done():
+                    (self.callback.set_result if completion[0] else self.callback.set_exception)(completion[1])
             writer.close()
             await writer.wait_closed()

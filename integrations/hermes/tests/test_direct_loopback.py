@@ -239,3 +239,174 @@ def test_terminal_interrupt_cancels_token_exchange_without_saving(monkeypatch, t
             assert stopped.is_set() and not server.handlers and not path.exists()
             await asyncio.gather(callback, return_exceptions=True)
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('par_fails', [False, True])
+def test_par_is_pushed_lazily_on_browser_launch_with_full_callback_window(monkeypatch, par_fails):
+    port = free_port()
+    client_id = 'https://agent.example/client.json'
+    company = SimpleNamespace(identifier='https://merchant.example', organization={'name': 'Merchant', 'domain': 'merchant.example'},
+        document={'auth': {}}, issuer_metadata={'issuer': 'https://merchant.example',
+        'grant_types_supported': ['authorization_code', 'refresh_token'],
+        'authorization_endpoint': 'https://merchant.example/authorize',
+        'pushed_authorization_request_endpoint': 'https://merchant.example/par',
+        'token_endpoint': 'https://merchant.example/token'})
+    instance = []
+    class CapturedLoopback(DirectLoopback):
+        async def open(self, port):
+            await super().open(port)
+            instance.append(self)
+            return self
+    monkeypatch.setattr(auth, 'DirectLoopback', CapturedLoopback)
+    async def fake_fetch(http, url, policy):
+        return {'client_id': client_id, 'redirect_uris': ['http://127.0.0.1/callback']}, url
+    monkeypatch.setattr(auth, '_fetch', fake_fetch)
+    async def safe(_): pass
+    monkeypatch.setattr(oauth, '_assert_safe_url', safe)
+    monkeypatch.setattr(auth, '_assert_safe_url', safe)
+    monkeypatch.setattr('builtins.input', lambda _: 'OPEN')
+    par_calls = []
+    captured_state = []
+    waits = []
+    real_wait_for = asyncio.wait_for
+    async def record_wait_for(aw, timeout=None):
+        if instance and aw in (instance[0].launched, instance[0].callback):
+            waits.append(('launched' if aw is instance[0].launched else 'callback', timeout))
+        return await real_wait_for(aw, timeout=timeout)
+    monkeypatch.setattr(auth.asyncio, 'wait_for', record_wait_for)
+    def handler(req):
+        body = parse_qs(req.content.decode())
+        if req.url.path == '/par':
+            par_calls.append(body)
+            if par_fails:
+                return httpx.Response(400, json={'error': 'invalid_client'})
+            captured_state.append(body['state'][0])
+            return httpx.Response(201, json={'request_uri': 'urn:par:fresh', 'expires_in': 1})
+        return httpx.Response(200, json={'access_token': 'a1', 'refresh_token': 'r1', 'token_type': 'Bearer', 'scope': 'read', 'expires_in': 120})
+    monkeypatch.setattr(oauth, '_safe_client', lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    key = ec.generate_private_key(ec.SECP256R1())
+    async def run():
+        task = asyncio.create_task(auth._direct_sign_in(company, client_id, Signer(key, 'key'), None, ['read'], port))
+        for _ in range(200):
+            if task.done():
+                task.result()
+            if instance and instance[0].start is not None:
+                break
+            await asyncio.sleep(0.01)
+        assert instance and instance[0].start is not None and not par_calls
+        server = instance[0]
+        assert not server.launched.done() and not server.callback.done()
+        async with httpx.AsyncClient(follow_redirects=False, trust_env=False) as browser:
+            launch = await browser.get(server.launch_url)
+            assert len(par_calls) == 1
+            if par_fails:
+                assert launch.status_code == 400
+                with pytest.raises(oauth.OAuthError, match='invalid_client'):
+                    await task
+                return
+            assert launch.status_code == 302 and server.launched.done() and not server.callback.done()
+            assert parse_qs(urlsplit(launch.headers['location']).query)['request_uri'] == ['urn:par:fresh']
+            response = await browser.get(server.redirect_uri, params={'state': captured_state[0], 'iss': company.identifier, 'code': 'c'})
+            assert response.status_code == 200
+            tokens, _ = await task
+            assert tokens.refresh_token == 'r1'
+    asyncio.run(run())
+    assert waits == [('launched', 180), ('callback', 180)]
+
+
+@pytest.mark.parametrize('case,expected_exc,match', [
+    ('disabled', oauth.OAuthError, 'sign_in_disabled'),
+    ('no_auth_code', oauth.OAuthError, 'direct_sign_in_unavailable'),
+    ('invalid_scope', ValueError, 'scope'),
+    ('offline_only', ValueError, 'scope'),
+])
+def test_par_preflight_rejects_before_launch_url_or_par_call(monkeypatch, capsys, case, expected_exc, match):
+    port = free_port()
+    client_id = 'https://agent.example/client.json'
+    company = SimpleNamespace(identifier='https://merchant.example', organization={'name': 'Merchant', 'domain': 'merchant.example'},
+        document={'auth': {'disabled': case == 'disabled'}},
+        issuer_metadata={'issuer': 'https://merchant.example',
+        'grant_types_supported': ['refresh_token'] if case == 'no_auth_code' else ['authorization_code', 'refresh_token'],
+        'authorization_endpoint': 'https://merchant.example/authorize',
+        'pushed_authorization_request_endpoint': 'https://merchant.example/par',
+        'token_endpoint': 'https://merchant.example/token'})
+    async def fake_fetch(http, url, policy):
+        return {'client_id': client_id, 'redirect_uris': ['http://127.0.0.1/callback']}, url
+    monkeypatch.setattr(auth, '_fetch', fake_fetch)
+    monkeypatch.setattr('builtins.input', lambda _: 'OPEN')
+    monkeypatch.setattr(oauth, '_safe_client', lambda **kw: httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda req: pytest.fail('PAR endpoint must not be contacted'))))
+    scopes = ['bad scope'] if case == 'invalid_scope' else ['offline_access'] if case == 'offline_only' else ['read']
+    key = ec.generate_private_key(ec.SECP256R1())
+    with pytest.raises(expected_exc, match=match):
+        asyncio.run(auth._direct_sign_in(company, client_id, Signer(key, 'key'), None, scopes, port))
+    assert 'Open this local URL' not in capsys.readouterr().out
+
+
+def test_loopback_allows_benign_duplicate_headers_and_rejects_duplicate_host_cookie_or_framing():
+    async def run():
+        listener = await DirectLoopback().open(0)
+        listener.authorization_url = 'https://issuer.example/authorize'
+        async def complete(_): return 'ok'
+        listener.complete = complete
+        try:
+            async def raw_get(raw_request):
+                reader, writer = await asyncio.open_connection('127.0.0.1', listener.port)
+                writer.write(raw_request.encode('iso-8859-1'))
+                await writer.drain()
+                reply = await reader.read(4096)
+                writer.close()
+                await writer.wait_closed()
+                return reply.decode('ascii', errors='replace')
+            for bad_headers in (
+                f'Host: 127.0.0.1:{listener.port}\r\nHost: 127.0.0.1:{listener.port}',
+                f'Host: 127.0.0.1:{listener.port}\r\nContent-Length: 0\r\nContent-Length: 1',
+                f'Host: 127.0.0.1:{listener.port}\r\nContent-Length: 0\r\nContent-Length: 0',
+                f'Host: 127.0.0.1:{listener.port}\r\nContent-Length: 5',
+                f'Host: 127.0.0.1:{listener.port}\r\nContent-Length: 0\x0b',
+                f'Host: 127.0.0.1:{listener.port}\r\nContent-Length: 0\xa0',
+                f'Host: 127.0.0.1:{listener.port}\r\nTransfer-Encoding: chunked',
+                f'Host: 127.0.0.1:{listener.port}\r\nBad Name: x',
+            ):
+                reply = await raw_get(f'GET /start/{listener.ticket} HTTP/1.1\r\n{bad_headers}\r\n\r\n')
+                assert reply.startswith('HTTP/1.1 400') and not listener.opened
+            benign_dup = await raw_get(f'GET /start/{listener.ticket} HTTP/1.1\r\nHost: 127.0.0.1:{listener.port}\r\nAccept: text/html\r\nAccept: */*\r\nContent-Length: 0\t\r\n\r\n')
+            assert benign_dup.startswith('HTTP/1.1 302') and listener.opened
+            dup_cookie = await raw_get(f'GET /callback?state=s HTTP/1.1\r\nHost: 127.0.0.1:{listener.port}\r\nCookie: {listener.cookie_name}={listener.cookie}\r\nCookie: other=1\r\n\r\n')
+            assert dup_cookie.startswith('HTTP/1.1 400') and not listener.claimed
+            ok_cb = await raw_get(f'GET /callback?state=s HTTP/1.1\r\nHost: 127.0.0.1:{listener.port}\r\nCache-Control: no-cache\r\nCache-Control: max-age=0\r\nCookie: {listener.cookie_name}={listener.cookie}\r\n\r\n')
+            assert ok_cb.startswith('HTTP/1.1 200')
+            assert await asyncio.wait_for(listener.callback, timeout=2) == 'ok'
+        finally:
+            await listener.close()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('failure', ['disconnect', 'non_ascii'])
+def test_loopback_resolves_futures_if_redirect_fails_after_consuming_ticket(failure):
+    async def run():
+        listener = DirectLoopback()
+        listener.port = 9999
+        listener.authorization_url = 'https://issuer.example/caf\u00e9' if failure == 'non_ascii' else 'https://issuer.example/authorize'
+        raw = f'GET /start/{listener.ticket} HTTP/1.1\r\nHost: 127.0.0.1:9999\r\n\r\n'.encode('iso-8859-1')
+        class FakeReader:
+            async def readuntil(self, sep): return raw
+        class FakeWriter:
+            def __init__(self): self.buf = bytearray()
+            def write(self, data): self.buf.extend(data)
+            async def drain(self):
+                if failure == 'disconnect':
+                    raise ConnectionResetError('peer closed')
+            def close(self): pass
+            async def wait_closed(self): pass
+        writer = FakeWriter()
+        if failure == 'disconnect':
+            with pytest.raises(ConnectionResetError):
+                await listener._handle(FakeReader(), writer)
+        else:
+            await listener._handle(FakeReader(), writer)
+            assert writer.buf.startswith(b'HTTP/1.1 400')
+        assert listener.opened and listener.launched.done() and listener.callback.done()
+        with pytest.raises(ConnectionResetError if failure == 'disconnect' else ValueError):
+            await listener.callback
+    asyncio.run(run())

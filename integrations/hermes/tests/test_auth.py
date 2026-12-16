@@ -1269,3 +1269,88 @@ def test_pack_unpack_roundtrips_offline_access_granted():
     bad = dict(packed, offline_access_granted='yes')
     with pytest.raises(ValueError, match='offline_access_granted'):
         auth._unpack(bad)
+
+
+@pytest.mark.parametrize('mutation', ['refresh_status', 'domain', 'issuer', 'client_id', 'user_id'])
+def test_read_rejects_unready_or_mismatched_grant_before_network_or_prompts(monkeypatch, tmp_path, mutation):
+    monkeypatch.setenv('POPPY_STATE_DIR', str(tmp_path))
+    monkeypatch.setenv('POPPY_USER_ID', 'user')
+    monkeypatch.setenv('POPPY_CLIENT_ID', 'client')
+    async def pairwise(_): return 'pairwise-user'
+    monkeypatch.setattr(auth, '_identity', lambda *a, **kw: ('client', None, pairwise, None))
+    async def discover(domain): return SimpleNamespace(identifier='https://issuer.example', organization={'name': 'Example', 'domain': 'example.com'})
+    monkeypatch.setattr(auth, 'discover_async', discover)
+    class NoFlow:
+        def __init__(self, *a, **kw): pass
+        async def aclose(self): pass
+    class FailSession:
+        def __init__(self, *a, **kw): pytest.fail('SignedOutSession must not open before credential validation')
+    monkeypatch.setattr(auth, 'DeviceSignIn', NoFlow)
+    monkeypatch.setattr(auth, 'SignedOutSession', FailSession)
+    monkeypatch.setattr('builtins.input', lambda _: pytest.fail('must not prompt before credential validation'))
+    root, path = auth._state('example.com')
+    token = Tokens('a', 'Bearer', 'r', frozenset({'read'}), None, issuer='https://issuer.example', client_id='client', user_id='pairwise-user')
+    stored = auth._pack(token, 'example.com')
+    if mutation == 'refresh_status':
+        stored['refresh_status'] = 'unknown'
+    elif mutation == 'domain':
+        stored['domain'] = 'other.example'
+    elif mutation == 'issuer':
+        stored['issuer'] = 'https://other.example'
+    elif mutation == 'client_id':
+        stored['client_id'] = 'other-client'
+    elif mutation == 'user_id':
+        stored['user_id'] = 'other-user'
+    auth._write(root, path, stored)
+    with pytest.raises(ValueError, match='matching ready grant|Company issuer changed'):
+        asyncio.run(auth.run('read', 'example.com', [], operation='activity'))
+
+
+def test_continue_normalizes_scope_hints_in_review_details(monkeypatch, tmp_path, capsys):
+    from contextlib import contextmanager
+    from poppy_hermes import continuation as receipts
+    monkeypatch.setenv('POPPY_STATE_DIR', str(tmp_path))
+    monkeypatch.setenv('POPPY_USER_ID', 'user')
+    monkeypatch.setenv('POPPY_CLIENT_ID', 'client')
+    async def pairwise(_): return 'pairwise-user'
+    monkeypatch.setattr(auth, '_identity', lambda *a, **kw: ('client', None, pairwise, None))
+    long_scope = 's' * 205
+    receipt = SimpleNamespace(data={
+        'checkpoint': {'version': 1, 'domain': 'example.com', 'client_id': 'client', 'issuer': 'https://issuer.example',
+                       'endpoint': 'https://example.com/conversations', 'user_id': 'pairwise-user', 'account_key': None,
+                       'conversation_id': 'conv', 'cursor': 'c1', 'protocol_version': '1.0'},
+        'authorization': {'scope': f'orders:read orders:future {long_scope} bad', 'error': 'insufficient_scope', 'task': 'Check order'},
+    })
+    @contextmanager
+    def claim(*args): yield receipt
+    monkeypatch.setattr(receipts, 'claim', claim)
+    class FakeConversation:
+        def __init__(self, *a, **kw):
+            self.company = SimpleNamespace(organization={'name': 'Shop', 'domain': 'example.com'}, document={'auth': {
+                'scopes': {'orders:read': 'Read orders'},
+                'scope_hints': {
+                    'orders:read': {'changes': 'none', 'personal_data': True, 'extra': 'drop'},
+                    'orders:future': {'changes': 'custom_value', 'personal_data': False},
+                    long_scope: {'changes': 'irreversible', 'personal_data': True},
+                    'bad': {'changes': 'none', 'personal_data': 'not-a-bool'},
+                },
+            }})
+            self.endpoint, self.conversation_id = 'https://example.com/conversations', 'conv'
+            self.issuer, self.user_id = 'https://issuer.example', 'pairwise-user'
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): pass
+        def resume_checkpoint(self, cp): pass
+        async def task_coverage(self): return None
+        async def account_resource(self): return None
+    monkeypatch.setattr('poppy_agent.conversation.SignedOutConversation', FakeConversation)
+    root, path = auth._state('example.com')
+    token = Tokens('a', 'Bearer', 'r', frozenset({'orders:read', 'orders:future', long_scope, 'bad'}), None,
+                   issuer='https://issuer.example', client_id='client', user_id='pairwise-user')
+    auth._write(root, path, auth._pack(token, 'example.com'))
+    monkeypatch.setattr('builtins.input', lambda _: 'NO')
+    asyncio.run(auth._continue_locked(root, path, 'example.com', 'ref', False, 0))
+    out = capsys.readouterr().out
+    assert '"extra"' not in out
+    assert '"orders:future": {"changes": "irreversible", "personal_data": false}' in out
+    assert f'"{long_scope}": {{"changes": "irreversible", "personal_data": true}}' in out
+    assert '"bad":' not in out

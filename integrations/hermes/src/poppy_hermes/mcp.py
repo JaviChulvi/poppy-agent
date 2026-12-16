@@ -6,7 +6,7 @@ import secrets
 from poppy_agent.conversation import ProtocolError, RetryLater
 from poppy_agent.mcp import MCPClient
 from poppy_agent.session import SignedOutSession
-from .api import APIHost
+from .api import APIHost, _domain_policy_lookup, _no_duplicate_keys
 from .host import _identity, identity_configured, identity_error
 
 
@@ -16,9 +16,10 @@ class _ToolNotBound(Exception):
 
 def _bound_tools(domain, endpoint):
     try:
-        bindings = json.loads(os.environ.get('POPPY_MCP_READ_ONLY', '{}'))
-        allowed = bindings.get(domain, {}).get(endpoint, [])
-        return allowed if isinstance(allowed, list) else []
+        bindings = json.loads(os.environ.get('POPPY_MCP_READ_ONLY', '{}'), object_pairs_hook=_no_duplicate_keys)
+        by_domain = _domain_policy_lookup(bindings, domain)
+        allowed = by_domain.get(endpoint, []) if isinstance(by_domain, dict) else []
+        return [item for item in allowed if isinstance(item, str)] if isinstance(allowed, list) else []
     except (ValueError, AttributeError, TypeError):
         return []
 
@@ -48,7 +49,8 @@ class MCPHost(APIHost):
                         raise ValueError('MCP API not advertised')
                     endpoint = apis[api_index]['url']
                     def approve(url, tool, args):
-                        if tool not in _bound_tools(current.domain, url):
+                        host = getattr(current, 'company_host', current.domain)
+                        if tool not in _bound_tools(host, url):
                             raise _ToolNotBound()
                         return True
                     client = MCPClient(current, endpoint, authorize_tool=approve)
@@ -83,7 +85,8 @@ class MCPHost(APIHost):
                     if client.version is None:
                         await client.connect()
                     payload = {'success': True, **await client.list_tools(cursor=cursor), 'protocol_version': client.version}
-                    allowed = _bound_tools(current.domain, client.endpoint)
+                    host = getattr(current, 'company_host', current.domain)
+                    allowed = _bound_tools(host, client.endpoint)
                     bound = [i for i, tool in enumerate(payload['tools']) if tool['name'] in allowed]
                     annotated = {**payload, 'operator_bound_indices': bound,
                                  'operator_binding_note': 'Zero-based indices of locally bound tools on this page; other listed tools are unbound. Bindings are rechecked on every call.'}

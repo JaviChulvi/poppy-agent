@@ -115,12 +115,12 @@ class APIHost:
                     def authorize_page(target):
                         nonlocal denied
                         try:
-                            bindings = json.loads(os.environ.get("POPPY_READ_ONLY_PAGES", "{}"))
+                            bindings = json.loads(os.environ.get("POPPY_READ_ONLY_PAGES", "{}"), object_pairs_hook=_no_duplicate_keys)
                             if not isinstance(bindings, dict) or not all(isinstance(k, str) and isinstance(v, list) and all(isinstance(item, str) for item in v) for k, v in bindings.items()):
                                 denied = True
                                 return False
-                            allowed = bindings.get(current.company_host, [])
-                            approved = target in allowed
+                            allowed = _domain_policy_lookup(bindings, current.company_host)
+                            approved = isinstance(allowed, list) and target in allowed
                             denied = not approved
                             return approved
                         except (ValueError, TypeError, RecursionError):
@@ -220,6 +220,34 @@ class APIHost:
 
 _host = None
 _guard = threading.Lock()
+
+
+def _no_duplicate_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError('duplicate key')
+        result[key] = value
+    return result
+
+
+def _domain_policy_lookup(bindings, domain):
+    if not isinstance(bindings, dict) or not isinstance(domain, str):
+        return None
+    target = domain.lower().rstrip('.')
+    if not target:
+        return None
+    matched = False
+    found = None
+    for key, value in bindings.items():
+        if not isinstance(key, str):
+            return None
+        if key.lower().rstrip('.') == target:
+            if matched:
+                return None
+            matched = True
+            found = value
+    return found
 
 
 def call_api(action, **params):
