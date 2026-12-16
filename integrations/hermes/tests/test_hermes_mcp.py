@@ -215,3 +215,84 @@ def test_private_account_mcp_requires_binding_and_separate_approvals(monkeypatch
     asyncio.run(auth.run('mcp-read', 'example.com', ['scope']))
     assert not events
     assert 'no account token was refreshed' in capsys.readouterr().out
+
+
+def test_mcp_policy_uses_normalized_company_host_and_rejects_conflicting_keys(monkeypatch):
+    import poppy_hermes.mcp as module
+    from poppy_agent.mcp import MCPClient as ActualClient
+    monkeypatch.setattr(module, 'identity_configured', lambda: True)
+    monkeypatch.setattr(module, '_identity', lambda *a, **kw: ('client', 'signer', 'pairwise', None))
+    endpoint = 'https://www.example.com/mcp'
+    class Session:
+        def __init__(self, *a, **kw):
+            self.sid = 'sid'
+            self.domain = 'example.com'
+            self.company_host = 'www.example.com'
+            self.company = SimpleNamespace(document={'apis': [{'type': 'mcp', 'url': endpoint}]})
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): pass
+        async def task_coverage(self): return None
+    class Client(ActualClient):
+        async def connect(self): self.version, self._ready = '2025-11-25', True
+        async def list_tools(self, *, cursor=None):
+            self.tools['info'] = {'name': 'info'}
+            return {'tools': [{'name': 'info'}], 'next_cursor': None}
+        async def _exchange(self, method, params, **kwargs):
+            return ({'content': [{'type': 'text', 'text': 'ok'}]}, {})
+    monkeypatch.setattr(module, 'SignedOutSession', Session)
+    monkeypatch.setattr(module, 'MCPClient', Client)
+    host = module.MCPHost()
+    handle = host.call('prepare', domain='example.com', task='Info')['session']
+    # Pre-redirect domain key must not authorize post-redirect company_host.
+    monkeypatch.setenv('POPPY_MCP_READ_ONLY', json.dumps({'example.com': {endpoint: ['info']}}))
+    assert host.call('list', session=handle)['operator_bound_indices'] == []
+    assert host.call('call', session=handle, name='info', arguments={})['error'] == 'mcp_tool_not_authorized_locally'
+    # Case-insensitive + trailing dot key for post-redirect company_host matches.
+    monkeypatch.setenv('POPPY_MCP_READ_ONLY', json.dumps({'WWW.Example.COM.': {endpoint: ['info']}}))
+    assert host.call('list', session=handle)['operator_bound_indices'] == [0]
+    assert host.call('call', session=handle, name='info', arguments={})['success'] is True
+    # Conflicting duplicate normalized keys (including null values in either order) and exact duplicate JSON keys fail closed.
+    for raw_policy in (
+        json.dumps({'www.example.com': {endpoint: ['info']}, 'WWW.EXAMPLE.COM': {endpoint: []}}),
+        json.dumps({'WWW.EXAMPLE.COM.': None, 'www.example.com': {endpoint: ['info']}}),
+        json.dumps({'www.example.com': {endpoint: ['info']}, 'WWW.EXAMPLE.COM.': None}),
+        '{"www.example.com": {}, "www.example.com": {"https://www.example.com/mcp": ["info"]}}',
+    ):
+        monkeypatch.setenv('POPPY_MCP_READ_ONLY', raw_policy)
+        assert host.call('list', session=handle)['operator_bound_indices'] == []
+        assert host.call('call', session=handle, name='info', arguments={})['error'] == 'mcp_tool_not_authorized_locally'
+
+
+def test_private_mcp_read_denies_pre_redirect_domain_before_refresh(monkeypatch, tmp_path, capsys):
+    import asyncio
+    from poppy_agent.oauth import Tokens
+    from poppy_hermes import auth
+
+    endpoint = 'https://www.example.com/mcp'
+    monkeypatch.setenv('POPPY_STATE_DIR', str(tmp_path))
+    monkeypatch.setenv('POPPY_USER_ID', 'user')
+    monkeypatch.setenv('POPPY_CLIENT_ID', 'client')
+    monkeypatch.setenv('POPPY_MCP_READ_ONLY', json.dumps({'example.com': {endpoint: ['read']}}))
+    async def pairwise(_): return 'pairwise'
+    monkeypatch.setattr(auth, '_identity', lambda *a, **kw: ('client', None, pairwise, None))
+    async def discover(_): return SimpleNamespace(identifier='issuer', organization={'name': 'Example'})
+    monkeypatch.setattr(auth, 'discover_async', discover)
+    class Flow:
+        def __init__(self, *a, **kw): pass
+        async def refresh(self, *a, **kw): raise AssertionError('must not refresh when unbound')
+        async def aclose(self): pass
+    class Session:
+        def __init__(self, *a, **kw):
+            self.company = SimpleNamespace(identifier='issuer', document={'apis': [{'type': 'mcp', 'url': endpoint}]})
+            self.user_id, self.domain, self.company_host = 'pairwise', 'example.com', 'www.example.com'
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): pass
+        async def task_coverage(self): return {}
+    monkeypatch.setattr(auth, 'DeviceSignIn', Flow)
+    monkeypatch.setattr(auth, 'SignedOutSession', Session)
+    monkeypatch.setattr('builtins.input', lambda _: (_ for _ in ()).throw(AssertionError('must not prompt')))
+    root, path = auth._state('example.com')
+    token = Tokens('old', 'Bearer', 'refresh', frozenset({'scope'}), None, issuer='issuer', client_id='client', user_id='pairwise')
+    auth._write(root, path, auth._pack(token, 'example.com'))
+    asyncio.run(auth.run('mcp-read', 'example.com', ['scope']))
+    assert 'no account token was refreshed' in capsys.readouterr().out

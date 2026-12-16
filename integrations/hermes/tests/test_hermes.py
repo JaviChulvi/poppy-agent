@@ -3383,3 +3383,78 @@ def test_hermes_review_and_operation_commands_expose_explicit_dispatch_signature
         params = inspect.signature(ctx.commands[name]).parameters
         assert set(params) == expected
         assert all(p.kind is not inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def test_identity_error_omits_manual_vars_when_hosted_identity_configured(monkeypatch):
+    import poppy_hermes.host as host_module
+    for var in ('POPPY_CLIENT_ID', 'POPPY_KEY_PATH', 'POPPY_KEY_ID', 'POPPY_USER_ID', 'POPPY_UCP_PROFILE_URL', 'POPPY_UCP_ASK_PROFILE_URL'):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv('POPPY_SINGLE_USER', '1')
+    monkeypatch.setattr(host_module, 'identity_configured', lambda: True)
+    error = host_module.identity_error(catalog=True)
+    assert error['missing_configuration'] == ['POPPY_UCP_PROFILE_URL']
+    host = host_module.Host()
+    monkeypatch.setattr(host_module, '_ask_profile', lambda: None)
+    ask_err = host.ask('example.com', 'Hours?', followup=False, origin=None)
+    assert ask_err['missing_configuration'] == ['POPPY_UCP_ASK_PROFILE_URL or POPPY_UCP_PROFILE_URL']
+
+
+def test_read_only_pages_normalizes_domain_keys_and_fails_closed_on_duplicates(monkeypatch):
+    import poppy_hermes.api as api_module
+    from poppy_agent import DiscoveryError
+    host = api_module.APIHost()
+    class FakeSession:
+        company_host = 'example.com'
+        async def read_page(self, url, *, authorize_page):
+            if not authorize_page(url):
+                raise DiscoveryError('url_not_authorized', 'denied')
+            return {'url': url, 'title': 'Help', 'text': 'Allowed page'}
+    host.sessions['s'] = (FakeSession(), None, None)
+    monkeypatch.setenv('POPPY_READ_ONLY_PAGES', json.dumps({'Example.COM.': ['https://example.com/help']}))
+    assert host.call('read_page', session='s', url='https://example.com/help')['success'] is True
+    for raw_policy in (
+        json.dumps({'example.com': ['https://example.com/help'], 'EXAMPLE.COM': ['https://example.com/other']}),
+        '{"example.com": [], "example.com": ["https://example.com/help"]}',
+    ):
+        monkeypatch.setenv('POPPY_READ_ONLY_PAGES', raw_policy)
+        assert host.call('read_page', session='s', url='https://example.com/help')['error'] == 'page_not_authorized'
+
+
+def test_host_normalizes_scope_hints_on_authorization_event(monkeypatch):
+    from types import SimpleNamespace
+    import poppy_hermes.host as host_module
+    monkeypatch.setattr(host_module, 'identity_configured', lambda: True)
+    host = host_module.Host()
+    long_scope = 'x' * 205
+    class FakeConversation:
+        domain = 'example.com'
+        company_host = 'example.com'
+        conversation_id = 'conv'
+        cursor = 'c1'
+        sid = 'sid'
+        coverage_task = 'Check order'
+        company = SimpleNamespace(organization={'name': 'Shop', 'domain': 'example.com'}, document={'auth': {
+            'scopes': {'orders:read': 'Read orders'},
+            'scope_hints': {
+                'orders:read': {'changes': 'none', 'personal_data': True, 'extra': 'ignored'},
+                'orders:future': {'changes': 'unknown_level', 'personal_data': False},
+                long_scope: {'changes': 'irreversible', 'personal_data': True},
+                'bad': {'changes': 'none', 'personal_data': 'yes'},
+            },
+        }})
+        def acknowledge_events(self): pass
+        async def read_events(self, **kw):
+            event = {'id': 'e1', 'type': 'authorization', 'scope': f'orders:read orders:future {long_scope} bad', 'error': 'insufficient_scope'}
+            return SimpleNamespace(events=[event], model_dump=lambda **dump_kw: {
+                'conversation_id': 'conv', 'cursor': 'c2', 'has_more': False, 'working': False, 'closed': False, 'handoff': 'none',
+                'events': [event],
+            })
+    conv = FakeConversation()
+    host.sessions['h'] = conv
+    result = host.call('read', session='h')
+    assert result['success'] is True
+    assert conv.pending_authorization['scope_hints'] == {
+        'orders:read': {'changes': 'none', 'personal_data': True},
+        'orders:future': {'changes': 'irreversible', 'personal_data': False},
+        long_scope: {'changes': 'irreversible', 'personal_data': True},
+    }

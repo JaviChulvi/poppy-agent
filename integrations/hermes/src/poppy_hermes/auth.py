@@ -112,15 +112,28 @@ async def _direct_sign_in(company, client_id, signer, authorize, scopes, port):
         if input('Start direct sign-in in your own browser? Type OPEN: ') != 'OPEN':
             print('Sign-in cancelled')
             return
-        details = await flow.start(scopes)
-        await _assert_safe_url(details['authorization_url'])
-        listener.authorization_url = details['authorization_url']
+        async def start_browser():
+            details = await flow.start(scopes)
+            await _assert_safe_url(details['authorization_url'])
+            return details['authorization_url']
+        if company.issuer_metadata.get('pushed_authorization_request_endpoint'):
+            company_auth = company.document.get('auth')
+            if isinstance(company_auth, dict) and company_auth.get('disabled') is True:
+                raise OAuthError('sign_in_disabled')
+            if 'authorization_code' not in company.issuer_metadata.get('grant_types_supported', []):
+                raise OAuthError('direct_sign_in_unavailable')
+            if not (_scopes(scopes) - {'offline_access'}):
+                raise ValueError('At least one valid scope is required')
+            listener.start = start_browser
+        else:
+            listener.authorization_url = await start_browser()
         async def complete(callback):
             issued_at = time.time()
             return await flow.finish(callback, provenance=browser_binding), issued_at
         listener.complete = complete
         print('Open this local URL in your own browser:', listener.launch_url, flush=True)
-        tokens, issued_at = await asyncio.wait_for(listener.callback, timeout=min(180, details['expires_in'] or 180))
+        await asyncio.wait_for(listener.launched, timeout=180)
+        tokens, issued_at = await asyncio.wait_for(listener.callback, timeout=180)
         return tokens, issued_at
     finally:
         await listener.close()
@@ -483,7 +496,8 @@ async def run(action, domain, scopes, *, operation=None, api_index=0, port=None,
                     if api_index >= len(apis):
                         raise ValueError('MCP API not advertised')
                     endpoint = apis[api_index]['url']
-                    allowed = [name for name in _bound_tools(session.domain, endpoint) if isinstance(name, str) and name]
+                    policy_host = getattr(session, 'company_host', session.domain)
+                    allowed = [name for name in _bound_tools(policy_host, endpoint) if isinstance(name, str) and name]
                     print('Locally allowed tools:', json.dumps(allowed, ensure_ascii=True))
                     if not allowed:
                         print('No tools are locally bound to this endpoint; no account token was refreshed.')
@@ -494,7 +508,7 @@ async def run(action, domain, scopes, *, operation=None, api_index=0, port=None,
                     if selected_tool not in allowed:
                         raise ValueError('Tool is not locally bound')
                     def approve_tool(url, name, arguments):
-                        if url != endpoint or name != selected_tool or name not in _bound_tools(session.domain, url):
+                        if url != endpoint or name != selected_tool or name not in _bound_tools(policy_host, url):
                             return False
                         print('Exact tool call:', json.dumps({'endpoint': url, 'tool': name, 'arguments': arguments}, ensure_ascii=True))
                         return input('Send this read-only tool call? Type SEND: ') == 'SEND'
@@ -543,6 +557,12 @@ async def run(action, domain, scopes, *, operation=None, api_index=0, port=None,
                             await mcp.release_local()
                             await mcp.detach_account()
             elif action == 'read':
+                token = _unpack(stored)
+                if (stored.get('refresh_status') != 'ready'
+                        or stored.get('domain', '').lower().rstrip('.') != domain.lower().rstrip('.')
+                        or token.client_id != client_id
+                        or (token.user_id is not None and (not callable(pairwise_user_id) or token.user_id != await pairwise_user_id(company.identifier)))):
+                    raise ValueError('A matching ready grant is required')
                 _, _, pairwise, api_authorize = _identity(domain, destinations_env='POPPY_API_DESTINATIONS')
                 async with SignedOutSession(domain, client_id=client_id, pairwise_user_id=pairwise,
                                             signer=signer, authorize_destination=api_authorize) as session:
@@ -558,7 +578,6 @@ async def run(action, domain, scopes, *, operation=None, api_index=0, port=None,
                         if selected is None:
                             raise ValueError('Account operation is not supported')
                         challenge = True
-                    token = _unpack(stored)
                     selected_scopes = (sorted(token.scopes) if challenge and token.scopes and token.scopes <= token.grant_scopes
                                        else None) if challenge else next((option for option in selected['scope_options'] if set(option) <= token.grant_scopes), None)
                     if selected_scopes is None:
@@ -734,13 +753,16 @@ async def _continue_locked(root, path, domain, reference, complete, lock_fd, sen
             coverage = await conversation.task_coverage()
             resource = await conversation.account_resource()
             target = conversation.endpoint.rstrip('/') + '/' + conversation.conversation_id + '/events'
+            from . import _normalize_scope_hints
             company_auth = getattr(conversation.company, 'document', {}).get('auth', {})
             descriptions = company_auth.get('scopes', {}) if isinstance(company_auth, dict) else {}
             hints = company_auth.get('scope_hints', {}) if isinstance(company_auth, dict) else {}
+            selected_hints = {s: hints[s] for s in required if isinstance(hints, dict) and s in hints}
+            normalized_hints, _ = _normalize_scope_hints(selected_hints, limit=len(selected_hints) or 1, max_scope_length=None)
             details = {'company': conversation.company.organization, 'task': authorization.get('task'),
                        'required_scopes': sorted(required),
                        'scope_descriptions': {s: descriptions[s] for s in required if isinstance(descriptions, dict) and s in descriptions},
-                       'scope_hints': {s: hints[s] for s in required if isinstance(hints, dict) and s in hints},
+                       'scope_hints': normalized_hints or {},
                        'coverage': coverage, 'resource': resource, 'method': 'GET', 'destination': target,
                        'result_audience': 'private operator terminal'}
             stored = _read(path)

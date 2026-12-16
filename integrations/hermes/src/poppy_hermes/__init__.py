@@ -74,17 +74,18 @@ def _conversation_supported(result):
     return result.protocol_version.startswith("1.") and protocol is not None and protocol.get("access") != "signed_in"
 
 
-def _valid_scope(name):
-    return isinstance(name, str) and len(name) <= 200 and re.fullmatch(r"[\x21\x23-\x5b\x5d-\x7e]+", name) is not None
+def _valid_scope(name, *, max_length=200):
+    return (isinstance(name, str) and (max_length is None or len(name) <= max_length)
+            and re.fullmatch(r"[\x21\x23-\x5b\x5d-\x7e]+", name) is not None)
 
 
-def _normalize_scope_hints(raw, *, limit=20):
+def _normalize_scope_hints(raw, *, limit=20, max_scope_length=200):
     if not isinstance(raw, dict):
         return None, False
     entries = list(islice(raw.items(), limit))
     hints = {}
     for name, value in entries:
-        if not _valid_scope(name) or not isinstance(value, dict):
+        if not _valid_scope(name, max_length=max_scope_length) or not isinstance(value, dict):
             continue
         changes = value.get("changes")
         personal_data = value.get("personal_data")
