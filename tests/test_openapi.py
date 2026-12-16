@@ -366,6 +366,12 @@ def test_parameter_constraints_match_supported_dialect(version, exclusive):
     schema.pop('exclusiveMinimum')
     assert asyncio.run(api.get('job', {'id': 'a', 'page': 5}))[1] == {'page': 5}
     schema['format'] = 'int32'
+    assert [op['operation_id'] for op in api.operations()] == ['job']
+    assert asyncio.run(api.get('job', {'id': 'a', 'page': 5}))[1] == {'page': 5}
+    for bad in (2**31, -(2**31) - 1):
+        with pytest.raises(OpenAPIError):
+            asyncio.run(api.get('job', {'id': 'a', 'page': bad}))
+    schema['format'] = 'custom-unvalidated'
     assert not api.operations()
     with pytest.raises(OpenAPIError):
         asyncio.run(api.get('job', {'id': 'a', 'page': 5}))
@@ -381,3 +387,347 @@ def test_decimal_multiple_of_uses_the_values_sent(version):
     assert asyncio.run(api.get('job', {'id': 'a', 'page': 0.3}))[1]['page'] == 0.3
     with pytest.raises(OpenAPIError):
         asyncio.run(api.get('job', {'id': 'a', 'page': 0.31}))
+
+
+@pytest.mark.parametrize(('kind', 'fmt', 'good', 'bad'), [
+    ('integer', 'int32', 2**31 - 1, 2**31),
+    ('integer', 'int64', 2**63 - 1, 2**63),
+    ('number', 'float', 1.5, 1e39),
+    ('number', 'float', 0.0, 1e-50),
+    ('number', 'double', 1e100, 10**400),
+    ('string', 'uuid', '550e8400-e29b-41d4-a716-446655440000', '550e8400e29b41d4a716446655440000'),
+    ('string', 'date', '2026-08-25', '2026-02-30'),
+    ('string', 'date', '2026-08-25', '２０２６-08-25'),
+    ('string', 'date-time', '2026-08-25T12:34:56.123456Z', '2026-08-25T12:34:56'),
+    ('string', 'date-time', '2026-08-25t12:34:56+02:30', '2026-08-25T12:34:56+25:00'),
+    ('string', 'date-time', '2026-08-25T12:34:56Z', '２０２６-08-25T12:34:56Z'),
+])
+def test_supported_formats_are_strictly_enforced(kind, fmt, good, bad):
+    doc = {'openapi': '3.1.0', 'servers': [{'url': 'https://example.com'}], 'paths': {
+        '/search': {'get': {'operationId': 'search', 'parameters': [
+            {'name': 'q', 'in': 'query', 'schema': {'type': kind, 'format': fmt}},
+        ]}}}}
+    api = ReadOnlyAPI(Session(), doc, 'https://example.com/openapi.json')
+    assert [op['operation_id'] for op in api.operations()] == ['search']
+    assert asyncio.run(api.get('search', {'q': good})) == ('https://example.com/search', {'q': good})
+    with pytest.raises(OpenAPIError):
+        asyncio.run(api.get('search', {'q': bad}))
+
+
+def test_huge_integers_raise_openapi_error_not_value_error():
+    doc = {'openapi': '3.1.0', 'servers': [{'url': 'https://example.com'}], 'paths': {
+        '/formatted': {'get': {'operationId': 'formatted', 'parameters': [
+            {'name': 'n', 'in': 'query', 'schema': {'type': 'integer', 'format': 'int64', 'multipleOf': 1}},
+        ]}},
+        '/plain': {'get': {'operationId': 'plain', 'parameters': [
+            {'name': 'n', 'in': 'query', 'schema': {'type': 'integer', 'multipleOf': 1}},
+        ]}},
+    }}
+    api = ReadOnlyAPI(Session(), doc, 'https://example.com/openapi.json')
+    for op in ('formatted', 'plain'):
+        with pytest.raises(OpenAPIError):
+            asyncio.run(api.get(op, {'n': 10**5000}))
+
+
+def test_mismatched_format_for_type_is_rejected():
+    doc = {'openapi': '3.1.0', 'servers': [{'url': 'https://example.com'}], 'paths': {
+        '/search': {'get': {'operationId': 'search', 'parameters': [
+            {'name': 'q', 'in': 'query', 'schema': {'type': 'string', 'format': 'int32'}},
+        ]}}}}
+    api = ReadOnlyAPI(Session(), doc, 'https://example.com/openapi.json')
+    assert api.operations() == []
+    with pytest.raises(OpenAPIError):
+        asyncio.run(api.get('search', {'q': '5'}))
+
+
+def test_nullable_const_and_examples_respect_openapi_dialect():
+    doc30 = {'openapi': '3.0.3', 'servers': [{'url': 'https://example.com'}], 'paths': {
+        '/items': {'get': {'operationId': 'items', 'parameters': [
+            {'name': 'page', 'in': 'query', 'schema': {'type': 'integer', 'nullable': True, 'minimum': 1}},
+        ]}}}}
+    api30 = ReadOnlyAPI(Session(), doc30, 'https://example.com/openapi.json')
+    assert [op['operation_id'] for op in api30.operations()] == ['items']
+    assert asyncio.run(api30.get('items', {})) == ('https://example.com/items', {})
+    assert asyncio.run(api30.get('items', {'page': 2})) == ('https://example.com/items', {'page': 2})
+    with pytest.raises(OpenAPIError):
+        asyncio.run(api30.get('items', {'page': None}))
+    # const is not validated by Draft 4 / OpenAPI 3.0
+    doc30['paths']['/items']['get']['parameters'][0]['schema'] = {'type': 'string', 'const': 'v1'}
+    assert api30.operations() == []
+
+    doc31 = {'openapi': '3.1.0', 'servers': [{'url': 'https://example.com'}], 'paths': {
+        '/items': {'get': {'operationId': 'items', 'parameters': [
+            {'name': 'page', 'in': 'query', 'schema': {'type': ['integer', 'null'], 'minimum': 1, 'examples': [1, 2]}},
+            {'name': 'mode', 'in': 'query', 'schema': {'type': 'string', 'const': 'public'}},
+        ]}}}}
+    api31 = ReadOnlyAPI(Session(), doc31, 'https://example.com/openapi.json')
+    assert [op['operation_id'] for op in api31.operations()] == ['items']
+    assert asyncio.run(api31.get('items', {'page': 2, 'mode': 'public'})) == ('https://example.com/items', {'page': 2, 'mode': 'public'})
+    with pytest.raises(OpenAPIError):
+        asyncio.run(api31.get('items', {'page': None}))
+    with pytest.raises(OpenAPIError):
+        asyncio.run(api31.get('items', {'mode': 'private'}))
+    # OpenAPI 3.0 nullable keyword is rejected on 3.1, and nullable path params are always rejected
+    doc31['paths']['/items']['get']['parameters'][0]['schema'] = {'type': 'integer', 'nullable': True}
+    assert api31.operations() == []
+    doc_path_null = {'openapi': '3.1.0', 'servers': [{'url': 'https://example.com'}], 'paths': {
+        '/items/{id}': {'get': {'operationId': 'item', 'parameters': [
+            {'name': 'id', 'in': 'path', 'required': True, 'schema': {'type': ['string', 'null']}},
+        ]}}}}
+    assert ReadOnlyAPI(Session(), doc_path_null, 'https://example.com/openapi.json').operations() == []
+
+
+def test_local_component_refs_and_path_level_override():
+    doc = {
+        'openapi': '3.1.0',
+        'servers': [{'url': 'https://example.com'}],
+        'components': {
+            'parameters': {
+                'Page~1Param': {'name': 'page', 'in': 'query', 'schema': {'$ref': '#/components/schemas/PageNum'}},
+                'PageAlias': {'$ref': '#/components/parameters/Page~01Param'},
+                'IdParam': {'name': 'id', 'in': 'path', 'required': True, 'schema': {'$ref': '#/components/schemas/ItemId'}},
+                'CyclicA': {'$ref': '#/components/parameters/CyclicB'},
+                'CyclicB': {'$ref': '#/components/parameters/CyclicA'},
+            },
+            'schemas': {
+                'PageNum': {'type': 'integer', 'minimum': 1, 'format': 'int32'},
+                'ItemId': {'type': 'string', 'format': 'uuid'},
+                'CyclicSchema': {'$ref': '#/components/schemas/CyclicSchema'},
+            },
+        },
+        'paths': {
+            '/v1/items/{id}:summary': {
+                'parameters': [{'$ref': '#/components/parameters/IdParam'}, {'name': 'page', 'in': 'query', 'schema': {'type': 'integer', 'minimum': 100}}],
+                'get': {
+                    'operationId': 'item_summary',
+                    'parameters': [{'$ref': '#/components/parameters/PageAlias', 'description': 'Overridden page'}],
+                },
+            },
+            '/v1/items:search': {
+                'get': {
+                    'operationId': 'search_items',
+                    'parameters': [{'name': 'q', 'in': 'query', 'schema': {'type': 'string'}}],
+                },
+            },
+            '/v1/bad/{id:colon}': {
+                'get': {
+                    'operationId': 'bad_template',
+                    'parameters': [{'name': 'id', 'in': 'path', 'required': True, 'schema': {'type': 'string'}}],
+                },
+            },
+            '/v1/cycle-param': {'get': {'operationId': 'cycle_param', 'parameters': [{'$ref': '#/components/parameters/CyclicA'}]}},
+            '/v1/cycle-schema': {'get': {'operationId': 'cycle_schema', 'parameters': [{'name': 'x', 'in': 'query', 'schema': {'$ref': '#/components/schemas/CyclicSchema'}}]}},
+            '/v1/remote-ref': {'get': {'operationId': 'remote_ref', 'parameters': [{'$ref': 'https://evil.example/p.json#/x'}]}},
+            '/v1/bad-sibling': {'get': {'operationId': 'bad_sibling', 'parameters': [{'name': 'p', 'in': 'query', 'schema': {'$ref': '#/components/schemas/PageNum', 'maximum': 5}}]}},
+        },
+    }
+    api = ReadOnlyAPI(Session(), doc, 'https://example.com/openapi.json')
+    ops = {op['operation_id']: op for op in api.operations()}
+    assert set(ops) == {'item_summary', 'search_items'}
+    assert ops['item_summary']['parameters'][1]['description'] == 'Overridden page'
+    uid = '550e8400-e29b-41d4-a716-446655440000'
+    assert asyncio.run(api.get('item_summary', {'id': uid, 'page': 2})) == (f'https://example.com/v1/items/{uid}:summary', {'page': 2})
+    assert asyncio.run(api.get('search_items', {'q': 'shoes'})) == ('https://example.com/v1/items:search', {'q': 'shoes'})
+    for bad_op in ('bad_template', 'cycle_param', 'cycle_schema', 'remote_ref', 'bad_sibling'):
+        with pytest.raises(OpenAPIError):
+            asyncio.run(api.get(bad_op, {}))
+    # Verify original document was not mutated by ref resolution
+    assert '$ref' in doc['paths']['/v1/items/{id}:summary']['get']['parameters'][0]
+
+
+def test_ref_edge_cases_depth_escapes_siblings_duplicates_and_paths():
+    schemas = {'S0': {'type': 'integer', 'minimum': 1}}
+    for i in range(1, 10):
+        schemas[f'S{i}'] = {'$ref': f'#/components/schemas/S{i - 1}'}
+    schemas['Slash/Key'] = {'type': 'string'}
+    doc = {
+        'openapi': '3.1.0',
+        'servers': [{'url': 'https://example.com'}],
+        'components': {
+            'securitySchemes': {'oauth': {'type': 'oauth2'}},
+            'schemas': schemas,
+        },
+        'paths': {
+            '/depth8': {'get': {'operationId': 'depth8', 'parameters': [
+                {'name': 'p', 'in': 'query', 'schema': {'$ref': '#/components/schemas/S7', 'summary': 'Eight hops total'}},
+            ]}},
+            '/depth9': {'get': {'operationId': 'depth9', 'parameters': [
+                {'name': 'p', 'in': 'query', 'schema': {'$ref': '#/components/schemas/S8'}},
+            ]}},
+            '/slash': {'get': {'operationId': 'slash', 'parameters': [
+                {'name': 'q', 'in': 'query', 'schema': {'$ref': '#/components/schemas/Slash~1Key', 'summary': 'With summary'}},
+            ]}},
+            '/bad-escape': {'get': {'operationId': 'bad_escape', 'parameters': [
+                {'name': 'q', 'in': 'query', 'schema': {'$ref': '#/components/schemas/Slash~2Key'}},
+            ]}},
+            '/invalid-path-override': {
+                'parameters': [{'name': 'p', 'in': 'query', 'schema': {'$ref': '#/components/schemas/Missing'}}],
+                'get': {'operationId': 'invalid_path_override', 'parameters': [
+                    {'name': 'p', 'in': 'query', 'schema': {'type': 'integer'}},
+                ]},
+            },
+            '/dup-in-list': {'get': {'operationId': 'dup_in_list', 'parameters': [
+                {'name': 'p', 'in': 'query', 'schema': {'type': 'integer'}},
+                {'name': 'p', 'in': 'query', 'schema': {'type': 'integer'}},
+            ]}},
+            '/cross-loc/{x}': {'get': {'operationId': 'cross_loc', 'parameters': [
+                {'name': 'x', 'in': 'path', 'required': True, 'schema': {'type': 'string'}},
+                {'name': 'x', 'in': 'query', 'schema': {'type': 'string'}},
+            ]}},
+            '/v1//double': {'get': {'operationId': 'double_anon'}},
+            '/v1//double-acct': {'get': {'operationId': 'double_acct', 'security': [{'oauth': ['r']}]}},
+        },
+    }
+    api = ReadOnlyAPI(Session(), doc, 'https://example.com/openapi.json')
+    assert {op['operation_id'] for op in api.operations()} == {'depth8', 'slash'}
+    assert api.account_operations() == []
+    assert asyncio.run(api.get('depth8', {'p': 3})) == ('https://example.com/depth8', {'p': 3})
+    assert asyncio.run(api.get('slash', {'q': 'ok'})) == ('https://example.com/slash', {'q': 'ok'})
+    for bad in ('depth9', 'bad_escape', 'invalid_path_override', 'dup_in_list', 'cross_loc', 'double_anon'):
+        with pytest.raises(OpenAPIError):
+            asyncio.run(api.get(bad, {}))
+    # OpenAPI 3.0 rejects sibling metadata alongside $ref
+    doc30 = {'openapi': '3.0.3', 'servers': [{'url': 'https://example.com'}],
+             'components': {'schemas': {'Page': {'type': 'integer'}}},
+             'paths': {'/p': {'get': {'operationId': 'p', 'parameters': [
+                 {'name': 'p', 'in': 'query', 'schema': {'$ref': '#/components/schemas/Page', 'description': 'Nope'}},
+             ]}}}}
+    assert ReadOnlyAPI(Session(), doc30, 'https://example.com/openapi.json').operations() == []
+
+
+def test_ref_expansion_is_bounded_in_operations_and_inspect(monkeypatch):
+    import json
+    import poppy_agent
+    import poppy_agent.openapi as module
+
+    # Case 1: Single oversized component schema (> 4 KiB) referenced by many operations
+    big_doc = {
+        'openapi': '3.1.0',
+        'servers': [{'url': 'https://example.com'}],
+        'components': {'schemas': {'Big': {'type': 'string', 'description': 'x' * 50000}}},
+        'paths': {f'/op{i}': {'get': {'operationId': f'op{i}', 'parameters': [
+            {'name': 'q', 'in': 'query', 'schema': {'$ref': '#/components/schemas/Big'}},
+        ]}} for i in range(100)},
+    }
+    api_big = ReadOnlyAPI(Session(), big_doc, 'https://example.com/openapi.json')
+    assert api_big.operations() == []
+
+    # Case 2: Many operations referencing a 3 KiB component stay within cumulative budget
+    med_doc = {
+        'openapi': '3.1.0',
+        'servers': [{'url': 'https://example.com'}],
+        'components': {'schemas': {'Med': {'type': 'string', 'description': 'y' * 3000}}},
+        'paths': {f'/op{i}': {'get': {'operationId': f'op{i}', 'parameters': [
+            {'name': 'q', 'in': 'query', 'schema': {'$ref': '#/components/schemas/Med'}},
+        ]}} for i in range(100)},
+    }
+    api_med = ReadOnlyAPI(Session(), med_doc, 'https://example.com/openapi.json')
+    ops = api_med.operations()
+    assert 0 < len(ops) < 100
+    assert len(json.dumps(ops, ensure_ascii=True)) < 200000
+
+    company = SimpleNamespace(protocol_version='1.0', source_url='https://example.com/.well-known/poppy.json',
+                              document={'apis': [{'type': 'openapi', 'url': 'https://example.com/openapi.json'}]})
+    async def safe(_): pass
+    monkeypatch.setattr(poppy_agent, '_assert_safe_url', safe)
+    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda _: httpx.Response(200, json=med_doc))))
+    inspected = asyncio.run(ReadOnlyAPI.inspect(company))
+    assert inspected['truncated'] is True
+    assert len(json.dumps(inspected, ensure_ascii=True)) <= 24000
+
+    # Case 3: Rejected invalid-path operations do not exhaust budget for subsequent valid operations
+    invalid_then_valid = {
+        'openapi': '3.1.0',
+        'servers': [{'url': 'https://example.com'}],
+        'components': {'schemas': {'Med': {'type': 'string', 'description': 'y' * 3000}}},
+        'paths': {
+            **{f'/bad{i}/{{missing}}': {'get': {'operationId': f'bad{i}', 'parameters': [
+                {'name': 'q', 'in': 'query', 'schema': {'$ref': '#/components/schemas/Med'}},
+            ]}} for i in range(45)},
+            '/good': {'get': {'operationId': 'good', 'parameters': [
+                {'name': 'q', 'in': 'query', 'schema': {'type': 'string'}},
+            ]}},
+        },
+    }
+    assert [op['operation_id'] for op in ReadOnlyAPI(Session(), invalid_then_valid, 'https://example.com/openapi.json').operations()] == ['good']
+    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda _: httpx.Response(200, json=invalid_then_valid))))
+    inspected_good = asyncio.run(ReadOnlyAPI.inspect(company))
+    assert [op['operation_id'] for op in inspected_good['anonymous_operations']] == ['good']
+    assert inspected_good['truncated'] is False
+
+
+def test_parameter_count_limit_huge_schema_int_and_compact_enum(monkeypatch):
+    import poppy_agent.openapi as module
+
+    # Oversized parameter list is rejected before validating individual parameters
+    calls = []
+    real_validate = module._validate_parameter
+    def spy(*args, **kwargs):
+        calls.append(1)
+        return real_validate(*args, **kwargs)
+    monkeypatch.setattr(module, '_validate_parameter', spy)
+    too_many = {'openapi': '3.1.0', 'servers': [{'url': 'https://example.com'}], 'paths': {
+        '/many': {'get': {'operationId': 'many', 'parameters': [
+            {'name': f'p{i}', 'in': 'query', 'schema': {'type': 'integer'}} for i in range(100)
+        ]}}}}
+    assert ReadOnlyAPI(Session(), too_many, 'https://example.com/openapi.json').operations() == []
+    assert calls == []
+    monkeypatch.setattr(module, '_validate_parameter', real_validate)
+
+    # Huge schema integers (directly constructed doc) do not raise raw ValueError
+    huge_schema = {'openapi': '3.1.0', 'servers': [{'url': 'https://example.com'}], 'paths': {
+        '/huge-mult': {'get': {'operationId': 'huge_mult', 'parameters': [
+            {'name': 'n', 'in': 'query', 'schema': {'type': 'integer', 'multipleOf': 10**5000}},
+        ]}},
+        '/huge-enum': {'get': {'operationId': 'huge_enum', 'parameters': [
+            {'name': 'n', 'in': 'query', 'schema': {'type': 'integer', 'enum': [1, 10**5000]}},
+        ]}},
+    }}
+    api_huge = ReadOnlyAPI(Session(), huge_schema, 'https://example.com/openapi.json')
+    assert api_huge.operations() == []
+    for op in ('huge_mult', 'huge_enum'):
+        with pytest.raises(OpenAPIError):
+            asyncio.run(api_huge.get(op, {'n': 1}))
+
+    # Compact enum well under 4 KiB (~1.5 KiB) is accepted
+    compact = {'openapi': '3.1.0', 'servers': [{'url': 'https://example.com'}], 'paths': {
+        '/codes': {'get': {'operationId': 'codes', 'parameters': [
+            {'name': 'code', 'in': 'query', 'schema': {'type': 'integer', 'enum': list(range(300))}},
+        ]}}}}
+    api_compact = ReadOnlyAPI(Session(), compact, 'https://example.com/openapi.json')
+    assert [op['operation_id'] for op in api_compact.operations()] == ['codes']
+    assert asyncio.run(api_compact.get('codes', {'code': 299})) == ('https://example.com/codes', {'code': 299})
+    with pytest.raises(OpenAPIError):
+        asyncio.run(api_compact.get('codes', {'code': 300}))
+
+    # Malformed Poppy-Version header regexes do not abort discovery of sibling operations
+    bad_header = {
+        'openapi': '3.1.0',
+        'servers': [{'url': 'https://example.com'}],
+        'components': {'schemas': {
+            'OverflowPat': {'type': 'string', 'pattern': 'a{999999999999999999999}'},
+            'DeepPat': {'type': 'string', 'pattern': '(' * 1500 + 'a' + ')' * 1500},
+        }},
+        'paths': {
+            '/overflow': {'get': {'operationId': 'overflow', 'parameters': [
+                {'name': 'Poppy-Version', 'in': 'header', 'schema': {'$ref': '#/components/schemas/OverflowPat'}},
+            ]}},
+            '/deep': {'get': {'operationId': 'deep', 'parameters': [
+                {'name': 'Poppy-Version', 'in': 'header', 'schema': {'$ref': '#/components/schemas/DeepPat'}},
+            ]}},
+            '/req31': {'get': {'operationId': 'req31', 'parameters': [
+                {'name': f'p{i}', 'in': 'query', 'required': True, 'schema': {'type': 'integer'}} for i in range(31)
+            ]}},
+            '/opt32': {'get': {'operationId': 'opt32', 'parameters': [
+                {'name': f'p{i}', 'in': 'query', 'schema': {'type': 'integer'}} for i in range(32)
+            ]}},
+            '/ok': {'get': {'operationId': 'ok'}},
+        },
+    }
+    api_hdr = ReadOnlyAPI(Session(), bad_header, 'https://example.com/openapi.json')
+    assert {op['operation_id'] for op in api_hdr.operations()} == {'opt32', 'ok'}
+    for bad_op in ('overflow', 'deep', 'req31'):
+        with pytest.raises(OpenAPIError):
+            asyncio.run(api_hdr.get(bad_op, {}))
