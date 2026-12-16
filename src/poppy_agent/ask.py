@@ -11,7 +11,8 @@ from cryptography.hazmat.primitives import serialization
 from jsonschema import Draft202012Validator, ValidationError
 
 from . import _assert_safe_url, _fetch, _safe_client, _ucp_profile
-from .catalog import (VERSION, _entry, _mcp_call, _cached_schema_registry,
+from .catalog import (VERSION, _entry, _is_listed_mcp_endpoint, _mcp_call,
+                      _cached_schema_registry, _select_ucp_version,
                       _validate_endpoint, _validate_platform_url)
 from .conversation import ProtocolError, Signer
 from .session import SignedOutSession
@@ -97,6 +98,7 @@ async def ask_business(
         _advertised(company)
         business = await _ucp_profile(company, None, None)
         async with _safe_client() as client:
+            business = await _select_ucp_version(client, business, session.company_host, fetch=_fetch)
             platform, _ = await _fetch(client, platform_profile_url, None)
             for profile, is_business in ((business, True), (platform, False)):
                 ucp = profile.get('ucp')
@@ -139,7 +141,8 @@ async def ask_business(
                 result = await _mcp_call(client, url=url, poppy_version='0.4' if session.selected_version == '0.4' else '1.0',
                     delegation=session.delegation, client_id=client_id, company=company, sid=session.sid,
                     user_id=session.user_id, platform_profile_url=platform_profile_url, tool='ask_business',
-                    arguments={'meta': meta, 'ask': body}, validate=validate, retry_session=False, operation='Ask')
+                    arguments={'meta': meta, 'ask': body}, validate=validate, retry_session=False,
+                    require_modern_mcp=_is_listed_mcp_endpoint(url, company), operation='Ask')
             try:
                 return parse_ask_response(result, binding=binding)
             except ValueError as exc:
