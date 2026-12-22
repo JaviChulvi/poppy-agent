@@ -372,6 +372,25 @@ async def _fetch(client, url, authorize_url, *, redirects=False, optional=False)
     raise DiscoveryError("invalid_redirect", "Too many redirects")
 
 
+def _assert_identity_encoding(response: httpx.Response, error: Exception) -> None:
+    if response.headers.get("content-encoding", "identity").lower().strip() != "identity":
+        raise error
+
+
+async def _read_bounded_bytes(response: httpx.Response, max_bytes: int, error: Exception) -> bytearray:
+    body = bytearray()
+    async for chunk in response.aiter_bytes():
+        body.extend(chunk)
+        if len(body) > max_bytes:
+            raise error
+    return body
+
+
+async def _read_identity_body(response: httpx.Response, max_bytes: int, compressed_error: Exception, too_large_error: Exception) -> bytearray:
+    _assert_identity_encoding(response, compressed_error)
+    return await _read_bounded_bytes(response, max_bytes, too_large_error)
+
+
 async def _fetch_response(client, url, *, redirects, optional):
     try:
         remaining = _rate_limited(url)
@@ -390,13 +409,9 @@ async def _fetch_response(client, url, *, redirects, optional):
                 return None, None
             if response.status_code != 200:
                 raise DiscoveryError("http_error", "Metadata request failed", status_code=response.status_code)
-            if response.headers.get("content-encoding", "identity").lower() != "identity":
-                raise DiscoveryError("invalid_document", "Compressed metadata is not supported")
-            body = bytearray()
-            async for chunk in response.aiter_bytes():
-                body.extend(chunk)
-                if len(body) > 1024 * 1024:
-                    raise DiscoveryError("response_too_large", "Metadata response is too large")
+            body = await _read_identity_body(response, 1024 * 1024,
+                DiscoveryError("invalid_document", "Compressed metadata is not supported"),
+                DiscoveryError("response_too_large", "Metadata response is too large"))
         try:
             document = _parse_json_object(body)
         except (ValueError, UnicodeDecodeError) as exc:

@@ -22,8 +22,9 @@ import httpx
 from jsonschema import Draft202012Validator, ValidationError
 from referencing import Registry, Resource
 
-from . import (_assert_safe_url, _authorize_url, _fetch, _is_https_url,
-               _rate_limited, _retry_delay, _safe_client, _ucp_profile)
+from . import (_assert_identity_encoding, _assert_safe_url, _authorize_url, _fetch,
+               _is_https_url, _rate_limited, _read_bounded_bytes, _retry_delay,
+               _safe_client, _ucp_profile)
 from ._ask_coverage import check_ask_coverage
 from .conversation import ProtocolError, RetryLater, Signer, _json
 from .session import SignedOutSession, _OperatorSignatureError, _iter_sse_payloads, _sign_operator_request
@@ -377,8 +378,7 @@ async def _mcp_call(client, *, url, poppy_version, delegation, client_id, compan
                 raise RetryLater(math.inf if remaining is None else remaining)
             if response.status_code not in (200, 202, 400):
                 raise ProtocolError(f"{operation} request rejected", status_code=response.status_code)
-            if response.headers.get("content-encoding", "identity").lower() != "identity":
-                raise ProtocolError(f"Compressed {operation.lower()} response is not supported")
+            _assert_identity_encoding(response, ProtocolError(f"Compressed {operation.lower()} response is not supported"))
             async def read_body():
                 event_stream = response.headers.get("content-type", "").split(";")[0].strip().lower() == "text/event-stream"
                 request_id = message.get("id")
@@ -388,12 +388,7 @@ async def _mcp_call(client, *, url, poppy_version, delegation, client_id, compan
                         if isinstance(parsed, dict) and parsed.get("id") == request_id:
                             return payload
                     raise ProtocolError("MCP response stream ended without a result")
-                data = bytearray()
-                async for chunk in response.aiter_bytes():
-                    data.extend(chunk)
-                    if len(data) > 1024 * 1024:
-                        raise ProtocolError(f"{operation} response too large")
-                return bytes(data)
+                return bytes(await _read_bounded_bytes(response, 1024 * 1024, ProtocolError(f"{operation} response too large")))
             data = await asyncio.wait_for(read_body(), timeout=20)
             return response.status_code, response.headers, data
 
