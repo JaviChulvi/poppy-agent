@@ -407,17 +407,13 @@ class SignedOutConversation:
         authorize_account: Callable[[str, str, dict[str, Any] | None], bool],
     ) -> None:
         """Attach host-verified account credentials; starts a new Session if declared extensions change."""
-        from .oauth import Tokens
+        from .oauth import _valid_session_tokens
         async with self._lock:
             if self._read_only and self._account_key is None:
                 raise ValueError("Checkpoint permits reads only")
             if self._direct_parent is not None and self._account_key is None:
                 raise ValueError("Direct conversation is bound to a signed-out parent")
-            if (not isinstance(tokens, Tokens) or tokens.issuer != self.issuer or tokens.client_id != self.client_id
-                    or not tokens.user_id or tokens.user_id != self.user_id or tokens.refresh_status != "ready"
-                    or not isinstance(tokens.access_token, str) or not tokens.access_token
-                    or not isinstance(tokens.token_type, str) or tokens.token_type.lower() not in ("bearer", "dpop")
-                    or (tokens.token_type.lower() == "dpop" and tokens.dpop_key is None)):
+            if not _valid_session_tokens(tokens, issuer=self.issuer, client_id=self.client_id, user_id=self.user_id):
                 raise ValueError("Credentials do not match this user and company")
             if (not isinstance(account_key, str) or not account_key or not callable(authorize_account)
                     or not isinstance(required_scopes, (set, frozenset, list, tuple))
@@ -703,7 +699,7 @@ class SignedOutConversation:
         return await self._request_once_inner(method, path, params=params, body=body, tokens=None)
 
     async def _request_once_inner(self, method, path, *, params, body, tokens):
-        from . import _assert_safe_url, _retry_delay
+        from . import _assert_safe_url, _read_identity_body, _retry_delay
         if method == "GET" and path.endswith("/events"):
             self._operation_delivered = False
         delay = self._retry_after - time.monotonic()
@@ -734,24 +730,14 @@ class SignedOutConversation:
                 if isinstance(exc, DiscoveryError) and exc.status_code == 429:
                     raise RetryLater(exc.retry_after if exc.retry_after is not None else math.inf) from None
                 raise ProtocolError("Account request was not authorized", status_code=400, code="account_preflight_failed") from None
-        from .session import _extract_auth_challenge, _sign_operator_request
+        from .session import _build_signed_headers, _extract_auth_challenge
         body_bytes = _json(body) if body is not None else b""
         target_url = str(httpx.URL(url, params=params))
 
         def request_headers(nonce=None):
-            result = {"Accept-Encoding": "identity", "Poppy-Version": self.version,
-                      "Poppy-Session": self.delegation.session(self.client_id, self.issuer, self.sid, self.user_id,
-                                                               method, url, tokens.access_token if tokens else None)}
-            if body is not None:
-                result["Content-Type"] = "application/json"
-            if self.extensions:
-                result["Poppy-Extensions"] = self.extensions
-            if tokens:
-                result["Authorization"] = tokens.token_type + " " + tokens.access_token
-                if tokens.token_type.lower() == "dpop":
-                    result["DPoP"] = tokens.dpop(method, url, nonce)
-            _sign_operator_request(self.operator_signer, method, target_url, result, body_bytes)
-            return result
+            return _build_signed_headers(self, method=method, url=url, issuer=self.issuer,
+                poppy_version=self.version, body_bytes=body_bytes, has_body=body is not None,
+                target_url=target_url, tokens=tokens, dpop_nonce=nonce, refresh_delegation=False)
 
         async def fetch(nonce=None):
             if (body and isinstance(body.get("message"), dict)
@@ -775,13 +761,9 @@ class SignedOutConversation:
                         self._retry_after = max(self._retry_after, time.monotonic() + delay)
                     if handoff:
                         raise RetryLater(delay)
-                if response.headers.get("content-encoding", "identity").lower().strip() != "identity":
-                    raise ProtocolError("Compressed conversation response is not supported", status_code=status if status >= 400 else None)
-                content = bytearray()
-                async for chunk in response.aiter_bytes():
-                    content.extend(chunk)
-                    if len(content) > 1024 * 1024:
-                        raise ProtocolError("Conversation response too large")
+                content = await _read_identity_body(response, 1024 * 1024,
+                    ProtocolError("Compressed conversation response is not supported", status_code=status if status >= 400 else None),
+                    ProtocolError("Conversation response too large"))
                 return status, content, dict(response.headers), None
         status, content, resp_headers, nonce = await asyncio.wait_for(fetch(), timeout=20)
         if nonce is not None:

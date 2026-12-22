@@ -594,9 +594,8 @@ class ReadOnlyAPI:
                     raise OpenAPIError('Unsupported Bearer alternative')
                 if not tokens.scopes <= tokens.grant_scopes:
                     raise OpenAPIError('Token exceeds its grant')
-            binding = (tokens.access_token, tokens.token_type, tokens.dpop_key, frozenset(tokens.scopes), frozenset(tokens.grant_scopes),
-                       tokens.issuer, tokens.client_id, tokens.user_id, tokens.resource, tokens.refresh_status,
-                       self.session.company.identifier, self.session.client_id, self.session.user_id, self.session.sid)
+            from .oauth import _token_binding
+            binding = _token_binding(tokens, self.session)
             if (tokens.issuer != self.session.company.identifier or tokens.client_id != self.session.client_id
                     or not tokens.user_id or tokens.user_id != self.session.user_id
                     or tokens.refresh_status != 'ready'):
@@ -668,9 +667,7 @@ class ReadOnlyAPI:
             if tokens.resource != resource:
                 raise OpenAPIError('Account token is for a different resource')
             def validate_binding():
-                if binding != (tokens.access_token, tokens.token_type, tokens.dpop_key, frozenset(tokens.scopes), frozenset(tokens.grant_scopes),
-                               tokens.issuer, tokens.client_id, tokens.user_id, tokens.resource, tokens.refresh_status,
-                               self.session.company.identifier, self.session.client_id, self.session.user_id, self.session.sid):
+                if binding != _token_binding(tokens, self.session):
                     raise OpenAPIError('Account token changed during authorization')
             async with tokens._refresh_lock:
                 validate_binding()

@@ -12,13 +12,15 @@ import secrets
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NoReturn
 from urllib.parse import unquote, urljoin, urlsplit
 
 import httpx
 from cryptography.hazmat.primitives.asymmetric import ec
 
-from . import FeedbackNotSent, FeedbackOutcomeUnknown, _AddressLookupFailed, _assert_safe_url, _authorize_url, _is_https_url, _rate_limited, _retry_delay, _safe_client, discover_async
+from . import (FeedbackNotSent, FeedbackOutcomeUnknown, _AddressLookupFailed, _assert_identity_encoding,
+               _assert_safe_url, _authorize_url, _is_https_url, _rate_limited, _read_bounded_bytes,
+               _read_identity_body, _retry_delay, _safe_client, discover_async)
 from .conversation import ProtocolError, RetryLater, _json
 
 if TYPE_CHECKING:
@@ -172,6 +174,46 @@ def _sign_operator_request(operator_signer, method, url, headers, body=b''):
         raise _OperatorSignatureError('Operator signature must cover poppy-session and authorization when present')
     for key, value in normalized.values():
         headers[key] = value
+
+
+def _check_rate_limit(origin: str, *, rate_limited: Callable[..., float | None] | None = None) -> None:
+    remaining = (rate_limited or _rate_limited)(origin)
+    if remaining is None or remaining > 0:
+        raise RetryLater(float('inf') if remaining is None else remaining)
+
+
+def _raise_rate_limit(origin: str, response: httpx.Response, *, default_delay: float | None = 60,
+                      rate_limited: Callable[..., float | None] | None = None) -> NoReturn:
+    delay = _retry_delay(response.headers.get('retry-after', ''))
+    limit = (float('inf') if default_delay is None else default_delay) if delay is None else delay
+    remaining = (rate_limited or _rate_limited)(origin, limit)
+    raise RetryLater(float('inf') if remaining is None else remaining)
+
+
+def _build_signed_headers(session_obj: Any, *, method: str, url: str, issuer: str | None, poppy_version: str,
+                          body_bytes: bytes = b'', has_body: bool = False, target_url: str | None = None,
+                          tokens: Any = None, dpop_nonce: str | None = None, extra_headers: Mapping[str, str] | None = None,
+                          refresh_delegation: bool = True) -> dict[str, str]:
+    if refresh_delegation and time.time() >= session_obj.delegation.expires - 30:
+        session_obj.delegation = session_obj.signer.delegate(session_obj.client_id)
+    headers: dict[str, str] = {
+        'Accept-Encoding': 'identity', 'Poppy-Version': poppy_version,
+        'Poppy-Session': session_obj.delegation.session(session_obj.client_id, issuer, session_obj.sid,
+                                                        session_obj.user_id, method, url,
+                                                        tokens.access_token if tokens else None),
+    }
+    if extensions := getattr(session_obj, 'extensions', None):
+        headers['Poppy-Extensions'] = extensions
+    if extra_headers:
+        headers.update(extra_headers)
+    if has_body:
+        headers['Content-Type'] = 'application/json'
+    if tokens:
+        headers['Authorization'] = tokens.token_type + ' ' + tokens.access_token
+        if tokens.token_type.lower() == 'dpop':
+            headers['DPoP'] = tokens.dpop(method, url, dpop_nonce)
+    _sign_operator_request(getattr(session_obj, 'operator_signer', None), method, target_url or url, headers, body_bytes)
+    return headers
 
 
 def _parse_poppy_extensions(header):
@@ -565,25 +607,15 @@ class SignedOutSession:
                             parts = urlsplit(url)
                             same_host = parts.hostname.lower().rstrip('.') == self.company_host
                             origin = f'{parts.scheme}://{parts.netloc}'
-                            remaining = _rate_limited(origin)
-                            if remaining is None or remaining > 0:
-                                raise RetryLater(float('inf') if remaining is None else remaining)
-                            headers = {'Accept-Encoding': 'identity'}
+                            _check_rate_limit(origin)
                             if same_host:
-                                if time.time() >= self.delegation.expires - 30:
-                                    self.delegation = self.signer.delegate(self.client_id)
-                                headers.update({'Poppy-Version': '1.0',
-                                                'Poppy-Session': self.delegation.session(self.client_id, self.company.identifier,
-                                                                                         self.sid, self.user_id, 'GET', url, None)})
-                                if self.extensions:
-                                    headers['Poppy-Extensions'] = self.extensions
-                                _sign_operator_request(self.operator_signer, 'GET', url, headers)
+                                headers = _build_signed_headers(self, method='GET', url=url, issuer=self.company.identifier, poppy_version='1.0')
+                            else:
+                                headers = {'Accept-Encoding': 'identity'}
                             async with _safe_client() as client:
                                 async with client.stream('GET', url, headers=headers, follow_redirects=False, timeout=20) as response:
                                     if response.status_code == 429:
-                                        delay = _retry_delay(response.headers.get('retry-after', ''))
-                                        remaining = _rate_limited(origin, 60 if delay is None else delay)
-                                        raise RetryLater(float('inf') if remaining is None else remaining)
+                                        _raise_rate_limit(origin, response)
                                     if response.is_redirect:
                                         location = response.headers.get('location')
                                         if not location or any(c in location for c in ('%', '\\', ';', '?', '#')):
@@ -593,13 +625,9 @@ class SignedOutSession:
                                             raise ValueError('Invalid page redirect')
                                         url = urljoin(url, location)
                                         continue
-                                    if response.headers.get('content-encoding', 'identity').lower().strip() != 'identity':
-                                        raise ProtocolError('Compressed page response is not supported')
-                                    content = bytearray()
-                                    async for chunk in response.aiter_bytes():
-                                        content.extend(chunk)
-                                        if len(content) > 262144:
-                                            raise ProtocolError('Page response is too large')
+                                    content = await _read_identity_body(response, 262144,
+                                        ProtocolError('Compressed page response is not supported'),
+                                        ProtocolError('Page response is too large'))
                                     if response.status_code != 200:
                                         try:
                                             error = json.loads(content).get('error')
@@ -680,36 +708,23 @@ class SignedOutSession:
             await _authorize_url(url, self.authorize_destination)
         parts = urlsplit(url)
         origin = f'{parts.scheme}://{parts.netloc}'
-        remaining = _rate_limited(origin)
-        if remaining is None or remaining > 0:
-            raise RetryLater(float('inf') if remaining is None else remaining)
+        _check_rate_limit(origin)
         if time.time() >= self.delegation.expires - 30:
             self.delegation = self.signer.delegate(self.client_id)
         if account_preflight is not None:
             await account_preflight()
         if validate_binding is not None:
             validate_binding()
-        headers = {'Accept-Encoding': 'identity', 'Poppy-Version': '0.4' if self.selected_version == '0.4' else '1.0',
-                   'Poppy-Session': self.delegation.session(self.client_id, self.company.identifier,
-                                                            self.sid, self.user_id, method, url,
-                                                            tokens.access_token if tokens else None)}
-        extensions = getattr(self, 'extensions', None)
-        if extensions:
-            headers['Poppy-Extensions'] = extensions
-        if mcp_headers:
-            headers.update(mcp_headers)
         request_payload = body if body is not None else mcp_body
         body_bytes = _json(request_payload) if request_payload is not None else b''
-        if request_payload is not None:
-            headers['Content-Type'] = 'application/json'
-        if tokens:
-            headers['Authorization'] = tokens.token_type + ' ' + tokens.access_token
-            if tokens.token_type.lower() == 'dpop':
-                headers['DPoP'] = tokens.dpop(method, url, dpop_nonce)
-        operator_signer = getattr(self, 'operator_signer', None)
-        _sign_operator_request(operator_signer, method, url, headers, body_bytes)
+        def make_headers(nonce=None):
+            return _build_signed_headers(self, method=method, url=url, issuer=self.company.identifier,
+                poppy_version='0.4' if self.selected_version == '0.4' else '1.0', body_bytes=body_bytes,
+                has_body=request_payload is not None, tokens=tokens, dpop_nonce=nonce,
+                extra_headers=mcp_headers, refresh_delegation=False)
+        headers = make_headers(dpop_nonce)
         response_started = False
-        async def fetch():
+        async def fetch(headers):
             nonlocal response_started
             if validate_binding is not None:
                 validate_binding()
@@ -726,12 +741,8 @@ class SignedOutSession:
                 if mcp_on_headers is not None and response.status_code == 200:
                     mcp_on_headers(response.headers)
                 if response.status_code == 429:
-                    delay = _retry_delay(response.headers.get('retry-after', ''))
-                    delay = 60 if delay is None else delay
-                    remaining = _rate_limited(origin, delay)
-                    raise RetryLater(float('inf') if remaining is None else remaining)
-                if response.headers.get('content-encoding', 'identity').lower().strip() != 'identity':
-                    raise ProtocolError('Compressed response is not supported', status_code=response.status_code)
+                    _raise_rate_limit(origin, response)
+                _assert_identity_encoding(response, ProtocolError('Compressed response is not supported', status_code=response.status_code))
                 is_sse = (mcp_body is not None and response.status_code == 200 and
                           response.headers.get('content-type', '').lower().split(';')[0].strip() == 'text/event-stream')
                 if is_sse:
@@ -743,11 +754,7 @@ class SignedOutSession:
                         if isinstance(message, dict) and message.get('id') == mcp_body.get('id') and ('result' in message or 'error' in message):
                             return SessionResponse(response.status_code, message, None if tokens else dict(response.headers))
                     raise ProtocolError('MCP stream ended without a response')
-                content = bytearray()
-                async for chunk in response.aiter_bytes():
-                    content.extend(chunk)
-                    if len(content) > 1024 * 1024:
-                        raise ProtocolError('Response too large')
+                content = await _read_bounded_bytes(response, 1024 * 1024, ProtocolError('Response too large'))
                 if 300 <= response.status_code < 400:
                     raise ProtocolError('Redirect refused', status_code=response.status_code)
                 if body is not None and response.status_code == 204 and method == 'POST':
@@ -775,7 +782,7 @@ class SignedOutSession:
                     raise ProtocolError('Invalid JSON response', status_code=response.status_code) from exc
                 return SessionResponse(response.status_code, data, None if tokens else dict(response.headers), error, required_scope, metadata_url)
         try:
-            result = await asyncio.wait_for(fetch(), timeout=20)
+            result = await asyncio.wait_for(fetch(headers), timeout=20)
             if isinstance(result, str):
                 if mcp_body is not None and mcp_body.get('method') == 'tools/call':
                     raise ProtocolError('DPoP nonce required; tool call was not retried', status_code=401, code='invalid_token')
@@ -783,11 +790,7 @@ class SignedOutSession:
                     await account_preflight()
                 if validate_binding is not None:
                     validate_binding()
-                headers['DPoP'] = tokens.dpop(method, url, result)
-                headers['Poppy-Session'] = self.delegation.session(self.client_id, self.company.identifier,
-                                                                  self.sid, self.user_id, method, url, tokens.access_token)
-                _sign_operator_request(operator_signer, method, url, headers, body_bytes)
-                result = await asyncio.wait_for(fetch(), timeout=20)
+                result = await asyncio.wait_for(fetch(make_headers(result)), timeout=20)
                 if isinstance(result, str):
                     raise ProtocolError('DPoP nonce rejected', status_code=401)
         except (httpx.HTTPError, asyncio.TimeoutError) as exc:
@@ -940,9 +943,7 @@ class SignedOutSession:
                     raise ValueError('Feedback destination is not authorized')
                 await _authorize_url(endpoint, self.authorize_destination)
             origin = f'{parts.scheme}://{parts.netloc}'
-            remaining = _rate_limited(origin)
-            if remaining is None or remaining > 0:
-                raise RetryLater(float('inf') if remaining is None else remaining)
+            _check_rate_limit(origin)
             if self._feedback_coverage is not snapshot or self.sid != snapshot[0] or self._coverage_sid != self.sid:
                 raise ProtocolError('Task coverage changed', code='coverage_required')
             if time.time() >= self.delegation.expires - 30:
@@ -962,12 +963,8 @@ class SignedOutSession:
                 raise FeedbackNotSent('Delegation expired during review; feedback was not sent')
             try:
                 body_bytes = _json({'task': task, 'description': description})
-                headers = {'Accept-Encoding': 'identity', 'Content-Type': 'application/json', 'Poppy-Version': '1.0',
-                           'Poppy-Session': self.delegation.session(self.client_id, self.company.identifier,
-                                                                    self.sid, self.user_id, 'POST', endpoint, None)}
-                if self.extensions:
-                    headers['Poppy-Extensions'] = self.extensions
-                _sign_operator_request(self.operator_signer, 'POST', endpoint, headers, body_bytes)
+                headers = _build_signed_headers(self, method='POST', url=endpoint, issuer=self.company.identifier,
+                    poppy_version='1.0', body_bytes=body_bytes, has_body=True, refresh_delegation=False)
             except Exception as exc:
                 raise FeedbackNotSent('Feedback could not be signed and was not sent') from exc
             self._feedback_reports[report_key] = 'unknown'
@@ -986,9 +983,7 @@ class SignedOutSession:
                                              follow_redirects=False, timeout=20) as response:
                         if response.status_code == 429:
                             self._feedback_reports.pop(report_key, None)
-                            delay = _retry_delay(response.headers.get('retry-after', ''))
-                            remaining = _rate_limited(origin, 60 if delay is None else delay)
-                            raise RetryLater(float('inf') if remaining is None else remaining)
+                            _raise_rate_limit(origin, response)
                         if response.status_code >= 500 or response.status_code == 408 or response.is_redirect:
                             raise FeedbackOutcomeUnknown('Feedback outcome is unknown; do not resend automatically')
                         if 200 <= response.status_code < 300 and response.status_code not in (200, 202):
@@ -1010,13 +1005,8 @@ class SignedOutSession:
                                     rejection = error
                             raise ProtocolError('Feedback request rejected', status_code=response.status_code, code='feedback_rejected')
                         self._feedback_reports[report_key] = 'sent'
-                        if response.headers.get('content-encoding', 'identity').lower().strip() != 'identity':
-                            raise FeedbackOutcomeUnknown('Feedback was accepted but its response could not be read')
-                        body = bytearray()
-                        async for chunk in response.aiter_bytes():
-                            if len(body) + len(chunk) > 32768:
-                                raise FeedbackOutcomeUnknown('Feedback was accepted but its response could not be read')
-                            body.extend(chunk)
+                        unreadable = FeedbackOutcomeUnknown('Feedback was accepted but its response could not be read')
+                        body = await _read_identity_body(response, 32768, unreadable, unreadable)
                         if response.status_code == 202:
                             if body:
                                 raise FeedbackOutcomeUnknown('Feedback was accepted but its response could not be read')
@@ -1086,15 +1076,11 @@ class SignedOutSession:
                             raise ValueError('Skill destination is not authorized')
                         await _authorize_url(url, self.authorize_destination)
                     origin = f'{parts.scheme}://{parts.netloc}'
-                    remaining = _rate_limited(origin)
-                    if remaining is None or remaining > 0:
-                        raise RetryLater(float('inf') if remaining is None else remaining)
+                    _check_rate_limit(origin)
                     client.cookies.clear()
                     async with client.stream('GET', url, headers={'Accept-Encoding': 'identity', 'Cache-Control': 'no-cache'}, follow_redirects=False) as response:
                         if response.status_code == 429:
-                            delay = _retry_delay(response.headers.get('retry-after', ''))
-                            remaining = _rate_limited(origin, 60 if delay is None else delay)
-                            raise RetryLater(float('inf') if remaining is None else remaining)
+                            _raise_rate_limit(origin, response)
                         if response.is_redirect:
                             location = response.headers.get('location')
                             if not location:
@@ -1103,14 +1089,9 @@ class SignedOutSession:
                             continue
                         if response.status_code != 200:
                             raise ProtocolError('Skill request failed', status_code=response.status_code)
-                        if response.headers.get('content-encoding', 'identity').lower().strip() != 'identity':
-                            raise ValueError('Compressed skill response is not supported')
-                        body = bytearray()
-                        async for chunk in response.aiter_bytes():
-                            body.extend(chunk)
-                            if len(body) > 16384:
-                                raise ValueError('Skill response is too large')
-                        return bytes(body)
+                        return bytes(await _read_identity_body(response, 16384,
+                            ValueError('Compressed skill response is not supported'),
+                            ValueError('Skill response is too large')))
                 raise ValueError('Too many skill redirects')
         content = await asyncio.wait_for(fetch(), timeout=30)
         if generation != self._skill_generation or snapshot is not self._skill_index or snapshot[0] != self.sid:

@@ -94,7 +94,7 @@ async def join_browser(
     if tokens is None and authorize_account is not None:
         raise ValueError('authorize_account requires tokens')
     if tokens is not None:
-        from .oauth import OAuthError, Tokens, _resource_for_server, _scopes
+        from .oauth import OAuthError, Tokens, _resource_for_server, _scopes, _token_binding, _valid_session_tokens
         if not isinstance(tokens, Tokens) or not callable(authorize_account):
             raise ValueError('Signed-in browser join requires valid tokens and host authorization')
     async with contextlib.AsyncExitStack() as stack:
@@ -133,12 +133,8 @@ async def join_browser(
                 raise ValueError('Signed-in browser join requires Poppy 1.x')
             if web.get('unscoped') is True and allow_unscoped is not True:
                 raise ValueError('Unscoped browser sign-in requires explicit allow_unscoped=True')
-            if (tokens.issuer != session.company.identifier or tokens.client_id != session.client_id
-                    or not tokens.user_id or tokens.user_id != session.user_id
-                    or tokens.refresh_status != 'ready'
-                    or not isinstance(tokens.access_token, str) or not tokens.access_token
-                    or not isinstance(tokens.token_type, str) or tokens.token_type.lower() not in ('bearer', 'dpop')
-                    or (tokens.token_type.lower() == 'dpop' and tokens.dpop_key is None)
+            if (not _valid_session_tokens(tokens, issuer=session.company.identifier,
+                                          client_id=session.client_id, user_id=session.user_id)
                     or not isinstance(tokens.scopes, (set, frozenset))
                     or not isinstance(tokens.grant_scopes, (set, frozenset))):
                 raise ValueError('Credentials or browser sign-in scope do not match this session')
@@ -149,10 +145,7 @@ async def join_browser(
             def _binding():
                 if not isinstance(tokens.scopes, (set, frozenset)) or not isinstance(tokens.grant_scopes, (set, frozenset)):
                     return None
-                return (tokens.access_token, tokens.token_type, tokens.dpop_key, frozenset(tokens.scopes),
-                        frozenset(tokens.grant_scopes), tokens.issuer, tokens.client_id, tokens.user_id,
-                        tokens.resource, tokens.refresh_status, session.company.identifier,
-                        session.client_id, session.user_id, session.sid)
+                return _token_binding(tokens, session)
             expected_binding = _binding()
             def validate_binding():
                 if _binding() != expected_binding:

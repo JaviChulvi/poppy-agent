@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import hashlib
 import json
 import os
@@ -20,15 +19,11 @@ import httpx
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, utils
 
-from . import DiscoveryError, _assert_safe_url, _parse_json_object, _safe_client
-from .conversation import Signer
+from . import DiscoveryError, _assert_identity_encoding, _assert_safe_url, _parse_json_object, _read_identity_body, _safe_client
+from .conversation import Signer, _b64
 
 _MAX_RESPONSE_BYTES = 1024 * 1024
 _POST_TIMEOUT = 15.0
-
-
-def _b64(data):
-    return base64.urlsafe_b64encode(data).rstrip(b'=').decode('ascii')
 
 
 def _jwk(key):
@@ -65,13 +60,7 @@ async def _post_public(url: str, body: dict[str, Any]) -> dict[str, Any]:
         async with client.stream('POST', url, json=body, headers={'Accept-Encoding': 'identity'}, follow_redirects=False, timeout=10) as response:
             if response.status_code != 200:
                 raise IdentityError('provider_error_' + str(response.status_code))
-            if response.headers.get('content-encoding', 'identity').lower().strip() != 'identity':
-                raise ValueError('compressed response')
-            raw = bytearray()
-            async for chunk in response.aiter_bytes():
-                raw.extend(chunk)
-                if len(raw) > _MAX_RESPONSE_BYTES:
-                    raise ValueError('response too large')
+            raw = await _read_identity_body(response, _MAX_RESPONSE_BYTES, ValueError('compressed response'), ValueError('response too large'))
             return _parse_json_object(raw)
 
 
@@ -201,8 +190,7 @@ class HostedIdentityClient:
             with self.http.stream('POST', url, json=body, headers={'Accept-Encoding': 'identity'}, follow_redirects=False) as response:
                 if response.status_code != 200:
                     raise IdentityError('provider_error_' + str(response.status_code))
-                if response.headers.get('content-encoding', 'identity').lower().strip() != 'identity':
-                    raise ValueError('compressed response')
+                _assert_identity_encoding(response, ValueError('compressed response'))
                 raw = bytearray()
                 for chunk in response.iter_bytes():
                     raw.extend(chunk)

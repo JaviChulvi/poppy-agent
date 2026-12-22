@@ -25,20 +25,14 @@ def _bound_tools(domain, endpoint):
 
 
 class MCPHost(APIHost):
-    async def _close_sessions(self):
-        entries = list(self.sessions.values())
-        self.sessions.clear()
-        for current, client in entries:
-            if hasattr(client, 'release_local'):
-                try:
-                    await client.release_local()
-                except Exception:
-                    pass
-            if hasattr(current, '__aexit__'):
-                try:
-                    await current.__aexit__(None, None, None)
-                except Exception:
-                    pass
+    async def _close_session_entry(self, entry):
+        _, client = entry
+        if hasattr(client, 'release_local'):
+            try:
+                await client.release_local()
+            except Exception:
+                pass
+        await super()._close_session_entry(entry)
 
     async def _call(self, action, *, domain=None, session=None, api_index=0, cursor=None, name=None, arguments=None, task=None):
         async with self.lock:

@@ -94,36 +94,50 @@ def test_total_timeout_stops_waiting_for_trickling_response(monkeypatch):
 
 def test_real_worker_is_terminated_on_trickle(monkeypatch):
     import threading
-    import time
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     import poppy_agent.search as search_module
+    entered = threading.Event()
+    trickled = threading.Event()
     closed = threading.Event()
+    done = threading.Event()
+    stop = threading.Event()
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
         def do_GET(self):
-            self.send_response(200)
-            self.end_headers()
+            entered.set()
+            writes = 0
             try:
-                while True:
+                self.send_response(200)
+                self.end_headers()
+                while not stop.is_set():
                     self.wfile.write(b" ")
                     self.wfile.flush()
-                    time.sleep(0.05)
-            except (BrokenPipeError, ConnectionResetError):
+                    writes += 1
+                    if writes >= 2:
+                        trickled.set()
+                    stop.wait(0.05)
+            except ConnectionError:
                 closed.set()
+            finally:
+                done.set()
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     server.daemon_threads = True
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    monkeypatch.setattr(search_module, "_TOTAL_TIMEOUT", 0.5)
+    monkeypatch.setattr(search_module, "_TOTAL_TIMEOUT", 2.0)
     try:
         with pytest.raises(SearchError, match="timed out"):
             search("coffee", base_url=f"http://127.0.0.1:{server.server_port}")
+        assert trickled.is_set()
         assert closed.wait(timeout=2)
     finally:
+        stop.set()
         server.shutdown()
         server.server_close()
         thread.join()
+        if entered.is_set():
+            done.wait(timeout=2)
 
 
 def test_search_keeps_openapi_operation_security_requirements():

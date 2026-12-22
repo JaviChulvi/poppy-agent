@@ -15,7 +15,8 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import httpx
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 
-from . import _assert_safe_url, _authorize_url, _fetch, _is_https_url, _rate_limited, _retry_delay, _safe_client
+from . import (_assert_safe_url, _authorize_url, _fetch, _is_https_url,
+               _rate_limited, _read_identity_body, _retry_delay, _safe_client)
 from .conversation import _b64, _jwt
 
 if TYPE_CHECKING:
@@ -115,6 +116,21 @@ class Tokens:
         return _proof(self.dpop_key, method, url, nonce, self.access_token)
 
 
+def _valid_session_tokens(tokens: Any, *, issuer: str | None, client_id: str, user_id: str | None) -> bool:
+    return (isinstance(tokens, Tokens) and tokens.issuer == issuer and tokens.client_id == client_id
+            and bool(tokens.user_id) and tokens.user_id == user_id and tokens.refresh_status == 'ready'
+            and isinstance(tokens.access_token, str) and bool(tokens.access_token)
+            and isinstance(tokens.token_type, str) and tokens.token_type.lower() in ('bearer', 'dpop')
+            and (tokens.token_type.lower() != 'dpop' or tokens.dpop_key is not None))
+
+
+def _token_binding(tokens: Tokens, session: Any, *extra: Any) -> tuple[Any, ...]:
+    return (tokens.access_token, tokens.token_type, tokens.dpop_key, frozenset(tokens.scopes),
+            frozenset(tokens.grant_scopes), tokens.issuer, tokens.client_id, tokens.user_id,
+            tokens.resource, tokens.refresh_status, session.company.identifier,
+            session.client_id, session.user_id, session.sid, *extra)
+
+
 def _proof(key, method, url, nonce=None, access_token=None):
     _url(url)
     p = urlsplit(str(httpx.URL(url)))
@@ -188,16 +204,9 @@ class _OAuthClient:
                         delay = _retry_delay(response.headers.get('retry-after', ''))
                         remaining = _rate_limited('oauth:' + self.company.identifier, delay) if delay is not None else None
                         raise OAuthError('retry_later', retry_after=remaining)
-                    if response.headers.get('content-encoding', 'identity').lower() != 'identity':
-                        raise OAuthError('invalid_response')
-                    async def read_body():
-                        raw = bytearray()
-                        async for chunk in response.aiter_bytes():
-                            raw.extend(chunk)
-                            if len(raw) > 65536:
-                                raise OAuthError('invalid_response')
-                        return raw
-                    raw = await asyncio.wait_for(read_body(), timeout=20)
+                    raw = await asyncio.wait_for(
+                        _read_identity_body(response, 65536, OAuthError('invalid_response'), OAuthError('invalid_response'), strip=False),
+                        timeout=20)
                     status, nonce = response.status_code, response.headers.get('DPoP-Nonce')
                 parsed = json.loads(raw) if raw else {}
             except (httpx.TimeoutException, asyncio.TimeoutError):

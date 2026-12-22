@@ -6,7 +6,6 @@ import concurrent.futures
 import base64
 import hashlib
 import json
-import math
 import posixpath
 import re
 import secrets
@@ -22,11 +21,12 @@ import httpx
 from jsonschema import Draft202012Validator, ValidationError
 from referencing import Registry, Resource
 
-from . import (_assert_safe_url, _authorize_url, _fetch, _is_https_url,
-               _rate_limited, _retry_delay, _safe_client, _ucp_profile)
+from . import (_assert_identity_encoding, _assert_safe_url, _authorize_url, _fetch,
+               _is_https_url, _rate_limited, _read_bounded_bytes, _safe_client, _ucp_profile)
 from ._ask_coverage import check_ask_coverage
 from .conversation import ProtocolError, RetryLater, Signer, _json
-from .session import SignedOutSession, _OperatorSignatureError, _iter_sse_payloads, _sign_operator_request
+from .session import (SignedOutSession, _OperatorSignatureError, _check_rate_limit,
+                      _iter_sse_payloads, _raise_rate_limit, _sign_operator_request)
 
 VERSION = "2026-08-25"
 CAPABILITY = "dev.ucp.shopping.catalog.search"
@@ -349,9 +349,7 @@ async def _mcp_call(client, *, url, poppy_version, delegation, client_id, compan
 
     async def call_once(message):
         nonlocal mcp_session
-        remaining = _rate_limited(origin)
-        if remaining is None or remaining > 0:
-            raise RetryLater(math.inf if remaining is None else remaining)
+        _check_rate_limit(origin, rate_limited=_rate_limited)
         body_bytes = _json(message)
         digest = base64.b64encode(hashlib.sha256(body_bytes).digest()).decode("ascii")
         headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
@@ -372,13 +370,10 @@ async def _mcp_call(client, *, url, poppy_version, delegation, client_id, compan
                     raise ProtocolError("Invalid MCP session ID")
                 mcp_session = session_id
             if response.status_code == 429:
-                delay = _retry_delay(response.headers.get("retry-after", ""))
-                remaining = _rate_limited(origin, math.inf if delay is None else delay)
-                raise RetryLater(math.inf if remaining is None else remaining)
+                _raise_rate_limit(origin, response, default_delay=None, rate_limited=_rate_limited)
             if response.status_code not in (200, 202, 400):
                 raise ProtocolError(f"{operation} request rejected", status_code=response.status_code)
-            if response.headers.get("content-encoding", "identity").lower() != "identity":
-                raise ProtocolError(f"Compressed {operation.lower()} response is not supported")
+            _assert_identity_encoding(response, ProtocolError(f"Compressed {operation.lower()} response is not supported"), strip=False)
             async def read_body():
                 event_stream = response.headers.get("content-type", "").split(";")[0].strip().lower() == "text/event-stream"
                 request_id = message.get("id")
@@ -388,12 +383,7 @@ async def _mcp_call(client, *, url, poppy_version, delegation, client_id, compan
                         if isinstance(parsed, dict) and parsed.get("id") == request_id:
                             return payload
                     raise ProtocolError("MCP response stream ended without a result")
-                data = bytearray()
-                async for chunk in response.aiter_bytes():
-                    data.extend(chunk)
-                    if len(data) > 1024 * 1024:
-                        raise ProtocolError(f"{operation} response too large")
-                return bytes(data)
+                return bytes(await _read_bounded_bytes(response, 1024 * 1024, ProtocolError(f"{operation} response too large")))
             data = await asyncio.wait_for(read_body(), timeout=20)
             return response.status_code, response.headers, data
 
@@ -428,9 +418,7 @@ async def _mcp_call(client, *, url, poppy_version, delegation, client_id, compan
     next_id = 0
 
     async def terminate_session(session_id, session_sid, *, best_effort=False):
-        remaining = _rate_limited(origin)
-        if remaining is None or remaining > 0:
-            raise RetryLater(math.inf if remaining is None else remaining)
+        _check_rate_limit(origin, rate_limited=_rate_limited)
         await _assert_safe_url(url)
         headers = {"Mcp-Session-Id": session_id, "MCP-Protocol-Version": protocol_version or _MCP_PROTOCOL_VERSION,
                    "Poppy-Version": poppy_version, "Poppy-Extensions": '"ucp";v="1"',
@@ -440,9 +428,7 @@ async def _mcp_call(client, *, url, poppy_version, delegation, client_id, compan
         try:
             async with client.stream("DELETE", url, headers=headers, follow_redirects=False, timeout=20) as response:
                 if response.status_code == 429:
-                    delay = _retry_delay(response.headers.get("retry-after", ""))
-                    remaining = _rate_limited(origin, math.inf if delay is None else delay)
-                    raise RetryLater(math.inf if remaining is None else remaining)
+                    _raise_rate_limit(origin, response, default_delay=None, rate_limited=_rate_limited)
                 if response.status_code not in (200, 204, 405):
                     raise ProtocolError("MCP session termination failed", status_code=response.status_code)
         except RetryLater:
