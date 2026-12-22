@@ -8,4 +8,4 @@ CI (`.github/workflows/ci.yml`) builds wheels/sdists, runs `twine check`, verifi
 2. **Stage to TestPyPI**: Dispatch **Publish Python packages** on `main` with `staged_run` blank. The workflow builds, checks, uploads the SDK, verifies its digests and a clean single-index install on `test.pypi.org`, then uploads and verifies Hermes.
 3. **Promote to PyPI**: Dispatch the same workflow on the same `main` commit with `staged_run=<run_id>` to promote the exact archived bytes verified against TestPyPI. PyPI filenames are immutable—yank defective releases instead of deleting.
 
-See [docs/release.md](docs/release.md) for the full runbook and local build checks.
+Never bump versions on regular PRs—bump only in explicit release PRs. See [docs/release.md](docs/release.md) for versioning and full checks.
