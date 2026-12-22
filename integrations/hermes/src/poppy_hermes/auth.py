@@ -764,7 +764,7 @@ def _prepare_continuation_grant(stored, data, authorization, required, conversat
             print('The existing grant lacks required scopes.')
             _show_sign_in_guidance(conversation.company, domain, required, replace=True)
         return None
-    return token, selected_grant, fresh
+    return selected_grant, fresh
 
 
 def _finalize_continuation_page(page, conversation, receipt, data, authorization, send_follow_up):
@@ -898,7 +898,7 @@ async def _continue_locked(root, path, domain, reference, complete, lock_fd, sen
             prepared = _prepare_continuation_grant(_read(path), data, authorization, required, conversation, domain, client_id, reference, root, path)
             if prepared is None:
                 return
-            token, selected_grant, fresh = prepared
+            selected_grant, fresh = prepared
             message_id = draft = payload = None
             if send_follow_up:
                 from urllib.parse import urlencode

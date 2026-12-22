@@ -106,10 +106,10 @@ def test_real_worker_is_terminated_on_trickle(monkeypatch):
             pass
         def do_GET(self):
             entered.set()
-            self.send_response(200)
-            self.end_headers()
             writes = 0
             try:
+                self.send_response(200)
+                self.end_headers()
                 while not stop.is_set():
                     self.wfile.write(b" ")
                     self.wfile.flush()

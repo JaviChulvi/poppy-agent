@@ -594,10 +594,11 @@ class ReadOnlyAPI:
                     raise OpenAPIError('Unsupported Bearer alternative')
                 if not tokens.scopes <= tokens.grant_scopes:
                     raise OpenAPIError('Token exceeds its grant')
-            from .oauth import _token_binding, _valid_session_tokens
+            from .oauth import _token_binding
             binding = _token_binding(tokens, self.session)
-            if not _valid_session_tokens(tokens, issuer=self.session.company.identifier,
-                                         client_id=self.session.client_id, user_id=self.session.user_id):
+            if (tokens.issuer != self.session.company.identifier or tokens.client_id != self.session.client_id
+                    or not tokens.user_id or tokens.user_id != self.session.user_id
+                    or tokens.refresh_status != 'ready'):
                 raise OpenAPIError('Account is not valid for this session')
         server = self._server(entry, spec)
         values = {} if parameters is None else parameters
