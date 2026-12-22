@@ -599,6 +599,228 @@ class Host(_LoopHost):
             if session not in self.sessions and self.session_locks.get(session) is lock:
                 del self.session_locks[session]
 
+    async def _sync_direct_state(self, conversation, action, handle, session):
+        direct_ref = getattr(conversation, 'direct_reference', None)
+        if not direct_ref:
+            return None
+        try:
+            from .continuation import get_direct
+            direct = await asyncio.to_thread(get_direct, conversation.domain, direct_ref)
+        except Exception:
+            try:
+                from .continuation import cancel_expired_direct
+                direct = await asyncio.to_thread(cancel_expired_direct, conversation.domain, direct_ref)
+            except Exception:
+                direct = None
+        if (not isinstance(direct, dict) or direct.get('kind') != 'direct'
+                or direct.get('parent_checkpoint') != getattr(conversation, 'direct_parent_checkpoint', None)):
+            if action == 'discard':
+                del self.sessions[session]
+                await conversation.__aexit__(None, None, None)
+                return {'success': True, 'message': 'Local parent handle abandoned without closing the company conversation. The direct conversation outcome remains unknown.'}
+            if action != 'read':
+                return {'success': False, 'error': 'direct_status_unavailable', 'session': handle,
+                        'message': 'The direct conversation status is unavailable; the parent remains protected.'}
+            direct = {}
+        status = direct.get('status')
+        finished = ((status in ('closed_confirmed', 'draining') and isinstance(direct.get('child_id'), str) and direct['child_id'])
+                    or (status == 'not_created' and direct.get('child_id') is None)
+                    or (status == 'declined_not_created' and direct.get('child_id') is None
+                        and (direct.get('invitation') is None or direct.get('parent_notification') == 'sent')))
+        if finished:
+            if status in ('closed_confirmed', 'draining') and getattr(conversation, 'observed_direct_child', None) == direct.get('child_id'):
+                conversation.observed_direct_child = None
+            conversation.direct_reference = None
+            conversation.direct_parent_checkpoint = None
+            if status != 'not_created' or direct.get('rejection'):
+                conversation.direct_invitation = None
+            conversation.direct_sync_required = True
+            conversation.direct_settlement = {'status': status, 'parent_notification': direct.get('parent_notification')}
+            if status == 'not_created':
+                conversation.direct_settlement['message'] = ('No child was created; notification to the company is not confirmed. '
+                                                            'Ask the user whether they still want to join before preparing another reference.')
+            if status == 'draining':
+                conversation.direct_settlement['message'] = 'The child is closed; its private terminal may still have unread company messages.'
+            try:
+                from .continuation import retire_direct
+                await asyncio.to_thread(retire_direct, conversation.domain, direct_ref, direct['parent_checkpoint'])
+            except Exception:
+                pass
+            return None
+        if action == 'talk_directly':
+            return {'success': True, 'session': handle, 'reference': direct_ref,
+                    'command': 'poppy-hermes-auth direct-conversation ' + shlex.quote(conversation.domain) + ' --reference ' + direct_ref,
+                    'message': 'A direct conversation is pending, open, or has an unresolved outcome. Use the same private reference; no new child was started by this action.'}
+        if action != 'read':
+            return {'success': False, 'error': 'direct_conversation_pending', 'session': handle,
+                    'message': 'The parent remains protected while the direct conversation is pending or open.'}
+        return None
+
+    async def _resolve_execute(self, conversation, handle, origin):
+        pending = getattr(conversation, "pending_coverage", None)
+        if pending is None:
+            return {"success": False, "error": "no_pending_coverage"}, None
+        action, text, reviewed_sid, reviewed_coverage, retry, reviewed_handoff, reviewed_message = pending
+        def stale():
+            return (conversation.pending_coverage is not pending or conversation.sid != reviewed_sid
+                    or conversation.coverage != reviewed_coverage
+                    or getattr(conversation, "uncertain_handoff", None) != reviewed_handoff
+                    or (reviewed_message is not None and conversation.uncertain_message_id != reviewed_message))
+        if stale():
+            conversation.pending_coverage = None
+            return {"success": False, "error": "coverage_review_stale", "session": handle}, None
+        task = conversation.uncertain_text if action == "retry_message" else (text if text is not None else getattr(conversation, "coverage_task", None))
+        if not callable(self.authorize_coverage):
+            review = getattr(conversation, 'local_coverage_review', None)
+            approved = (os.environ.get('POPPY_LOCAL_COVERAGE_REVIEW') == '1' and identity_configured()
+                        and isinstance(review, dict) and origin is not None and review.get('origin') == origin
+                        and review.get('pending') is pending and review.get('details') == _review_details(conversation, pending)
+                        and review.get('armed') is True and time.monotonic() < review.get('expires', 0))
+            if not approved:
+                return {"success": False, "error": "coverage_authorization_unavailable", "session": handle,
+                        "message": "A matching local review must be confirmed with /poppy-review SESSION before execute."}, None
+            conversation.local_coverage_review = None
+            conversation.local_review_consumed = True
+        else:
+            try:
+                approved = await asyncio.to_thread(self.authorize_coverage, task, copy.deepcopy(reviewed_coverage))
+            except Exception:
+                approved = False
+        if approved is not True:
+            return {"success": False, "error": "coverage_not_authorized", "session": handle}, None
+        if stale():
+            conversation.pending_coverage = None
+            return {"success": False, "error": "coverage_review_stale", "session": handle}, None
+        conversation.approve_task_coverage(lambda _: approved, task=task)
+        conversation.pending_coverage = None
+        return None, ("send" if action == "start" else action, text, retry)
+
+    async def _process_reply(self, conversation, action, handle, reply, previous_cursor):
+        payload = {"success": True, "session": handle,
+                   "needs_read": not hasattr(reply, "events") or bool(getattr(reply, "working", False)) or bool(getattr(reply, "has_more", False)),
+                   "reply": reply.model_dump(mode="json", exclude_none=True)}
+        if action == 'read' and getattr(conversation, 'direct_sync_required', False):
+            payload['direct_settlement'] = conversation.direct_settlement
+        if len(json.dumps(payload, ensure_ascii=True)) > 16000:
+            conversation.cursor = previous_cursor
+            if hasattr(conversation, "discard_pending_events"):
+                conversation.discard_pending_events()
+            conversation.output_pending = True
+            return {"success": False, "error": "response_too_large", "session": handle}
+        conversation.output_pending = False
+        conversation.needs_read = payload["needs_read"]
+        events = payload["reply"].get("events", [])
+        authorizations = [event for event in events if isinstance(event, dict) and event.get("type") == "authorization"]
+        if hasattr(conversation, "acknowledge_events") and hasattr(reply, "events"):
+            conversation.acknowledge_events()
+        closed = payload['reply'].get('closed')
+        has_more = payload['reply'].get('has_more')
+        working = payload['reply'].get('working')
+        conversation.parent_closed = closed if isinstance(closed, bool) else None
+        conversation.parent_has_more = has_more if isinstance(has_more, bool) else True
+        conversation.parent_working = working if isinstance(working, bool) else True
+        if action in ('send', 'retry_message'):
+            conversation.direct_invitation = None
+        if action == 'read' and getattr(conversation, 'direct_sync_required', False) and has_more is False and working is False:
+            conversation.direct_sync_required = False
+        for event in events:
+            if not isinstance(event, dict):
+                continue
+            if event.get('type') == 'user_requested' and isinstance(event.get('id'), str) and isinstance(event.get('reason'), str):
+                conversation.direct_invitation = {'id': event['id'], 'reason': event['reason']}
+                notice = ('The company invited the user to join. Ask whether the user wants to talk directly; '
+                          'only on explicit request use talk_directly.' if os.environ.get('POPPY_TRUSTED_OPERATOR_TERMINAL') == '1'
+                          else 'The company invited the user to join, but a trusted private operator terminal is not configured.')
+                _fit_optional(payload, 'direct_invitation_notice', notice)
+            elif event.get('type') == 'direct_opened' and isinstance(event.get('conversation_id'), str):
+                conversation.observed_direct_child = event['conversation_id']
+            elif event.get('type') == 'direct_closed' and isinstance(event.get('conversation_id'), str):
+                child = event['conversation_id']
+                conversation.direct_invitation = None
+                if getattr(conversation, 'observed_direct_child', None) == child:
+                    conversation.observed_direct_child = None
+                reference = getattr(conversation, 'direct_reference', None)
+                if reference:
+                    try:
+                        from .continuation import confirm_direct_closed
+                        await asyncio.to_thread(confirm_direct_closed, conversation.domain, reference, child)
+                    except Exception:
+                        pass
+        self._update_pending_authorization(conversation, action, events, authorizations, payload)
+        if callable(getattr(conversation, 'pending_operation', None)) and conversation.pending_operation() is not None:
+            _fit_optional(payload, 'operation_notice', 'A company operation is awaiting user review. Use operation_preview with this session; only the user can approve in the local command.')
+        return payload
+
+    def _update_pending_authorization(self, conversation, action, events, authorizations, payload):
+        if not authorizations and getattr(conversation, "pending_authorization", None):
+            anchor = getattr(conversation, "pending_authorization_anchor", None)
+            if (action in ("send", "retry_message") or anchor != (conversation.conversation_id, conversation.cursor) or events
+                    or payload["reply"].get("closed") is True):
+                conversation.pending_authorization = None
+                conversation.pending_authorization_anchor = None
+        if authorizations and payload["reply"].get("closed") is True:
+            conversation.pending_authorization = None
+            conversation.pending_authorization_anchor = None
+        elif authorizations:
+            conversation.pending_authorization_anchor = (conversation.conversation_id, conversation.cursor)
+            conversation.pending_authorization = {"unresolved": True, "task": getattr(conversation, "coverage_task", None)}
+            payload["message"] = "The company requested account access after accepting the message. Do not resend it. Multiple or invalid authorization needs could not be prepared for private continuation; tell the user this need remains unresolved."
+            event = authorizations[0] if len(authorizations) == 1 else None
+            scope = event.get("scope") if event else None
+            error = event.get("error") if event else None
+            event_id = event.get("id") if event else None
+            task = getattr(conversation, "coverage_task", None)
+            if (isinstance(scope, str) and 0 < len(scope) <= 512 and all(re.fullmatch(r'[\x21\x23-\x5b\x5d-\x7e]+', part) for part in scope.split(' '))
+                    and isinstance(error, str) and 0 < len(error) <= 128 and isinstance(event_id, str) and event_id
+                    and isinstance(task, str) and task):
+                from . import _normalize_scope_hints
+                auth = conversation.company.document.get("auth", {})
+                descriptions = auth.get("scopes", {}) if isinstance(auth, dict) else {}
+                hints = auth.get("scope_hints", {}) if isinstance(auth, dict) else {}
+                descriptions = descriptions if isinstance(descriptions, dict) else {}
+                hints = hints if isinstance(hints, dict) else {}
+                selected_hints = {part: hints[part] for part in scope.split(' ') if part in hints}
+                normalized_hints, _ = _normalize_scope_hints(selected_hints, limit=len(selected_hints) or 1, max_scope_length=None)
+                conversation.pending_authorization = {"scope": scope, "error": error, "event_id": event_id, "task": task,
+                    "scope_descriptions": {part: descriptions[part] for part in scope.split(' ') if isinstance(descriptions.get(part), str)},
+                    "scope_hints": normalized_hints or {},
+                    "company_name": conversation.company.organization.get("name", conversation.domain)}
+                payload["message"] = "The company requested account authorization after accepting the message. Do not resend it or poll while waiting for sign-in. Keep the conversation open and offer private continuation if the user wants it; the user can also decline and continue signed out."
+                if error not in ("invalid_token", "insufficient_scope"):
+                    payload["message"] += " The company supplied an unrecognized authorization error; reauthorization for its listed scope is needed."
+
+    def _coverage_required_payload(self, conversation, action, handle, text, retry, origin):
+        conversation.pending_coverage = None
+        task = conversation.uncertain_text if action == "retry_message" else (text if text is not None else getattr(conversation, "coverage_task", None))
+        payload = {"success": False, "error": "coverage_review_required", "session": handle,
+                   "task_coverage": conversation.coverage, "task": task,
+                   "message": "Review the exclusions and conditions for the user's task. Execution additionally requires authorization by the host; report any applicable exclusion and alternative."}
+        if isinstance(conversation.coverage, dict) and isinstance(conversation.coverage.get("skill_index"), dict):
+            _fit_optional(payload, "skill_guidance", "Use poppy_api prepare_skills, then read_skill with a name from its new session's skill index; coverage can differ between sessions.")
+        if len(json.dumps(payload, ensure_ascii=True)) > 16000:
+            return {"success": False, "error": "coverage_too_large", "session": handle}
+        conversation.pending_coverage = (action, text, conversation.sid, copy.deepcopy(conversation.coverage), retry,
+                                         getattr(conversation, "uncertain_handoff", None),
+                                         conversation.uncertain_message_id if action == "retry_message" else None)
+        conversation.local_coverage_review = None
+        if (os.environ.get('POPPY_LOCAL_COVERAGE_REVIEW') == '1' and origin is not None
+                and getattr(conversation, 'local_origin', None) == origin
+                and action in ('start', 'send', 'retry_message') and not retry
+                and getattr(conversation, 'uncertain_handoff', None) is None
+                and (action == 'retry_message' or not getattr(conversation, 'uncertain_message_id', None))):
+            conversation.local_coverage_review = {'origin': origin, 'pending': conversation.pending_coverage,
+                'details': _review_details(conversation, conversation.pending_coverage)}
+            if conversation.local_coverage_review['details'] is None:
+                conversation.local_coverage_review = None
+                return payload
+            payload['message'] = ('A local operator can review this held action with /poppy-review ' + handle
+                                  + '. Wait for confirmation and the user\'s request before execute; if an exclusion applies, stop and use its alternative.')
+            if len(json.dumps(payload, ensure_ascii=True)) > 16000:
+                conversation.local_coverage_review = None
+                conversation.pending_coverage = None
+                return {'success': False, 'error': 'coverage_too_large', 'session': handle}
+        return payload
+
     async def _call_locked(self, action, *, domain=None, text=None, session=None, retry=False, origin=None, enable_operations=False):
         if not identity_configured():
             return identity_error()
@@ -650,59 +872,9 @@ class Host(_LoopHost):
                 if action == 'talk_directly' and os.environ.get('POPPY_TRUSTED_OPERATOR_TERMINAL') != '1':
                     return {'success': False, 'error': 'direct_terminal_not_configured', 'session': handle,
                             'message': 'Direct conversation requires an operator-configured trusted private terminal.'}
-                direct_ref = getattr(conversation, 'direct_reference', None)
-                if direct_ref:
-                    try:
-                        from .continuation import get_direct
-                        direct = await asyncio.to_thread(get_direct, conversation.domain, direct_ref)
-                    except Exception:
-                        try:
-                            from .continuation import cancel_expired_direct
-                            direct = await asyncio.to_thread(cancel_expired_direct, conversation.domain, direct_ref)
-                        except Exception:
-                            direct = None
-                    if (not isinstance(direct, dict) or direct.get('kind') != 'direct'
-                            or direct.get('parent_checkpoint') != getattr(conversation, 'direct_parent_checkpoint', None)):
-                        if action == 'discard':
-                            del self.sessions[session]
-                            await conversation.__aexit__(None, None, None)
-                            return {'success': True, 'message': 'Local parent handle abandoned without closing the company conversation. The direct conversation outcome remains unknown.'}
-                        if action != 'read':
-                            return {'success': False, 'error': 'direct_status_unavailable', 'session': handle,
-                                    'message': 'The direct conversation status is unavailable; the parent remains protected.'}
-                        direct = {}
-                    status = direct.get('status')
-                    finished = ((status in ('closed_confirmed', 'draining') and isinstance(direct.get('child_id'), str) and direct['child_id'])
-                                or (status == 'not_created' and direct.get('child_id') is None)
-                                or (status == 'declined_not_created' and direct.get('child_id') is None
-                                    and (direct.get('invitation') is None or direct.get('parent_notification') == 'sent')))
-                    if finished:
-                        if status in ('closed_confirmed', 'draining') and getattr(conversation, 'observed_direct_child', None) == direct.get('child_id'):
-                            conversation.observed_direct_child = None
-                        conversation.direct_reference = None
-                        conversation.direct_parent_checkpoint = None
-                        if status != 'not_created' or direct.get('rejection'):
-                            conversation.direct_invitation = None
-                        conversation.direct_sync_required = True
-                        conversation.direct_settlement = {'status': status,
-                                                          'parent_notification': direct.get('parent_notification')}
-                        if status == 'not_created':
-                            conversation.direct_settlement['message'] = ('No child was created; notification to the company is not confirmed. '
-                                                                        'Ask the user whether they still want to join before preparing another reference.')
-                        if status == 'draining':
-                            conversation.direct_settlement['message'] = 'The child is closed; its private terminal may still have unread company messages.'
-                        try:
-                            from .continuation import retire_direct
-                            await asyncio.to_thread(retire_direct, conversation.domain, direct_ref, direct['parent_checkpoint'])
-                        except Exception:
-                            pass
-                    elif action == 'talk_directly':
-                        return {'success': True, 'session': handle, 'reference': direct_ref,
-                                'command': 'poppy-hermes-auth direct-conversation ' + shlex.quote(conversation.domain) + ' --reference ' + direct_ref,
-                                'message': 'A direct conversation is pending, open, or has an unresolved outcome. Use the same private reference; no new child was started by this action.'}
-                    elif action != 'read':
-                        return {'success': False, 'error': 'direct_conversation_pending', 'session': handle,
-                                'message': 'The parent remains protected while the direct conversation is pending or open.'}
+                direct_response = await self._sync_direct_state(conversation, action, handle, session)
+                if direct_response is not None:
+                    return direct_response
                 if getattr(conversation, 'direct_sync_required', False) and action != 'read':
                     return {'success': False, 'error': 'direct_parent_refresh_required', 'session': handle,
                             'message': 'Read the parent conversation before continuing after the direct conversation.'}
@@ -739,45 +911,11 @@ class Host(_LoopHost):
                             'command': 'poppy-hermes-auth direct-conversation ' + shlex.quote(conversation.domain) + ' --reference ' + reference,
                             'message': 'The operator can start the direct conversation privately. The parent remains open and protected; no child has been started yet.'}
                 if action == "execute":
-                    pending = getattr(conversation, "pending_coverage", None)
-                    if pending is None:
-                        return {"success": False, "error": "no_pending_coverage"}
-                    action, text, reviewed_sid, reviewed_coverage, retry, reviewed_handoff, reviewed_message = pending
-                    if (conversation.pending_coverage is not pending or conversation.sid != reviewed_sid or conversation.coverage != reviewed_coverage
-                            or getattr(conversation, "uncertain_handoff", None) != reviewed_handoff
-                            or (reviewed_message is not None and conversation.uncertain_message_id != reviewed_message)):
-                        conversation.pending_coverage = None
-                        return {"success": False, "error": "coverage_review_stale", "session": handle}
-                    task = conversation.uncertain_text if action == "retry_message" else (text if text is not None else getattr(conversation, "coverage_task", None))
-                    if not callable(self.authorize_coverage):
-                        review = getattr(conversation, 'local_coverage_review', None)
-                        approved = (os.environ.get('POPPY_LOCAL_COVERAGE_REVIEW') == '1' and identity_configured()
-                                    and isinstance(review, dict) and origin is not None and review.get('origin') == origin
-                                    and review.get('pending') is pending and review.get('details') == _review_details(conversation, pending)
-                                    and review.get('armed') is True
-                                    and time.monotonic() < review.get('expires', 0))
-                        if not approved:
-                            return {"success": False, "error": "coverage_authorization_unavailable", "session": handle,
-                                    "message": "A matching local review must be confirmed with /poppy-review SESSION before execute."}
-                        conversation.local_coverage_review = None
-                        conversation.local_review_consumed = True
-                    else:
-                        try:
-                            approved = await asyncio.to_thread(self.authorize_coverage, task, copy.deepcopy(reviewed_coverage))
-                        except Exception:
-                            approved = False
-                    if approved is not True:
-                        return {"success": False, "error": "coverage_not_authorized", "session": handle}
-                    if (conversation.pending_coverage is not pending or conversation.sid != reviewed_sid or conversation.coverage != reviewed_coverage
-                            or getattr(conversation, "uncertain_handoff", None) != reviewed_handoff
-                            or (reviewed_message is not None and conversation.uncertain_message_id != reviewed_message)):
-                        conversation.pending_coverage = None
-                        return {"success": False, "error": "coverage_review_stale", "session": handle}
-                    conversation.approve_task_coverage(lambda _: approved, task=task)
-                    conversation.pending_coverage = None
+                    err, resolved = await self._resolve_execute(conversation, handle, origin)
+                    if err is not None:
+                        return err
+                    action, text, retry = resolved
                     uncertain = getattr(conversation, "uncertain_handoff", None)
-                    if action == "start":
-                        action = "send"
                 if uncertain and action not in ("read", "handoff", "cancel_handoff", "discard"):
                     raise HandoffOutcomeUnknown(*uncertain)
                 if action == "continue_privately":
@@ -868,95 +1006,7 @@ class Host(_LoopHost):
             if action in ("start", "send", "retry_message"):
                 conversation.coverage_task = retry_task if action == "retry_message" else text
             reply_received = True
-            payload = {"success": True, "session": handle,
-                       "needs_read": not hasattr(reply, "events") or bool(getattr(reply, "working", False)) or bool(getattr(reply, "has_more", False)),
-                       "reply": reply.model_dump(mode="json", exclude_none=True)}
-            if action == 'read' and getattr(conversation, 'direct_sync_required', False):
-                payload['direct_settlement'] = conversation.direct_settlement
-            if len(json.dumps(payload, ensure_ascii=True)) > 16000:
-                conversation.cursor = previous_cursor
-                if hasattr(conversation, "discard_pending_events"):
-                    conversation.discard_pending_events()
-                conversation.output_pending = True
-                return {"success": False, "error": "response_too_large", "session": handle}
-            conversation.output_pending = False
-            conversation.needs_read = payload["needs_read"]
-            events = payload["reply"].get("events", [])
-            authorizations = [event for event in events if isinstance(event, dict) and event.get("type") == "authorization"]
-            if hasattr(conversation, "acknowledge_events") and hasattr(reply, "events"):
-                conversation.acknowledge_events()
-            closed = payload['reply'].get('closed')
-            has_more = payload['reply'].get('has_more')
-            working = payload['reply'].get('working')
-            conversation.parent_closed = closed if isinstance(closed, bool) else None
-            conversation.parent_has_more = has_more if isinstance(has_more, bool) else True
-            conversation.parent_working = working if isinstance(working, bool) else True
-            if action in ('send', 'retry_message'):
-                conversation.direct_invitation = None
-            if action == 'read' and getattr(conversation, 'direct_sync_required', False) and has_more is False and working is False:
-                conversation.direct_sync_required = False
-            for event in events:
-                if not isinstance(event, dict):
-                    continue
-                if event.get('type') == 'user_requested' and isinstance(event.get('id'), str) and isinstance(event.get('reason'), str):
-                    conversation.direct_invitation = {'id': event['id'], 'reason': event['reason']}
-                    notice = ('The company invited the user to join. Ask whether the user wants to talk directly; '
-                              'only on explicit request use talk_directly.' if os.environ.get('POPPY_TRUSTED_OPERATOR_TERMINAL') == '1'
-                              else 'The company invited the user to join, but a trusted private operator terminal is not configured.')
-                    _fit_optional(payload, 'direct_invitation_notice', notice)
-                elif event.get('type') == 'direct_opened' and isinstance(event.get('conversation_id'), str):
-                    conversation.observed_direct_child = event['conversation_id']
-                elif event.get('type') == 'direct_closed' and isinstance(event.get('conversation_id'), str):
-                    child = event['conversation_id']
-                    conversation.direct_invitation = None
-                    if getattr(conversation, 'observed_direct_child', None) == child:
-                        conversation.observed_direct_child = None
-                    reference = getattr(conversation, 'direct_reference', None)
-                    if reference:
-                        try:
-                            from .continuation import confirm_direct_closed
-                            await asyncio.to_thread(confirm_direct_closed, conversation.domain, reference, child)
-                        except Exception:
-                            pass
-            if not authorizations and getattr(conversation, "pending_authorization", None):
-                anchor = getattr(conversation, "pending_authorization_anchor", None)
-                if (action in ("send", "retry_message") or anchor != (conversation.conversation_id, conversation.cursor) or events
-                        or payload["reply"].get("closed") is True):
-                    conversation.pending_authorization = None
-                    conversation.pending_authorization_anchor = None
-            if authorizations and payload["reply"].get("closed") is True:
-                conversation.pending_authorization = None
-                conversation.pending_authorization_anchor = None
-            elif authorizations:
-                conversation.pending_authorization_anchor = (conversation.conversation_id, conversation.cursor)
-                conversation.pending_authorization = {"unresolved": True, "task": getattr(conversation, "coverage_task", None)}
-                payload["message"] = "The company requested account access after accepting the message. Do not resend it. Multiple or invalid authorization needs could not be prepared for private continuation; tell the user this need remains unresolved."
-                event = authorizations[0] if len(authorizations) == 1 else None
-                scope = event.get("scope") if event else None
-                error = event.get("error") if event else None
-                event_id = event.get("id") if event else None
-                task = getattr(conversation, "coverage_task", None)
-                if (isinstance(scope, str) and 0 < len(scope) <= 512 and all(re.fullmatch(r'[\x21\x23-\x5b\x5d-\x7e]+', part) for part in scope.split(' '))
-                        and isinstance(error, str) and 0 < len(error) <= 128 and isinstance(event_id, str) and event_id
-                        and isinstance(task, str) and task):
-                    from . import _normalize_scope_hints
-                    auth = conversation.company.document.get("auth", {})
-                    descriptions = auth.get("scopes", {}) if isinstance(auth, dict) else {}
-                    hints = auth.get("scope_hints", {}) if isinstance(auth, dict) else {}
-                    descriptions = descriptions if isinstance(descriptions, dict) else {}
-                    hints = hints if isinstance(hints, dict) else {}
-                    selected_hints = {part: hints[part] for part in scope.split(' ') if part in hints}
-                    normalized_hints, _ = _normalize_scope_hints(selected_hints, limit=len(selected_hints) or 1, max_scope_length=None)
-                    conversation.pending_authorization = {"scope": scope, "error": error, "event_id": event_id, "task": task,
-                        "scope_descriptions": {part: descriptions[part] for part in scope.split(' ') if isinstance(descriptions.get(part), str)},
-                        "scope_hints": normalized_hints or {},
-                        "company_name": conversation.company.organization.get("name", conversation.domain)}
-                    payload["message"] = "The company requested account authorization after accepting the message. Do not resend it or poll while waiting for sign-in. Keep the conversation open and offer private continuation if the user wants it; the user can also decline and continue signed out."
-                    if error not in ("invalid_token", "insufficient_scope"):
-                        payload["message"] += " The company supplied an unrecognized authorization error; reauthorization for its listed scope is needed."
-            if callable(getattr(conversation, 'pending_operation', None)) and conversation.pending_operation() is not None:
-                _fit_optional(payload, 'operation_notice', 'A company operation is awaiting user review. Use operation_preview with this session; only the user can approve in the local command.')
-            return payload
+            return await self._process_reply(conversation, action, handle, reply, previous_cursor)
         except UnsupportedConversation:
             return {"success": False, "error": "unsupported_conversation",
                     "message": "The company does not advertise a signed-out Poppy 1.x conversation supported by this tool. UCP Ask and MCP are not supported by this tool."}
@@ -974,37 +1024,7 @@ class Host(_LoopHost):
             return {"success": False, "error": "retry_later", "retry_after": exc.retry_after, "session": handle}
         except ProtocolError as exc:
             if exc.code == "coverage_required" and conversation is not None:
-                conversation.pending_coverage = None
-                task = conversation.uncertain_text if action == "retry_message" else (text if text is not None else getattr(conversation, "coverage_task", None))
-                payload = {"success": False, "error": "coverage_review_required", "session": handle,
-                           "task_coverage": conversation.coverage, "task": task,
-                           "message": "Review the exclusions and conditions for the user's task. Execution additionally requires authorization by the host; report any applicable exclusion and alternative."}
-                if isinstance(conversation.coverage, dict) and isinstance(conversation.coverage.get("skill_index"), dict):
-                    _fit_optional(payload, "skill_guidance", "Use poppy_api prepare_skills, then read_skill with a name from its new session's skill index; coverage can differ between sessions.")
-                if len(json.dumps(payload, ensure_ascii=True)) > 16000:
-                    return {"success": False, "error": "coverage_too_large", "session": handle}
-                conversation.pending_coverage = (action, text, conversation.sid, copy.deepcopy(conversation.coverage), retry,
-                                                 getattr(conversation, "uncertain_handoff", None),
-                                                 conversation.uncertain_message_id if action == "retry_message" else None)
-                conversation.local_coverage_review = None
-                if (os.environ.get('POPPY_LOCAL_COVERAGE_REVIEW') == '1' and origin is not None
-                        and getattr(conversation, 'local_origin', None) == origin
-                        and action in ('start', 'send', 'retry_message') and not retry
-                        and getattr(conversation, 'uncertain_handoff', None) is None
-                        and (action == 'retry_message' or not getattr(conversation, 'uncertain_message_id', None))):
-                    conversation.local_coverage_review = {'origin': origin,
-                        'pending': conversation.pending_coverage,
-                        'details': _review_details(conversation, conversation.pending_coverage)}
-                    if conversation.local_coverage_review['details'] is None:
-                        conversation.local_coverage_review = None
-                        return payload
-                    payload['message'] = ('A local operator can review this held action with /poppy-review ' + handle
-                                          + '. Wait for confirmation and the user\'s request before execute; if an exclusion applies, stop and use its alternative.')
-                    if len(json.dumps(payload, ensure_ascii=True)) > 16000:
-                        conversation.local_coverage_review = None
-                        conversation.pending_coverage = None
-                        return {'success': False, 'error': 'coverage_too_large', 'session': handle}
-                return payload
+                return self._coverage_required_payload(conversation, action, handle, text, retry, origin)
             code = exc.code if isinstance(exc.code, str) and re.fullmatch(r"[a-z0-9_]{1,64}", exc.code) else "protocol_error"
             message = "The protocol request failed."
             if code in ("invalid_token", "insufficient_scope"):

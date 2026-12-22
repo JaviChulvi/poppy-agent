@@ -16,6 +16,79 @@ from .continuation import DirectConsoleError, claim
 from .direct import _words, _show, _delivered
 
 
+def _build_direct_request(child, operation, parent, parent_id, state, retry_open, text):
+    if retry_open:
+        intent = state.get('intent') or {}
+        if intent.get('operation') != 'open' or not isinstance(intent.get('id'), str) or not isinstance(intent.get('body_hash'), str):
+            raise DirectConsoleError('The original opening cannot be reconstructed for a safe retry.')
+        request_id = intent['id']
+    else:
+        request_id = secrets.token_urlsafe(24) if operation != 'read' else None
+    endpoint = child.endpoint.rstrip('/')
+    cursor = child.cursor
+    body_hash = None
+    if operation == 'open':
+        target = child.endpoint + '?' + urlencode({'wait': 10})
+        payload = {'id': request_id, 'message': {'author': {'type': 'human'}, 'text': text}, 'parent_conversation_id': parent_id}
+        body_hash = hashlib.sha256(json.dumps([target, payload, {k: parent[k] for k in ('domain', 'client_id', 'issuer', 'user_id', 'account_key')}], sort_keys=True, ensure_ascii=True, separators=(',', ':')).encode()).hexdigest()
+        if retry_open and body_hash != intent['body_hash']:
+            raise DirectConsoleError('The text does not match the original opening; no request was sent.')
+        method = 'POST'
+    elif operation == 'send':
+        query = {'wait': 10}
+        if cursor:
+            query['cursor'] = cursor
+        target = endpoint + '/' + child.conversation_id + '/messages?' + urlencode(query)
+        payload = {'id': request_id, 'message': {'author': {'type': 'human'}, 'text': text}}
+        method = 'POST'
+    elif operation == 'close':
+        target = endpoint + '/' + child.conversation_id + '/close'
+        payload, method = {'id': request_id}, 'POST'
+    else:
+        query = {'wait': 10}
+        if cursor:
+            query['cursor'] = cursor
+        target = endpoint + '/' + child.conversation_id + '/events?' + urlencode(query)
+        payload, method = None, 'GET'
+    return request_id, method, target, payload, body_hash
+
+
+def _record_direct_page(page, child, operation, state, data, receipt):
+    _delivered(child, page, account_bound=True)
+    if any(event.get('type') == 'authorization' for event in page.events):
+        state['authorization_pending'] = True
+    closed = getattr(page, 'closed', False)
+    more = getattr(page, 'has_more', False) or getattr(page, 'working', False)
+    if operation == 'send':
+        state['intent'] = None
+    pending = state.get('intent') or {}
+    if pending.get('operation') == 'send':
+        if any(e.get('type') == 'message' and isinstance(e.get('message'), dict)
+               and e['message'].get('id') == pending['id'] and e['message'].get('role') == 'user'
+               and e['message'].get('author', {}).get('type') == 'human' for e in page.events):
+            state['intent'] = None
+    if closed and not more:
+        # Closure alone does not prove whether an earlier send was delivered.
+        pending = state.get('intent')
+        if (pending or {}).get('operation') != 'send':
+            pending = None
+        state.update(status='closed_confirmed', intent=pending, ready=False)
+    else:
+        state['status'] = 'draining' if closed or state.get('status') in ('closing', 'draining') else 'open'
+        state['ready'] = not (closed or more or state['status'] != 'open')
+        if operation in ('open', 'send'):
+            state['intent'] = None
+        if state.get('intent'):
+            state['ready'] = False
+        state['child_id'] = child.conversation_id
+        try:
+            state['child_checkpoint'] = child.export_read_checkpoint() if state['status'] in ('closing', 'draining') else child.export_checkpoint()
+        except ValueError:
+            state['child_checkpoint'] = child.export_checkpoint()
+    data['direct'] = state
+    receipt.update(data)
+
+
 async def run_account_direct(domain, operation, receipt, root, path, lock_fd):
     """Perform one reviewed operation under the parent continuation's OAuth lock."""
     if os.environ.get('POPPY_TRUSTED_OPERATOR_TERMINAL') != '1' or not sys.stdin.isatty() or not sys.stdout.isatty():
@@ -97,36 +170,9 @@ async def run_account_direct(domain, operation, receipt, root, path, lock_fd):
                 text = _words()
             finally:
                 receipt = recheck()
-        if retry_open:
-            intent = state.get('intent') or {}
-            if intent.get('operation') != 'open' or not isinstance(intent.get('id'), str) or not isinstance(intent.get('body_hash'), str):
-                raise DirectConsoleError('The original opening cannot be reconstructed for a safe retry.')
-            request_id = intent['id']
-        else:
-            request_id = secrets.token_urlsafe(24) if operation != 'read' else None
-        endpoint = child.endpoint.rstrip('/')
         cursor = child.cursor
-        if operation == 'open':
-            target = child.endpoint + '?' + urlencode({'wait': 10})
-            payload = {'id': request_id, 'message': {'author': {'type': 'human'}, 'text': text}, 'parent_conversation_id': parent_id}
-            body_hash = hashlib.sha256(json.dumps([target, payload, {k: parent[k] for k in ('domain', 'client_id', 'issuer', 'user_id', 'account_key')}], sort_keys=True, ensure_ascii=True, separators=(',', ':')).encode()).hexdigest()
-            if retry_open and body_hash != intent['body_hash']:
-                raise DirectConsoleError('The text does not match the original opening; no request was sent.')
-            method = 'POST'
-        elif operation == 'send':
-            query = {'wait': 10}
-            if cursor: query['cursor'] = cursor
-            target = endpoint + '/' + child.conversation_id + '/messages?' + urlencode(query)
-            payload = {'id': request_id, 'message': {'author': {'type': 'human'}, 'text': text}}
-            method = 'POST'
-        elif operation == 'close':
-            target = endpoint + '/' + child.conversation_id + '/close'
-            payload, method = {'id': request_id}, 'POST'
-        else:
-            query = {'wait': 10}
-            if cursor: query['cursor'] = cursor
-            target = endpoint + '/' + child.conversation_id + '/events?' + urlencode(query)
-            payload, method = None, 'GET'
+        request_id, method, target, payload, body_hash = _build_direct_request(
+            child, operation, parent, parent_id if operation == 'open' else None, state, retry_open, text)
         details = {'company': child.company.organization, 'domain': child.domain,
                    'operation': operation, 'coverage': coverage, 'scopes': sorted(required),
                    'resource': resource, 'method': method, 'destination': target, 'payload': payload,
@@ -185,36 +231,6 @@ async def run_account_direct(domain, operation, receipt, root, path, lock_fd):
                     before_request['retry_at'] = time.time() + exc.retry_after
                 receipt.update(before_request)
                 raise
-            _delivered(child, page, account_bound=True)
-            if any(event.get('type') == 'authorization' for event in page.events):
-                state['authorization_pending'] = True
-            closed = getattr(page, 'closed', False)
-            more = getattr(page, 'has_more', False) or getattr(page, 'working', False)
-            if operation == 'send':
-                state['intent'] = None
-            pending = state.get('intent') or {}
-            if pending.get('operation') == 'send':
-                if any(e.get('type') == 'message' and isinstance(e.get('message'), dict)
-                       and e['message'].get('id') == pending['id'] and e['message'].get('role') == 'user'
-                       and e['message'].get('author', {}).get('type') == 'human' for e in page.events):
-                    state['intent'] = None
-            if closed and not more:
-                # Closure alone does not prove whether an earlier send was delivered.
-                pending = state.get('intent')
-                if (pending or {}).get('operation') != 'send':
-                    pending = None
-                state.update(status='closed_confirmed', intent=pending, ready=False)
-            else:
-                state['status'] = 'draining' if closed or state.get('status') in ('closing', 'draining') else 'open'
-                state['ready'] = not (closed or more or state['status'] != 'open')
-                if operation in ('open', 'send'): state['intent'] = None
-                if state.get('intent'): state['ready'] = False
-                state['child_id'] = child.conversation_id
-                try:
-                    state['child_checkpoint'] = child.export_read_checkpoint() if state['status'] in ('closing', 'draining') else child.export_checkpoint()
-                except ValueError:
-                    state['child_checkpoint'] = child.export_checkpoint()
-            data['direct'] = state
-            receipt.update(data)
+            _record_direct_page(page, child, operation, state, data, receipt)
         finally:
             await flow.aclose()
