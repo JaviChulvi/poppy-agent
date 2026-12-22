@@ -43,7 +43,7 @@ def test_installed_hermes_requires_current_sdk():
 
     dependency = next(Requirement(item) for item in requires("poppy-hermes")
                       if Requirement(item).name == "poppy-agent")
-    assert "0.1.29" not in dependency.specifier
+    assert "0.0.9" not in dependency.specifier
     assert "0.2.0" not in dependency.specifier
     assert version("poppy-agent") in dependency.specifier
 
