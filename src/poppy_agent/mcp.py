@@ -73,7 +73,7 @@ class MCPClient:
         authorize_account: Callable[[str, str, frozenset[str]], bool],
     ) -> None:
         """Bind host-verified credentials to this client and explicitly approved scopes."""
-        from .oauth import _scopes, _token_binding, _valid_session_tokens
+        from .oauth import _scopes, _valid_session_tokens
         async with self._lock:
             if self.version is not None:
                 raise ValueError('Close or release the MCP session before attaching an account')
@@ -87,7 +87,7 @@ class MCPClient:
             if tokens.resource != resource:
                 raise ValueError('Account token is for a different resource')
             self._dpop_nonce = None
-            self._account = (tokens, scopes, authorize_account, _token_binding(tokens, self.session, self.endpoint))
+            self._account = (tokens, scopes, authorize_account, self._binding(tokens))
 
     def _binding(self, tokens):
         from .oauth import _token_binding

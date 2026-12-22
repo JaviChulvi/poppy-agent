@@ -709,17 +709,20 @@ class SignedOutSession:
         parts = urlsplit(url)
         origin = f'{parts.scheme}://{parts.netloc}'
         _check_rate_limit(origin)
+        if time.time() >= self.delegation.expires - 30:
+            self.delegation = self.signer.delegate(self.client_id)
         if account_preflight is not None:
             await account_preflight()
         if validate_binding is not None:
             validate_binding()
         request_payload = body if body is not None else mcp_body
         body_bytes = _json(request_payload) if request_payload is not None else b''
-        def make_headers(nonce=None, *, refresh=True):
+        def make_headers(nonce=None):
             return _build_signed_headers(self, method=method, url=url, issuer=self.company.identifier,
                 poppy_version='0.4' if self.selected_version == '0.4' else '1.0', body_bytes=body_bytes,
                 has_body=request_payload is not None, tokens=tokens, dpop_nonce=nonce,
-                extra_headers=mcp_headers, refresh_delegation=refresh)
+                extra_headers=mcp_headers, refresh_delegation=False)
+        headers = make_headers(dpop_nonce)
         response_started = False
         async def fetch(headers):
             nonlocal response_started
@@ -779,7 +782,7 @@ class SignedOutSession:
                     raise ProtocolError('Invalid JSON response', status_code=response.status_code) from exc
                 return SessionResponse(response.status_code, data, None if tokens else dict(response.headers), error, required_scope, metadata_url)
         try:
-            result = await asyncio.wait_for(fetch(make_headers(dpop_nonce)), timeout=20)
+            result = await asyncio.wait_for(fetch(headers), timeout=20)
             if isinstance(result, str):
                 if mcp_body is not None and mcp_body.get('method') == 'tools/call':
                     raise ProtocolError('DPoP nonce required; tool call was not retried', status_code=401, code='invalid_token')
@@ -787,7 +790,7 @@ class SignedOutSession:
                     await account_preflight()
                 if validate_binding is not None:
                     validate_binding()
-                result = await asyncio.wait_for(fetch(make_headers(result, refresh=False)), timeout=20)
+                result = await asyncio.wait_for(fetch(make_headers(result)), timeout=20)
                 if isinstance(result, str):
                     raise ProtocolError('DPoP nonce rejected', status_code=401)
         except (httpx.HTTPError, asyncio.TimeoutError) as exc:

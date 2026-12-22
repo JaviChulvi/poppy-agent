@@ -96,23 +96,31 @@ def test_real_worker_is_terminated_on_trickle(monkeypatch):
     import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     import poppy_agent.search as search_module
-    connected = threading.Event()
+    entered = threading.Event()
+    trickled = threading.Event()
     closed = threading.Event()
+    done = threading.Event()
     stop = threading.Event()
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
         def do_GET(self):
-            connected.set()
+            entered.set()
             self.send_response(200)
             self.end_headers()
+            writes = 0
             try:
                 while not stop.is_set():
                     self.wfile.write(b" ")
                     self.wfile.flush()
+                    writes += 1
+                    if writes >= 2:
+                        trickled.set()
                     stop.wait(0.05)
             except ConnectionError:
                 closed.set()
+            finally:
+                done.set()
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     server.daemon_threads = True
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -121,13 +129,15 @@ def test_real_worker_is_terminated_on_trickle(monkeypatch):
     try:
         with pytest.raises(SearchError, match="timed out"):
             search("coffee", base_url=f"http://127.0.0.1:{server.server_port}")
-        assert connected.is_set()
+        assert trickled.is_set()
         assert closed.wait(timeout=2)
     finally:
         stop.set()
         server.shutdown()
         server.server_close()
         thread.join()
+        if entered.is_set():
+            done.wait(timeout=2)
 
 
 def test_search_keeps_openapi_operation_security_requirements():

@@ -373,7 +373,7 @@ async def _mcp_call(client, *, url, poppy_version, delegation, client_id, compan
                 _raise_rate_limit(origin, response, default_delay=None, rate_limited=_rate_limited)
             if response.status_code not in (200, 202, 400):
                 raise ProtocolError(f"{operation} request rejected", status_code=response.status_code)
-            _assert_identity_encoding(response, ProtocolError(f"Compressed {operation.lower()} response is not supported"))
+            _assert_identity_encoding(response, ProtocolError(f"Compressed {operation.lower()} response is not supported"), strip=False)
             async def read_body():
                 event_stream = response.headers.get("content-type", "").split(";")[0].strip().lower() == "text/event-stream"
                 request_id = message.get("id")

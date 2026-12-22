@@ -300,7 +300,9 @@ async def _disconnect_selected(root, domains):
             await flow.aclose()
 
 
-async def _run_sign_in(action, company, client_id, signer, pairwise_user_id, authorize, flow, domain, scopes, port, root, path, stored, replace, reference, fresh_receipt, fresh_required, fresh_snapshot, old):
+async def _run_sign_in(action, company, client_id, signer, pairwise_user_id, authorize, flow,
+                       domain, scopes, root, path, stored, *, port=None, replace=False, fresh=None, old=None):
+    reference, fresh_receipt, fresh_required, fresh_snapshot = fresh if fresh is not None else (None, None, None, None)
     if action == 'direct-sign-in':
         result = await _direct_sign_in(company, client_id, signer, authorize, scopes, port)
         if result is None:
@@ -599,7 +601,7 @@ async def run(action, domain, scopes, *, operation=None, api_index=0, port=None,
             await _disconnect_selected(root, domains)
             return
         stored = _read(path)
-        fresh_receipt = fresh_required = fresh_snapshot = old = None
+        fresh = old = None
         if reference and action in ('sign-in', 'direct-sign-in'):
             from .continuation import claim, _signed_out_checkpoint
             with claim(domain, reference) as current:
@@ -618,7 +620,7 @@ async def run(action, domain, scopes, *, operation=None, api_index=0, port=None,
             prior_scopes = _unpack(stored).grant_scopes if replace and stored is not None else frozenset()
             if not fresh_required <= desired or not desired <= fresh_required | prior_scopes:
                 raise ValueError('Requested scopes must cover the event and may retain only prior grant scopes')
-            fresh_snapshot = json.dumps(fresh_receipt, sort_keys=True, ensure_ascii=True)
+            fresh = (reference, fresh_receipt, fresh_required, json.dumps(fresh_receipt, sort_keys=True, ensure_ascii=True))
         if action == 'status':
             print('Not connected' if stored is None else 'Credential status: ' + _display(stored['refresh_status']))
             if stored and stored.get('refresh_status') == 'unknown':
@@ -649,8 +651,8 @@ async def run(action, domain, scopes, *, operation=None, api_index=0, port=None,
             raise ValueError('No pending cleanup')
         client_id, signer, pairwise_user_id, authorize = _identity(domain, destinations_env='POPPY_AUTH_DESTINATIONS')
         company = await discover_async(domain)
-        if fresh_receipt is not None:
-            checkpoint = fresh_receipt['checkpoint']
+        if fresh is not None:
+            checkpoint = fresh[1]['checkpoint']
             if (checkpoint['issuer'] != company.identifier or checkpoint['client_id'] != client_id
                     or checkpoint['user_id'] != await pairwise_user_id(company.identifier)):
                 raise ValueError('Continuation identity does not match the company')
@@ -675,7 +677,8 @@ async def run(action, domain, scopes, *, operation=None, api_index=0, port=None,
             if action == 'cleanup':
                 await _cleanup(root, path, stored, flow, domain, pairwise_user_id)
             elif action in ('sign-in', 'direct-sign-in'):
-                await _run_sign_in(action, company, client_id, signer, pairwise_user_id, authorize, flow, domain, scopes, port, root, path, stored, replace, reference, fresh_receipt, fresh_required, fresh_snapshot, old)
+                await _run_sign_in(action, company, client_id, signer, pairwise_user_id, authorize, flow,
+                                   domain, scopes, root, path, stored, port=port, replace=replace, fresh=fresh, old=old)
             elif action == 'mcp-read':
                 await _run_mcp_read(company, client_id, signer, pairwise_user_id, flow, domain, scopes, api_index, root, path, stored)
             elif action == 'read':

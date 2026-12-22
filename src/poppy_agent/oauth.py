@@ -205,7 +205,7 @@ class _OAuthClient:
                         remaining = _rate_limited('oauth:' + self.company.identifier, delay) if delay is not None else None
                         raise OAuthError('retry_later', retry_after=remaining)
                     raw = await asyncio.wait_for(
-                        _read_identity_body(response, 65536, OAuthError('invalid_response'), OAuthError('invalid_response')),
+                        _read_identity_body(response, 65536, OAuthError('invalid_response'), OAuthError('invalid_response'), strip=False),
                         timeout=20)
                     status, nonce = response.status_code, response.headers.get('DPoP-Nonce')
                 parsed = json.loads(raw) if raw else {}
