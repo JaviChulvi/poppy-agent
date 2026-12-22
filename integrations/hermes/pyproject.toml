@@ -7,9 +7,21 @@ name = "poppy-hermes"
 version = "0.1.40"
 description = "Hermes integration for the Poppy Python SDK"
 readme = "README.md"
+authors = [{name = "Javier Chulvi"}]
 requires-python = ">=3.10"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
+keywords = ["poppy", "personal-agent-protocol", "hermes", "ai-agents"]
+classifiers = [
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Typing :: Typed",
+]
 dependencies = ["poppy-agent>=0.1.30,<0.2"]
 
 [project.scripts]
@@ -18,6 +30,8 @@ poppy-hermes-identity = "poppy_hermes.identity:main"
 
 [project.urls]
 Repository = "https://github.com/JaviChulvi/poppy-agent"
+Documentation = "https://github.com/JaviChulvi/poppy-agent/blob/main/docs/quickstart.md"
+Issues = "https://github.com/JaviChulvi/poppy-agent/issues"
 
 [project.entry-points."hermes_agent.plugins"]
 poppy = "poppy_hermes:register"
