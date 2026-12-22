@@ -71,13 +71,53 @@ With no environment variables set, `poppy_discover` works immediately for any do
 Interactive tools (`poppy_conversation`, `poppy_ask`, `poppy_catalog`, and prepared `poppy_api` / `poppy_mcp` sessions) require an explicit single-user gateway opt-in and a host-owned signing identity:
 
 1. Set `POPPY_SINGLE_USER=1` **only** on a single-user Hermes gateway (never on a multi-user deployment).
-2. Configure an identity in a **private interactive operator terminal** (isolated from model tools):
-   - **Hosted identity** (requires an invitation from your identity provider; pass `--ask` to also request an Ask profile):
+2. Configure an identity in a **private interactive operator terminal** (isolated from model tools) using either option:
+   - **Self-contained static identity (recommended if you have any HTTPS static host — GitHub Pages, Cloudflare Pages, or your own domain):**
+     Generate a local P-256 private key (`chmod 600`, **never upload or commit this file**) and emit ready-to-host `client.json` and `jwks.json` files:
+     ```bash
+     export POPPY_IDENTITY_BASE='https://your-host.example/poppy'
+     python - <<'PY'
+     import base64, hashlib, json, os
+     from pathlib import Path
+     from cryptography.hazmat.primitives import serialization
+     from cryptography.hazmat.primitives.asymmetric import ec
+
+     base = os.environ["POPPY_IDENTITY_BASE"].rstrip("/")
+     key_path = Path.home() / ".local/state/poppy-agent/identity.pem"
+     key_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+     key = ec.generate_private_key(ec.SECP256R1())
+     pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+     fd = os.open(key_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+     with os.fdopen(fd, "wb") as f:
+         f.write(pem)
+
+     b64 = lambda b: base64.urlsafe_b64encode(b).rstrip(b"=").decode("ascii")
+     n = key.public_key().public_numbers()
+     jwk = {"kty": "EC", "crv": "P-256", "x": b64(n.x.to_bytes(32, "big")), "y": b64(n.y.to_bytes(32, "big"))}
+     kid = b64(hashlib.sha256(json.dumps(jwk, sort_keys=True, separators=(",", ":")).encode()).digest())
+
+     out = Path("public-identity")
+     out.mkdir(exist_ok=True)
+     (out / "jwks.json").write_text(json.dumps({"keys": [{**jwk, "kid": kid, "use": "sig", "alg": "ES256"}]}, indent=2) + "\n")
+     (out / "client.json").write_text(json.dumps({
+         "client_id": f"{base}/client.json",
+         "client_name": "My Poppy Agent",
+         "jwks_uri": f"{base}/jwks.json",
+         "redirect_uris": ["http://127.0.0.1/callback"],
+         "token_endpoint_auth_method": "private_key_jwt",
+     }, indent=2) + "\n")
+     print(f"export POPPY_CLIENT_ID='{base}/client.json'")
+     print(f"export POPPY_KEY_PATH='{key_path}'")
+     print(f"export POPPY_KEY_ID='{kid}'")
+     print("export POPPY_USER_ID='choose-a-local-user-id'")
+     PY
+     ```
+     Publish `public-identity/client.json` and `public-identity/jwks.json` at `$POPPY_IDENTITY_BASE/client.json` and `$POPPY_IDENTITY_BASE/jwks.json` over HTTPS **without redirects**, then export the four printed variables (state defaults to `~/.local/state/poppy-agent`, overridable via `POPPY_STATE_DIR`). `http://127.0.0.1/callback` supports `poppy-hermes-auth direct-sign-in` loopback callbacks; issuers that require an HTTPS callback need an HTTPS redirect URI instead.
+   - **Hosted identity** (requires an invitation from an identity provider implementing the hosted identity protocol; pass `--ask` to also request an Ask profile):
      ```bash
      poppy-hermes-identity enroll --provider https://identity.example
      poppy-hermes-identity status
      ```
-   - **Manual identity:** set `POPPY_CLIENT_ID`, `POPPY_KEY_PATH`, `POPPY_KEY_ID`, and `POPPY_USER_ID` (state defaults to `~/.local/state/poppy-agent`, overridable via `POPPY_STATE_DIR`).
 3. Configure per-capability policies as needed:
    - **Additional destination hosts** (comma-separated `company=destination` pairs, separate per capability; entries without `=` are ignored; same-company conversation endpoints do not need an entry):
      ```bash

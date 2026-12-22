@@ -1,6 +1,6 @@
 # Publish the SDK and Hermes plugin
 
-The SDK and Hermes plugin are separate Apache-2.0 distributions. The GitHub repository can stay private. Both TestPyPI and PyPI make uploaded wheels and source archives public.
+The SDK and Hermes plugin are separate Apache-2.0 distributions. Both TestPyPI and PyPI make uploaded wheels and source archives public.
 
 ## First-time setup
 
