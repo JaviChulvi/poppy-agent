@@ -2,6 +2,12 @@
 
 The SDK and Hermes plugin are separate Apache-2.0 distributions. Both TestPyPI and PyPI make uploaded wheels and source archives public.
 
+## Versioning
+
+- Never bump versions on regular feature/fix PRs.
+- Bump only in an explicit release PR when asked to cut a release: while on `0.x`, bump patch (`0.1.1`) for fixes and minor (`0.2.0`) for new features or breaking changes; never reuse a version already uploaded to PyPI.
+- Keep `poppy-hermes`'s SDK floor (`poppy-agent>=...`) at the lowest compatible version, bumping it only when Hermes uses a new SDK API.
+
 ## First-time setup
 
 1. Set up a GitHub environment named `testpypi` and one named `pypi`, restricted to `main`. Enable required reviewers for production if your GitHub plan supports them.
