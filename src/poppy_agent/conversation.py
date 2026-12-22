@@ -407,17 +407,13 @@ class SignedOutConversation:
         authorize_account: Callable[[str, str, dict[str, Any] | None], bool],
     ) -> None:
         """Attach host-verified account credentials; starts a new Session if declared extensions change."""
-        from .oauth import Tokens
+        from .oauth import _valid_session_tokens
         async with self._lock:
             if self._read_only and self._account_key is None:
                 raise ValueError("Checkpoint permits reads only")
             if self._direct_parent is not None and self._account_key is None:
                 raise ValueError("Direct conversation is bound to a signed-out parent")
-            if (not isinstance(tokens, Tokens) or tokens.issuer != self.issuer or tokens.client_id != self.client_id
-                    or not tokens.user_id or tokens.user_id != self.user_id or tokens.refresh_status != "ready"
-                    or not isinstance(tokens.access_token, str) or not tokens.access_token
-                    or not isinstance(tokens.token_type, str) or tokens.token_type.lower() not in ("bearer", "dpop")
-                    or (tokens.token_type.lower() == "dpop" and tokens.dpop_key is None)):
+            if not _valid_session_tokens(tokens, issuer=self.issuer, client_id=self.client_id, user_id=self.user_id):
                 raise ValueError("Credentials do not match this user and company")
             if (not isinstance(account_key, str) or not account_key or not callable(authorize_account)
                     or not isinstance(required_scopes, (set, frozenset, list, tuple))

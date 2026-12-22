@@ -594,12 +594,10 @@ class ReadOnlyAPI:
                     raise OpenAPIError('Unsupported Bearer alternative')
                 if not tokens.scopes <= tokens.grant_scopes:
                     raise OpenAPIError('Token exceeds its grant')
-            binding = (tokens.access_token, tokens.token_type, tokens.dpop_key, frozenset(tokens.scopes), frozenset(tokens.grant_scopes),
-                       tokens.issuer, tokens.client_id, tokens.user_id, tokens.resource, tokens.refresh_status,
-                       self.session.company.identifier, self.session.client_id, self.session.user_id, self.session.sid)
-            if (tokens.issuer != self.session.company.identifier or tokens.client_id != self.session.client_id
-                    or not tokens.user_id or tokens.user_id != self.session.user_id
-                    or tokens.refresh_status != 'ready'):
+            from .oauth import _token_binding, _valid_session_tokens
+            binding = _token_binding(tokens, self.session)
+            if not _valid_session_tokens(tokens, issuer=self.session.company.identifier,
+                                         client_id=self.session.client_id, user_id=self.session.user_id):
                 raise OpenAPIError('Account is not valid for this session')
         server = self._server(entry, spec)
         values = {} if parameters is None else parameters
@@ -668,9 +666,7 @@ class ReadOnlyAPI:
             if tokens.resource != resource:
                 raise OpenAPIError('Account token is for a different resource')
             def validate_binding():
-                if binding != (tokens.access_token, tokens.token_type, tokens.dpop_key, frozenset(tokens.scopes), frozenset(tokens.grant_scopes),
-                               tokens.issuer, tokens.client_id, tokens.user_id, tokens.resource, tokens.refresh_status,
-                               self.session.company.identifier, self.session.client_id, self.session.user_id, self.session.sid):
+                if binding != _token_binding(tokens, self.session):
                     raise OpenAPIError('Account token changed during authorization')
             async with tokens._refresh_lock:
                 validate_binding()

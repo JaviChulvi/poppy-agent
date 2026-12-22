@@ -73,29 +73,25 @@ class MCPClient:
         authorize_account: Callable[[str, str, frozenset[str]], bool],
     ) -> None:
         """Bind host-verified credentials to this client and explicitly approved scopes."""
-        from .oauth import Tokens, _scopes
+        from .oauth import _scopes, _token_binding, _valid_session_tokens
         async with self._lock:
             if self.version is not None:
                 raise ValueError('Close or release the MCP session before attaching an account')
             scopes = _scopes(required_scopes)
-            if (not isinstance(tokens, Tokens) or not callable(authorize_account)
-                    or tokens.issuer != self.session.company.identifier or tokens.client_id != self.session.client_id
-                    or not tokens.user_id or tokens.user_id != self.session.user_id or tokens.refresh_status != 'ready'
-                    or not isinstance(tokens.access_token, str) or not tokens.access_token
-                    or not isinstance(tokens.token_type, str) or tokens.token_type.lower() not in ('bearer', 'dpop')
-                    or tokens.token_type.lower() == 'dpop' and tokens.dpop_key is None
+            if (not _valid_session_tokens(tokens, issuer=self.session.company.identifier,
+                                          client_id=self.session.client_id, user_id=self.session.user_id)
+                    or not callable(authorize_account)
                     or frozenset(tokens.scopes) != scopes or not scopes <= frozenset(tokens.grant_scopes)):
                 raise ValueError('Credentials or approved scopes do not match this session')
             resource = await self.account_resource()
             if tokens.resource != resource:
                 raise ValueError('Account token is for a different resource')
             self._dpop_nonce = None
-            self._account = (tokens, scopes, authorize_account, self._binding(tokens))
+            self._account = (tokens, scopes, authorize_account, _token_binding(tokens, self.session, self.endpoint))
 
     def _binding(self, tokens):
-        return (tokens.access_token, tokens.token_type, tokens.dpop_key, frozenset(tokens.scopes),
-                tokens.issuer, tokens.client_id, tokens.user_id, tokens.resource, tokens.refresh_status, frozenset(tokens.grant_scopes), self.endpoint,
-                self.session.company.identifier, self.session.client_id, self.session.user_id, self.session.sid)
+        from .oauth import _token_binding
+        return _token_binding(tokens, self.session, self.endpoint)
 
     async def detach_account(self) -> None:
         async with self._lock:

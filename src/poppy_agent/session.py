@@ -12,7 +12,7 @@ import secrets
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NoReturn
 from urllib.parse import unquote, urljoin, urlsplit
 
 import httpx
@@ -174,6 +174,20 @@ def _sign_operator_request(operator_signer, method, url, headers, body=b''):
         raise _OperatorSignatureError('Operator signature must cover poppy-session and authorization when present')
     for key, value in normalized.values():
         headers[key] = value
+
+
+def _check_rate_limit(origin: str, *, rate_limited: Callable[..., float | None] | None = None) -> None:
+    remaining = (rate_limited or _rate_limited)(origin)
+    if remaining is None or remaining > 0:
+        raise RetryLater(float('inf') if remaining is None else remaining)
+
+
+def _raise_rate_limit(origin: str, response: httpx.Response, *, default_delay: float | None = 60,
+                      rate_limited: Callable[..., float | None] | None = None) -> NoReturn:
+    delay = _retry_delay(response.headers.get('retry-after', ''))
+    limit = (float('inf') if default_delay is None else default_delay) if delay is None else delay
+    remaining = (rate_limited or _rate_limited)(origin, limit)
+    raise RetryLater(float('inf') if remaining is None else remaining)
 
 
 def _build_signed_headers(session_obj: Any, *, method: str, url: str, issuer: str | None, poppy_version: str,
@@ -593,9 +607,7 @@ class SignedOutSession:
                             parts = urlsplit(url)
                             same_host = parts.hostname.lower().rstrip('.') == self.company_host
                             origin = f'{parts.scheme}://{parts.netloc}'
-                            remaining = _rate_limited(origin)
-                            if remaining is None or remaining > 0:
-                                raise RetryLater(float('inf') if remaining is None else remaining)
+                            _check_rate_limit(origin)
                             if same_host:
                                 headers = _build_signed_headers(self, method='GET', url=url, issuer=self.company.identifier, poppy_version='1.0')
                             else:
@@ -603,9 +615,7 @@ class SignedOutSession:
                             async with _safe_client() as client:
                                 async with client.stream('GET', url, headers=headers, follow_redirects=False, timeout=20) as response:
                                     if response.status_code == 429:
-                                        delay = _retry_delay(response.headers.get('retry-after', ''))
-                                        remaining = _rate_limited(origin, 60 if delay is None else delay)
-                                        raise RetryLater(float('inf') if remaining is None else remaining)
+                                        _raise_rate_limit(origin, response)
                                     if response.is_redirect:
                                         location = response.headers.get('location')
                                         if not location or any(c in location for c in ('%', '\\', ';', '?', '#')):
@@ -698,9 +708,7 @@ class SignedOutSession:
             await _authorize_url(url, self.authorize_destination)
         parts = urlsplit(url)
         origin = f'{parts.scheme}://{parts.netloc}'
-        remaining = _rate_limited(origin)
-        if remaining is None or remaining > 0:
-            raise RetryLater(float('inf') if remaining is None else remaining)
+        _check_rate_limit(origin)
         if account_preflight is not None:
             await account_preflight()
         if validate_binding is not None:
@@ -730,10 +738,7 @@ class SignedOutSession:
                 if mcp_on_headers is not None and response.status_code == 200:
                     mcp_on_headers(response.headers)
                 if response.status_code == 429:
-                    delay = _retry_delay(response.headers.get('retry-after', ''))
-                    delay = 60 if delay is None else delay
-                    remaining = _rate_limited(origin, delay)
-                    raise RetryLater(float('inf') if remaining is None else remaining)
+                    _raise_rate_limit(origin, response)
                 _assert_identity_encoding(response, ProtocolError('Compressed response is not supported', status_code=response.status_code))
                 is_sse = (mcp_body is not None and response.status_code == 200 and
                           response.headers.get('content-type', '').lower().split(';')[0].strip() == 'text/event-stream')
@@ -935,9 +940,7 @@ class SignedOutSession:
                     raise ValueError('Feedback destination is not authorized')
                 await _authorize_url(endpoint, self.authorize_destination)
             origin = f'{parts.scheme}://{parts.netloc}'
-            remaining = _rate_limited(origin)
-            if remaining is None or remaining > 0:
-                raise RetryLater(float('inf') if remaining is None else remaining)
+            _check_rate_limit(origin)
             if self._feedback_coverage is not snapshot or self.sid != snapshot[0] or self._coverage_sid != self.sid:
                 raise ProtocolError('Task coverage changed', code='coverage_required')
             if time.time() >= self.delegation.expires - 30:
@@ -977,9 +980,7 @@ class SignedOutSession:
                                              follow_redirects=False, timeout=20) as response:
                         if response.status_code == 429:
                             self._feedback_reports.pop(report_key, None)
-                            delay = _retry_delay(response.headers.get('retry-after', ''))
-                            remaining = _rate_limited(origin, 60 if delay is None else delay)
-                            raise RetryLater(float('inf') if remaining is None else remaining)
+                            _raise_rate_limit(origin, response)
                         if response.status_code >= 500 or response.status_code == 408 or response.is_redirect:
                             raise FeedbackOutcomeUnknown('Feedback outcome is unknown; do not resend automatically')
                         if 200 <= response.status_code < 300 and response.status_code not in (200, 202):
@@ -1072,15 +1073,11 @@ class SignedOutSession:
                             raise ValueError('Skill destination is not authorized')
                         await _authorize_url(url, self.authorize_destination)
                     origin = f'{parts.scheme}://{parts.netloc}'
-                    remaining = _rate_limited(origin)
-                    if remaining is None or remaining > 0:
-                        raise RetryLater(float('inf') if remaining is None else remaining)
+                    _check_rate_limit(origin)
                     client.cookies.clear()
                     async with client.stream('GET', url, headers={'Accept-Encoding': 'identity', 'Cache-Control': 'no-cache'}, follow_redirects=False) as response:
                         if response.status_code == 429:
-                            delay = _retry_delay(response.headers.get('retry-after', ''))
-                            remaining = _rate_limited(origin, 60 if delay is None else delay)
-                            raise RetryLater(float('inf') if remaining is None else remaining)
+                            _raise_rate_limit(origin, response)
                         if response.is_redirect:
                             location = response.headers.get('location')
                             if not location:
