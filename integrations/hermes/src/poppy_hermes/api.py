@@ -33,16 +33,8 @@ class APIHost(_LoopHost):
     def call(self, action, **params):
         return self._run(self._call(action, **params))
 
-    async def _close_sessions(self):
-        entries = list(self.sessions.values())
-        self.sessions.clear()
-        for entry in entries:
-            current = entry[0]
-            if hasattr(current, '__aexit__'):
-                try:
-                    await current.__aexit__(None, None, None)
-                except Exception:
-                    pass
+    async def _close_session_entry(self, entry):
+        await super()._close_session_entry(entry[0])
 
     async def _call(self, action, *, domain=None, session=None, operation_id=None, parameters=None, api_index=0, skill_name=None, url=None):
         async with self.lock:

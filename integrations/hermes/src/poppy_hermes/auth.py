@@ -1,6 +1,7 @@
 """Operator-only device authorization; never registered as an agent tool."""
 import argparse
 import asyncio
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
@@ -48,6 +49,27 @@ def _read(path):
         return json.load(source)
 
 
+def _fsync_dir(root):
+    directory = os.open(root, os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+@contextmanager
+def _oauth_lock(root):
+    lock_fd = os.open(root / '.oauth.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        info = os.fstat(lock_fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise ValueError('Credential lock is not private')
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        yield lock_fd
+    finally:
+        os.close(lock_fd)
+
+
 def _write(root, path, data):
     fd, temporary = tempfile.mkstemp(prefix='.oauth-', dir=root)
     try:
@@ -56,11 +78,7 @@ def _write(root, path, data):
             out.flush()
             os.fsync(out.fileno())
         os.replace(temporary, path)
-        directory = os.open(root, os.O_RDONLY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        _fsync_dir(root)
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
@@ -313,12 +331,7 @@ async def run(action, domain, scopes, *, operation=None, api_index=0, port=None,
     if action == 'feedback':
         await _feedback(root, domain)
         return
-    lock_fd = os.open(root / '.oauth.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    try:
-        info = os.fstat(lock_fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-            raise ValueError('Credential lock is not private')
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    with _oauth_lock(root):
         if same_account:
             await _disconnect_selected(root, domains)
             return
@@ -357,11 +370,7 @@ async def run(action, domain, scopes, *, operation=None, api_index=0, port=None,
                 print('Local credential retained')
                 return
             path.unlink()
-            directory = os.open(root, os.O_RDONLY)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
+            _fsync_dir(root)
             print('Local credential deleted; remote revocation was not confirmed')
             return
         if action in ('sign-in', 'direct-sign-in') and stored is not None and stored.get('cleanup_pending') is not None:
@@ -660,8 +669,6 @@ async def run(action, domain, scopes, *, operation=None, api_index=0, port=None,
                     raise ValueError('Pending credential cleanup failed')
         finally:
             await flow.aclose()
-    finally:
-        os.close(lock_fd)
 
 
 def _show_sign_in_guidance(company, domain, scopes, *, replace=False, reference=None):
@@ -687,15 +694,8 @@ def _show_sign_in_guidance(company, domain, scopes, *, replace=False, reference=
 
 
 async def _continue_conversation(root, path, domain, reference, complete, send_follow_up=False, direct=None):
-    lock_fd = os.open(root / '.oauth.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    try:
-        info = os.fstat(lock_fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-            raise ValueError('Credential lock is not private')
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    with _oauth_lock(root) as lock_fd:
         await _continue_locked(root, path, domain, reference, complete, lock_fd, send_follow_up, direct)
-    finally:
-        os.close(lock_fd)
 
 
 async def _continue_locked(root, path, domain, reference, complete, lock_fd, send_follow_up=False, direct=None):
@@ -1038,11 +1038,7 @@ async def _feedback(root, domain):
                 os.fsync(fd)
             finally:
                 os.close(fd)
-            directory = os.open(root, os.O_RDONLY)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
+            _fsync_dir(root)
             return True
         try:
             result = await session.send_feedback(task, description, authorize_report=approve)
@@ -1060,11 +1056,7 @@ async def _feedback(root, domain):
                 isinstance(exc, ProtocolError) and exc.code in ('feedback_rejected', 'coverage_required'))
             if definitive and reserved:
                 marker.unlink()
-                directory = os.open(root, os.O_RDONLY)
-                try:
-                    os.fsync(directory)
-                finally:
-                    os.close(directory)
+                _fsync_dir(root)
             if isinstance(exc, RetryLater):
                 print('Report was not accepted; retry after', exc.retry_after, 'seconds using the same reference.')
             elif definitive and reserved:

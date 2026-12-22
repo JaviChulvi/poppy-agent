@@ -202,6 +202,18 @@ def _operation_ready(conversation):
                 'uncertain_message_id', 'uncertain_handoff', 'uncertain_close_id')))
 
 
+def _fit_optional(payload, key, value, *, limit=16000):
+    payload[key] = value
+    if len(json.dumps(payload, ensure_ascii=True)) > limit:
+        del payload[key]
+
+
+def _valid_review_code(code, review):
+    return (isinstance(code, str) and code.isascii() and isinstance(review.get('code'), str)
+            and time.monotonic() < review.get('expires', 0)
+            and secrets.compare_digest(code, review['code']))
+
+
 class _LoopHost:
     """Own one background asyncio event loop with clean idempotent shutdown."""
     def __init__(self):
@@ -245,8 +257,21 @@ class _LoopHost:
             with self._close_lock:
                 self.loop.close()
 
+    async def _close_session_entry(self, entry):
+        if hasattr(entry, '__aexit__'):
+            await entry.__aexit__(None, None, None)
+
     async def _close_sessions(self):
-        return None
+        sessions = getattr(self, 'sessions', None)
+        if not sessions:
+            return None
+        entries = list(sessions.values())
+        sessions.clear()
+        for entry in entries:
+            try:
+                await self._close_session_entry(entry)
+            except Exception:
+                pass
 
     def _run(self, coro):
         with self._close_lock:
@@ -325,16 +350,9 @@ class Host(_LoopHost):
         self.ask_busy = set()
 
     async def _close_sessions(self):
-        sessions = list(self.sessions.values())
-        self.sessions.clear()
         self.session_locks.clear()
         self.ask_sessions.clear()
-        for conversation in sessions:
-            if hasattr(conversation, '__aexit__'):
-                try:
-                    await conversation.__aexit__(None, None, None)
-                except Exception:
-                    pass
+        await super()._close_sessions()
 
     def call(self, action, **params):
         return self._run(self._call(action, **params))
@@ -376,9 +394,7 @@ class Host(_LoopHost):
                         return {'success': False, 'error': 'coverage_review_too_large'}
                     review.update(code=challenge, expires=time.monotonic() + 300, armed=False)
                     return payload
-                valid = (isinstance(code, str) and code.isascii() and isinstance(review.get('code'), str)
-                         and time.monotonic() < review.get('expires', 0)
-                         and secrets.compare_digest(code, review['code']))
+                valid = _valid_review_code(code, review)
                 review.pop('code', None)
                 if not valid:
                     review['armed'] = False
@@ -424,9 +440,7 @@ class Host(_LoopHost):
                         return {'success': False, 'error': 'operation_review_too_large'}
                     review.update(code=challenge, expires=time.monotonic() + 300)
                     return payload
-                valid = (isinstance(code, str) and code.isascii() and isinstance(review.get('code'), str)
-                         and time.monotonic() < review.get('expires', 0)
-                         and secrets.compare_digest(code, review['code']))
+                valid = _valid_review_code(code, review)
                 conversation.operation_review = None
                 if not valid:
                     return {'success': False, 'error': 'invalid_or_expired_review_code'}
@@ -889,9 +903,7 @@ class Host(_LoopHost):
                     notice = ('The company invited the user to join. Ask whether the user wants to talk directly; '
                               'only on explicit request use talk_directly.' if os.environ.get('POPPY_TRUSTED_OPERATOR_TERMINAL') == '1'
                               else 'The company invited the user to join, but a trusted private operator terminal is not configured.')
-                    payload['direct_invitation_notice'] = notice
-                    if len(json.dumps(payload, ensure_ascii=True)) > 16000:
-                        del payload['direct_invitation_notice']
+                    _fit_optional(payload, 'direct_invitation_notice', notice)
                 elif event.get('type') == 'direct_opened' and isinstance(event.get('conversation_id'), str):
                     conversation.observed_direct_child = event['conversation_id']
                 elif event.get('type') == 'direct_closed' and isinstance(event.get('conversation_id'), str):
@@ -943,9 +955,7 @@ class Host(_LoopHost):
                     if error not in ("invalid_token", "insufficient_scope"):
                         payload["message"] += " The company supplied an unrecognized authorization error; reauthorization for its listed scope is needed."
             if callable(getattr(conversation, 'pending_operation', None)) and conversation.pending_operation() is not None:
-                payload['operation_notice'] = 'A company operation is awaiting user review. Use operation_preview with this session; only the user can approve in the local command.'
-                if len(json.dumps(payload, ensure_ascii=True)) > 16000:
-                    del payload['operation_notice']
+                _fit_optional(payload, 'operation_notice', 'A company operation is awaiting user review. Use operation_preview with this session; only the user can approve in the local command.')
             return payload
         except UnsupportedConversation:
             return {"success": False, "error": "unsupported_conversation",
@@ -970,9 +980,7 @@ class Host(_LoopHost):
                            "task_coverage": conversation.coverage, "task": task,
                            "message": "Review the exclusions and conditions for the user's task. Execution additionally requires authorization by the host; report any applicable exclusion and alternative."}
                 if isinstance(conversation.coverage, dict) and isinstance(conversation.coverage.get("skill_index"), dict):
-                    payload["skill_guidance"] = "Use poppy_api prepare_skills, then read_skill with a name from its new session's skill index; coverage can differ between sessions."
-                    if len(json.dumps(payload, ensure_ascii=True)) > 16000:
-                        del payload["skill_guidance"]
+                    _fit_optional(payload, "skill_guidance", "Use poppy_api prepare_skills, then read_skill with a name from its new session's skill index; coverage can differ between sessions.")
                 if len(json.dumps(payload, ensure_ascii=True)) > 16000:
                     return {"success": False, "error": "coverage_too_large", "session": handle}
                 conversation.pending_coverage = (action, text, conversation.sid, copy.deepcopy(conversation.coverage), retry,
