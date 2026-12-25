@@ -1244,3 +1244,13 @@ def test_codex_r3_wait_none_sanitization_invalid_oauth_nonce_and_oversized_auth_
             assert "operations" not in msg.get("extensions", {})
 
     asyncio.run(run_conv())
+
+    # High-uptime monotonic() float rounding (exponent boundary) must not inflate Retry-After 12->13 or 60->61
+    import math
+    now_boundary = math.nextafter(float(2**25), 0.0)
+    monkeypatch.setattr(poppy_agent, "_rate_limits", {})
+    monkeypatch.setattr(poppy_agent.time, "monotonic", lambda: now_boundary)
+    assert poppy_agent._rate_limited("https://rate.example", 12) == 12
+    assert poppy_agent._rate_limited("https://rate.example") == 12
+    assert poppy_agent._rate_limited("https://rate.example", 60) == 60
+    assert poppy_agent._rate_limited("https://rate.example") == 60

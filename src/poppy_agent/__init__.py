@@ -65,10 +65,15 @@ def _rate_limited(url, retry_after=None):
             _rate_limits.pop(url, None)
         if retry_after is not None:
             delay = float(_MAX_RETRY_AFTER) if not math.isfinite(retry_after) else max(0.0, min(float(retry_after), float(_MAX_RETRY_AFTER)))
-            _rate_limits[url] = max(_rate_limits.get(url, 0), now + delay)
+            existing = _rate_limits.get(url, 0.0)
+            if delay > 0.0 and now + delay > existing:
+                _rate_limits[url] = now + delay
+                return math.ceil(delay)
         deadline = _rate_limits.get(url, now)
-    remaining = max(0.0, deadline - now)
-    return math.ceil(min(remaining, float(_MAX_RETRY_AFTER)))
+    remaining = min(max(0.0, deadline - now), float(_MAX_RETRY_AFTER))
+    if remaining <= 0.0:
+        return 0
+    return max(1, math.ceil(remaining - math.ulp(deadline)))
 
 
 def _retry_delay(value):
