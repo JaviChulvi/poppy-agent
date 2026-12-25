@@ -271,3 +271,208 @@ def test_rate_limit_restores_state_and_defers_requests(env, monkeypatch):
     assert env.receipt.data['retry_at'] > console.time.time()
     with pytest.raises(console.DirectConsoleError, match='wait'):
         env.invoke('read')
+
+
+def test_bare_response_on_open_and_send_persists_checkpoint_and_requires_read(monkeypatch, tmp_path, capsys):
+    """Account-bound direct open (201) and send (202) returning bare Response persist state cleanly and require --direct read."""
+    import httpx
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from poppy_hermes import auth as auth_module
+    from poppy_hermes import continuation as cont_module
+
+    import poppy_agent
+    import poppy_agent.oauth as oauth_module
+    import poppy_agent.session as session_module
+    from poppy_agent import DiscoveryResult
+    from poppy_agent.conversation import Response, Signer
+    from poppy_agent.oauth import Tokens
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    dpop_key = ec.generate_private_key(ec.SECP256R1())
+    signer = Signer(key, 'k-acct-direct')
+    company = DiscoveryResult(
+        input_domain='shop.example',
+        source_url='https://shop.example/.well-known/poppy.json',
+        document_source_url='https://shop.example/.well-known/poppy.json',
+        protocol_version='1.0',
+        organization={'name': 'Shop', 'domain': 'shop.example'},
+        interfaces={'agent': {'protocols': [{'type': 'poppy', 'endpoint': 'https://shop.example/conversations'}]}},
+        document={
+            'protocol_version': '1.0',
+            'organization': {'name': 'Shop', 'domain': 'shop.example'},
+            'agent': {'protocols': [{'type': 'poppy', 'endpoint': 'https://shop.example/conversations'}]},
+            'auth': {'issuer': 'https://shop.example'},
+        },
+        identifier='https://shop.example',
+        protected_resource_metadata={'resource': 'https://shop.example', 'authorization_servers': ['https://shop.example']},
+        issuer_metadata={
+            'issuer': 'https://shop.example',
+            'protected_resources': ['https://shop.example'],
+            'grant_types_supported': ['authorization_code', 'refresh_token'],
+            'authorization_endpoint': 'https://shop.example/authorize',
+            'token_endpoint': 'https://shop.example/token',
+            'revocation_endpoint': 'https://shop.example/revoke',
+            'scopes_supported': ['orders:read'],
+        },
+    )
+
+    counts = {'opens': 0, 'sends': 0, 'reads': 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == '/.well-known/poppy.json':
+            return httpx.Response(200, json=company.document)
+        if request.url.path == '/.well-known/oauth-protected-resource':
+            return httpx.Response(200, json=company.protected_resource_metadata)
+        if request.url.path == '/.well-known/oauth-authorization-server':
+            return httpx.Response(200, json=company.issuer_metadata)
+        if request.url.path.startswith('/.well-known/oauth-protected-resource/'):
+            return httpx.Response(404)
+        if request.url.path == '/conversations' and request.method == 'POST':
+            counts['opens'] += 1
+            return httpx.Response(201, json={'conversation_id': 'cnv_acct_child'})
+        if request.url.path == '/conversations/cnv_acct_child/messages' and request.method == 'POST':
+            counts['sends'] += 1
+            return httpx.Response(202, json={'conversation_id': 'cnv_acct_child'})
+        if request.url.path == '/conversations/cnv_acct_child/events' and request.method == 'GET':
+            counts['reads'] += 1
+            return httpx.Response(200, json={
+                'conversation_id': 'cnv_acct_child',
+                'cursor': f'cur_{counts["reads"]}',
+                'has_more': False,
+                'working': False,
+                'closed': False,
+                'handoff': 'none',
+                'responder': 'human',
+                'events': [{'id': f'e_{counts["reads"]}', 'type': 'message', 'created_at': '2026-10-08T19:03:00Z',
+                            'message': {'id': f'm_{counts["reads"]}', 'role': 'company', 'author': {'type': 'human'}, 'text': 'Hello'}}],
+            })
+        return httpx.Response(404)
+
+    async def resolve(_host):
+        return ['93.184.216.34']
+
+    state_dir = tmp_path / 'state'
+    state_dir.mkdir(mode=0o700)
+    monkeypatch.setenv('POPPY_SINGLE_USER', '1')
+    monkeypatch.setenv('POPPY_TRUSTED_OPERATOR_TERMINAL', '1')
+    monkeypatch.setenv('POPPY_CLIENT_ID', 'https://agent.example/client.json')
+    monkeypatch.setenv('POPPY_USER_ID', 'user-1')
+    monkeypatch.setenv('POPPY_STATE_DIR', str(state_dir))
+    monkeypatch.setattr(console.sys.stdin, 'isatty', lambda: True)
+    monkeypatch.setattr(console.sys.stdout, 'isatty', lambda: True)
+    monkeypatch.setattr(console.fcntl, 'flock', lambda *a: None)
+    monkeypatch.setattr(poppy_agent, '_rate_limits', {})
+    monkeypatch.setattr(poppy_agent, '_resolve_addresses', resolve)
+    monkeypatch.setattr(poppy_agent, '_safe_client', lambda **_kw: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    monkeypatch.setattr(oauth_module, '_safe_client', lambda **_kw: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    monkeypatch.setattr(session_module, '_safe_client', lambda **_kw: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    monkeypatch.setattr(console, '_identity', lambda *a, **k: ('https://agent.example/client.json', signer, 'user-1', None))
+
+    tok = Tokens(
+        'tok-1', 'DPoP', 'ref-1', frozenset({'orders:read'}), dpop_key,
+        issuer='https://shop.example', client_id='https://agent.example/client.json',
+        resource=None, user_id='user-1',
+    )
+    stored = {
+        'domain': 'shop.example', 'issuer': 'https://shop.example',
+        'client_id': 'https://agent.example/client.json', 'user_id': 'user-1',
+        'grant_instance': 'grant-1', 'refresh_status': 'ready',
+    }
+    monkeypatch.setattr(console, '_read', lambda _p: copy.deepcopy(stored))
+    monkeypatch.setattr(console, '_unpack', lambda _v: tok)
+    async def fake_refresh(_flow, token, _stored, _root, _path, _domain, *, scopes, resource):
+        return token
+    monkeypatch.setattr(console, '_refresh_and_save', fake_refresh)
+    monkeypatch.setattr(console, '_words', lambda: 'Operator private message')
+
+    parent_cp = {
+        'version': 1, 'domain': 'shop.example', 'client_id': 'https://agent.example/client.json',
+        'issuer': 'https://shop.example', 'endpoint': 'https://shop.example/conversations',
+        'user_id': 'user-1', 'account_key': 'grant-1', 'conversation_id': 'cnv_parent',
+        'cursor': 'cur_p1', 'protocol_version': '1.0',
+    }
+    ref = cont_module.save('shop.example', parent_cp, {'scope': 'orders:read'})
+    with cont_module.claim('shop.example', ref) as r:
+        d = copy.deepcopy(r.data)
+        d['follow_up_ready'] = True
+        r.update(d)
+
+    def run_op(op: str):
+        monkeypatch.setattr('builtins.input', lambda _p='': op.upper())
+        with cont_module.claim('shop.example', ref) as rec:
+            asyncio.run(console.run_account_direct('shop.example', op, rec, tmp_path, tmp_path / 'cred.json', 0))
+
+    # 1. Bare 201 Response on open persists child_id + initial account-bound checkpoint with ready=False, intent=None
+    run_op('open')
+    with cont_module.claim('shop.example', ref) as rec:
+        direct_state = rec.data['direct']
+        assert counts['opens'] == 1
+        assert direct_state['status'] == 'open'
+        assert direct_state['ready'] is False
+        assert direct_state['intent'] is None
+        assert direct_state['child_id'] == 'cnv_acct_child'
+        assert direct_state['child_checkpoint']['account_key'] == 'grant-1'
+        assert direct_state['child_checkpoint']['cursor'] is None
+    assert '--direct read' in capsys.readouterr().out
+
+    # Cannot send before reading
+    with pytest.raises(console.DirectConsoleError, match='strict read is required'):
+        run_op('send')
+
+    # 2. --direct read resumes from initial cursor=None checkpoint, fetches EventPage, unlocks ready=True
+    run_op('read')
+    with cont_module.claim('shop.example', ref) as rec:
+        direct_state = rec.data['direct']
+        assert counts['reads'] == 1
+        assert direct_state['ready'] is True
+        assert direct_state['child_checkpoint']['cursor'] == 'cur_1'
+
+    # 3. Bare 202 Response on send persists ready=False, intent=None, retains cur_1, and requires --direct read
+    run_op('send')
+    with cont_module.claim('shop.example', ref) as rec:
+        direct_state = rec.data['direct']
+        assert counts['sends'] == 1
+        assert direct_state['status'] == 'open'
+        assert direct_state['ready'] is False
+        assert direct_state['intent'] is None
+        assert direct_state['child_checkpoint']['cursor'] == 'cur_1'
+    with pytest.raises(console.DirectConsoleError, match='strict read is required'):
+        run_op('send')
+    run_op('read')
+    with cont_module.claim('shop.example', ref) as rec:
+        assert rec.data['direct']['ready'] is True
+        assert rec.data['direct']['child_checkpoint']['cursor'] == 'cur_2'
+
+    # 4. Also verify auth._finalize_continuation_page keeps follow_up_ready=False & does NOT settle parent on bare Response
+    class _BareConv:
+        def acknowledge_events(self): pass
+        def export_checkpoint(self): return parent_cp
+    class _Rec:
+        def __init__(self, data):
+            self.data = data
+            self.consumed = False
+        def update(self, data): self.data = copy.deepcopy(data)
+        def consume(self): self.consumed = True
+
+    bare_rec = _Rec({
+        'checkpoint': parent_cp,
+        'authorization': {'scope': 'orders:read'},
+        'follow_up_pending': {'id': 'msg-1'},
+        'closed_observed': True,
+        'direct': {'status': 'closed_confirmed', 'intent': None},
+    })
+    auth_module._finalize_continuation_page(
+        Response({'conversation_id': 'cnv_parent'}),
+        _BareConv(),
+        bare_rec,
+        copy.deepcopy(bare_rec.data),
+        {'scope': 'orders:read'},
+        send_follow_up=True,
+    )
+    out = capsys.readouterr().out
+    assert bare_rec.consumed is False
+    assert 'follow_up_pending' not in bare_rec.data
+    assert bare_rec.data['follow_up_ready'] is False
+    assert bare_rec.data['closed_observed'] is True
+    assert bare_rec.data['direct'].get('parent_settled') is not True
+    assert 'continue reading' in out and '--send-follow-up' not in out

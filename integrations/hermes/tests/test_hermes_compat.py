@@ -1201,6 +1201,8 @@ def test_hermes_v2_tui_desktop_standalone_cli_and_non_local_blocking(monkeypatch
     poppy_hermes.register(desktop_ctx)
     review_resp = json.loads(desktop_ctx.commands["poppy-review"]("sess-x", session_id="sid-1", session_key="tui:sess-1", platform="desktop"))
     assert review_resp["error"] == "local_review_unavailable"
+    gui_bad_args = json.loads(desktop_ctx.commands["poppy-review"]("", session_id="sid-1", session_key="tui:sess-1", platform="gui"))
+    assert gui_bad_args["error"] == "invalid_input"
     bad_args = json.loads(desktop_ctx.commands["poppy-review"]("", session_id="sid-1", session_key="tui:sess-1", platform="desktop"))
     assert bad_args["error"] == "invalid_input"
 
@@ -1380,6 +1382,12 @@ def test_hermes_v2_host_isolation_live_config_multi_profile_and_unload_stateless
     res_no_state = json.loads(hctx.tools["poppy_catalog"]["handler"]({"domain": "shop.example", "query": "jacket"}))
     assert res_no_state["error"] == "identity_not_configured"
     assert "POPPY_STATE_DIR" in res_no_state["missing_configuration"]
+
+    # Unexpected non-collection profiles payload also fails closed requiring POPPY_STATE_DIR
+    profiles_state["profiles"] = None
+    res_bad_profiles = json.loads(hctx.tools["poppy_catalog"]["handler"]({"domain": "shop.example", "query": "jacket"}))
+    assert res_bad_profiles["error"] == "identity_not_configured"
+    assert "POPPY_STATE_DIR" in res_bad_profiles["missing_configuration"]
 
     for fn in unloads:
         fn()

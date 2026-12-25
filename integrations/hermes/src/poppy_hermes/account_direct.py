@@ -17,7 +17,7 @@ from poppy_agent.oauth import DeviceSignIn, parse_scopes
 
 from .auth import _identity, _read, _refresh_and_save, _unpack
 from .continuation import DirectConsoleError, claim
-from .direct import _delivered, _show, _words
+from .direct import _delivered, _initial_child_checkpoint, _is_event_page, _show, _words
 from .host import _get_config
 
 __all__ = ["run_account_direct"]
@@ -62,7 +62,25 @@ def _build_direct_request(child, operation, parent, parent_id, state, retry_open
 
 def _record_direct_page(page, child, operation, state, data, receipt):
     _delivered(child, page, account_bound=True)
-    if any(event.get('type') == 'authorization' for event in page.events):
+    if not _is_event_page(page):
+        if not isinstance(child.conversation_id, str) or not child.conversation_id:
+            raise ValueError('Direct conversation ID is missing')
+        state['status'] = 'draining' if state.get('status') in ('closing', 'draining') else 'open'
+        state['ready'] = False
+        state['intent'] = None
+        state['child_id'] = child.conversation_id
+        try:
+            state['child_checkpoint'] = child.export_checkpoint()
+        except ValueError:
+            state['child_checkpoint'] = _initial_child_checkpoint(
+                child, data['checkpoint'], account_key=data['checkpoint'].get('account_key')
+            )
+        data['direct'] = state
+        receipt.update(data)
+        print('Request accepted; use --direct read to read the company response.')
+        return
+    events = getattr(page, 'events', [])
+    if any(event.get('type') == 'authorization' for event in events):
         state['authorization_pending'] = True
     closed = getattr(page, 'closed', False)
     more = getattr(page, 'has_more', False) or getattr(page, 'working', False)
@@ -72,7 +90,7 @@ def _record_direct_page(page, child, operation, state, data, receipt):
     if pending.get('operation') == 'send':
         if any(e.get('type') == 'message' and isinstance(e.get('message'), dict)
                and e['message'].get('id') == pending['id'] and e['message'].get('role') == 'user'
-               and e['message'].get('author', {}).get('type') == 'human' for e in page.events):
+               and e['message'].get('author', {}).get('type') == 'human' for e in events):
             state['intent'] = None
     if closed and not more:
         # Closure alone does not prove whether an earlier send was delivered.

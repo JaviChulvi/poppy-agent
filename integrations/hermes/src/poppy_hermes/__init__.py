@@ -349,9 +349,9 @@ def register(ctx: Any) -> None:
                     return True
                 if isinstance(active, str) and active and active != "default":
                     return True
-                if isinstance(profiles, (list, tuple, set)) and len(profiles) > 1:
+                if not isinstance(profiles, (list, tuple, set)):
                     return True
-                return False
+                return len(profiles) > 1
             return True
         return False
 
@@ -419,13 +419,18 @@ def register(ctx: Any) -> None:
         if _is_unloaded():
             return json.dumps({'success': False, 'error': 'plugin_unloaded'})
         try:
+            if platform == 'gui':
+                platform = 'desktop'
             if platform not in ('local', 'cli', 'tui', 'desktop'):
                 raise ValueError
             origin = _local_origin(session_id, ctx=ctx, expected_platform=platform)
             if origin is None or origin[0] != session_key:
                 raise ValueError
             if source is not None:
-                if _source_platform(source) != platform:
+                src_platform = _source_platform(source)
+                if src_platform == 'gui':
+                    src_platform = 'desktop'
+                if src_platform != platform:
                     raise ValueError
                 src_profile = getattr(source, 'profile', None)
                 if src_profile is not None and (not isinstance(src_profile, str) or (src_profile and src_profile != origin[2])):
