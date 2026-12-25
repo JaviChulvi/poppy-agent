@@ -124,7 +124,7 @@ from poppy_agent.oauth import (
 
 ## Error Hierarchy
 
-All public SDK-defined exception classes inherit from `PoppyError`, and all conversation/feedback indeterminate-delivery exception classes inherit from `OutcomeUnknownError(PoppyError)` (public entry points can also raise standard exceptions such as `ValueError` or `OSError` for invalid inputs or local I/O errors):
+All public SDK-defined exception classes inherit from `PoppyError`, and all conversation/feedback/MCP indeterminate-delivery exception classes inherit from `OutcomeUnknownError(PoppyError)` (public entry points can also raise standard exceptions such as `ValueError` or `OSError` for invalid inputs or local I/O errors):
 
 ```text
 PoppyError

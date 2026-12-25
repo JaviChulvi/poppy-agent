@@ -54,15 +54,20 @@ def _is_event_page(page: Any) -> TypeGuard[EventPage]:
     return isinstance(page, EventPage) or (hasattr(page, 'closed') and hasattr(page, 'has_more') and hasattr(page, 'working'))
 
 
-def _initial_child_checkpoint(child: Any, parent_checkpoint: dict[str, Any]) -> dict[str, Any]:
+def _initial_child_checkpoint(
+    child: Any,
+    parent_checkpoint: dict[str, Any],
+    *,
+    account_key: str | None = None,
+) -> dict[str, Any]:
     return {
         'version': 1,
-        'domain': child.domain,
-        'client_id': child.client_id,
-        'issuer': child.issuer,
-        'endpoint': child.endpoint,
-        'user_id': child.user_id,
-        'account_key': None,
+        'domain': getattr(child, 'domain', parent_checkpoint['domain']),
+        'client_id': getattr(child, 'client_id', parent_checkpoint['client_id']),
+        'issuer': getattr(child, 'issuer', parent_checkpoint['issuer']),
+        'endpoint': getattr(child, 'endpoint', parent_checkpoint['endpoint']),
+        'user_id': getattr(child, 'user_id', parent_checkpoint['user_id']),
+        'account_key': account_key,
         'conversation_id': child.conversation_id,
         'cursor': None,
         'protocol_version': getattr(child, 'selected_version', parent_checkpoint['protocol_version']),

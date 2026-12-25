@@ -779,12 +779,16 @@ def _prepare_continuation_grant(stored, data, authorization, required, conversat
 
 
 def _finalize_continuation_page(page, conversation, receipt, data, authorization, send_follow_up):
+    from .direct import _is_event_page
+
     output = json.dumps(page.model_dump(mode='json', exclude_none=True), ensure_ascii=True)
     # The SDK bounds wire pages to 1 MiB. Allow JSON escaping for terminal display.
     if len(output) > 7 * 1024 * 1024:
         raise ValueError('Conversation response is too large to display safely')
     print('Private conversation result:', output, flush=True)
-    requests = [event for event in getattr(page, 'events', []) if event.get('type') == 'authorization']
+    is_page = _is_event_page(page)
+    events = getattr(page, 'events', []) if is_page else []
+    requests = [event for event in events if event.get('type') == 'authorization']
     if requests and data.pop('fresh_authorization', None) is not None:
         receipt.update(data)
     if len(requests) > 1:
@@ -799,12 +803,12 @@ def _finalize_continuation_page(page, conversation, receipt, data, authorization
                                  'error': event['error'], 'event_id': event['id']}
     child = data.get('direct')
     if isinstance(child, dict):
-        for event in getattr(page, 'events', []):
+        for event in events:
             if (event.get('type') == 'direct_closed' and child.get('child_id')
                     and event.get('conversation_id') == child['child_id']
                     and child.get('status') in ('opening', 'open', 'closing')):
                 child['status'] = 'draining'
-        if (child.get('status') == 'closed_confirmed' and not child.get('intent') and not requests
+        if (is_page and child.get('status') == 'closed_confirmed' and not child.get('intent') and not requests
                 and not getattr(page, 'working', False) and not getattr(page, 'has_more', False)):
             child['parent_settled'] = True
     conversation.acknowledge_events()
@@ -815,23 +819,24 @@ def _finalize_continuation_page(page, conversation, receipt, data, authorization
                     and event['message'].get('id') == pending.get('id')
                     and event['message'].get('role') == 'user'
                     and event['message'].get('author', {}).get('type') == 'agent'
-                    for event in getattr(page, 'events', []))
+                    for event in events)
     if send_follow_up or confirmed:
         data.pop('follow_up_pending', None)
-    if getattr(page, 'closed', False):
-        data['closed_observed'] = True
-    elif not getattr(page, 'has_more', False):
-        data.pop('closed_observed', None)
-    data['follow_up_ready'] = not (requests or data.get('closed_observed')
-                                    or getattr(page, 'working', False) or getattr(page, 'has_more', False))
+    if is_page:
+        if getattr(page, 'closed', False):
+            data['closed_observed'] = True
+        elif not getattr(page, 'has_more', False):
+            data.pop('closed_observed', None)
+    incomplete = not is_page or getattr(page, 'working', False) or getattr(page, 'has_more', False)
+    data['follow_up_ready'] = not (requests or data.get('closed_observed') or incomplete)
     receipt.update(data)
-    if (getattr(page, 'closed', False) and not (getattr(page, 'working', False) or getattr(page, 'has_more', False))
+    if (is_page and getattr(page, 'closed', False) and not incomplete
             and (data.get('direct') is None or (isinstance(data['direct'], dict) and data['direct'].get('status') == 'closed_confirmed' and data['direct'].get('parent_settled') is True and not data['direct'].get('intent')))):
         receipt.consume()
         print('The company reports this conversation closed.')
     elif requests:
         print('The company requested authorization; a new scope review is required before another read.')
-    elif getattr(page, 'working', False) or getattr(page, 'has_more', False):
+    elif incomplete:
         print('The company reply is incomplete; repeat with the same reference to continue reading.')
     else:
         print('The reference remains available for another private read until it expires.')
