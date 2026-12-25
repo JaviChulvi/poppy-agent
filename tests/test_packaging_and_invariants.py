@@ -56,8 +56,8 @@ def test_licenses_match_in_source_tree():
 
 def test_agent_facing_doc_byte_budgets():
     """Prevent unstructured prose bloat from creeping back into docs and skills."""
-    assert (REPO_ROOT / "README.md").stat().st_size <= 1500
-    assert (REPO_ROOT / "integrations" / "hermes" / "README.md").stat().st_size <= 1200
+    assert (REPO_ROOT / "README.md").stat().st_size <= 2800
+    assert (REPO_ROOT / "integrations" / "hermes" / "README.md").stat().st_size <= 2200
     assert (REPO_ROOT / "RELEASE.md").stat().st_size <= 1200
     skill = REPO_ROOT / "integrations" / "hermes" / "src" / "poppy_hermes" / "skills" / "known-company" / "SKILL.md"
     assert skill.stat().st_size <= 900

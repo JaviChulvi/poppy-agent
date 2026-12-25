@@ -43,6 +43,7 @@ from poppy_agent.conversation import (
     Signer,
     UnsupportedConversation,
 )
+from poppy_agent.identity import read_private_key_bytes
 from poppy_agent.oauth import is_valid_scope
 
 __all__ = [
@@ -77,7 +78,6 @@ _CONFIG_SNAPSHOT: ContextVar[dict[str, str | None] | None] = ContextVar("_poppy_
 _MULTIPLEX_SNAPSHOT: ContextVar[bool | None] = ContextVar("_poppy_multiplex_snapshot", default=None)
 _SCOPE_SNAPSHOT: ContextVar[tuple[Any, ...] | None] = ContextVar("_poppy_scope_snapshot", default=None)
 _SCOPE_ACTIVE: ContextVar[bool] = ContextVar("_poppy_scope_active", default=False)
-_MAX_PRIVATE_KEY_BYTES = 65536
 _RETIRING_LOCK = threading.Lock()
 _RETIRING_HOSTS: set[Any] = set()
 
@@ -403,37 +403,6 @@ def _private_lock_fd(path: Path, *, error_message: str) -> Iterator[int]:
         os.close(fd)
 
 
-def _read_private_key_bytes(path_value: str) -> bytes:
-    """Open the immediate parent directory and key file with O_NOFOLLOW + O_NONBLOCK and verify
-    owner/0o077/S_ISREG/size via fstat (does not reject OS ancestor symlinks like /var -> /private/var)."""
-    key_path = Path(path_value)
-    if not key_path.name or key_path.name in (".", ".."):
-        raise ValueError("Private key path is invalid")
-    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW
-    dir_fd = os.open(key_path.parent, dir_flags)
-    try:
-        parent_info = os.fstat(dir_fd)
-        if not stat.S_ISDIR(parent_info.st_mode) or parent_info.st_uid != os.getuid() or parent_info.st_mode & 0o077:
-            raise ValueError("Private key directory is not private")
-        key_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
-        fd = os.open(key_path.name, key_flags, dir_fd=dir_fd)
-    finally:
-        os.close(dir_fd)
-    try:
-        info = os.fstat(fd)
-        if not _is_private_regular(info) or info.st_size > _MAX_PRIVATE_KEY_BYTES:
-            raise ValueError("Private key file is not private")
-        with os.fdopen(fd, "rb") as handle:
-            fd = -1
-            data = handle.read(_MAX_PRIVATE_KEY_BYTES + 1)
-    finally:
-        if fd >= 0:
-            os.close(fd)
-    if len(data) > _MAX_PRIVATE_KEY_BYTES:
-        raise ValueError("Private key file is too large")
-    return data
-
-
 def _identity(domain, *, destinations_env="POPPY_CONVERSATION_DESTINATIONS"):
     if not identity_configured():
         raise ValueError("Identity not configured")
@@ -443,7 +412,7 @@ def _identity(domain, *, destinations_env="POPPY_CONVERSATION_DESTINATIONS"):
         key_id = _get_config("POPPY_KEY_ID")
         if not key_path or not key_id:
             raise ValueError("Identity not configured")
-        loaded_key = load_pem_private_key(_read_private_key_bytes(key_path), password=None)
+        loaded_key = load_pem_private_key(read_private_key_bytes(key_path), password=None)
         if not (
             isinstance(loaded_key, rsa.RSAPrivateKey)
             or (isinstance(loaded_key, ec.EllipticCurvePrivateKey) and isinstance(loaded_key.curve, ec.SECP256R1))
