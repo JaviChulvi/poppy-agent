@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import dataclasses
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -23,25 +24,75 @@ def _wrap_state(conversation, **overrides):
         _current_scope_key,
         _remote_policy_key,
     )
-    fields = {f.name: getattr(conversation, f.name) for f in dataclasses.fields(_ConversationState)
-              if f.name != "conversation" and hasattr(conversation, f.name)}
+    fields = {
+        f.name: getattr(conversation, f.name)
+        for f in dataclasses.fields(_ConversationState)
+        if f.name != "conversation" and hasattr(conversation, f.name)
+    }
     fields.setdefault("scope_owner", _current_scope_key())
     fields.setdefault("remote_policy", _remote_policy_key("POPPY_CONVERSATION_DESTINATIONS"))
     fields.update(overrides)
     return _ConversationState(conversation=conversation, **fields)
 
 
-def _session_ctx(*, platform="local", key="local:test", profile="default"):
+def _session_ctx(
+    *,
+    platform: str = "local",
+    key: str = "local:test",
+    profile: str | None = "default",
+    origin: Any = None,
+    ident: dict[str, Any] | None = None,
+    surface: str = "gateway",
+    role: str | None = None,
+    source: str | None = None,
+    delegated: Any = False,
+    fork: Any = "",
+    cron: Any = None,
+    sessions_get: Any = None,
+    commands: bool = False,
+    skills: bool = False,
+    unload: bool = False,
+    declared_secrets: dict[str, str] | None = None,
+    sdk_profiles_value: tuple[list[str], str] | None = None,
+):
     class Context:
         profile_name = profile
+
         def __init__(self):
-            self.tools = {}
-            self.sessions = SimpleNamespace(identity=lambda: {"platform": platform, "key": key, "origin": None})
-        def session_surface(self): return "gateway"
-        def in_delegated_child(self): return False
-        def fork_origin(self): return ""
+            self.tools: dict[str, Any] = {}
+            self.commands: dict[str, Any] = {}
+            self.skills: dict[str, Any] = {}
+            self.unload_callbacks: list[Any] = []
+            sess_attrs: dict[str, Any] = {
+                "identity": (lambda: dict(ident)) if ident is not None else (lambda: {"platform": platform, "key": key, "origin": origin})
+            }
+            if sessions_get is not None:
+                sess_attrs["get"] = sessions_get
+            self.sessions = SimpleNamespace(**sess_attrs)
+
+        def session_surface(self): return surface
+        def in_delegated_child(self): return delegated() if callable(delegated) else delegated
+        def fork_origin(self): return fork() if callable(fork) else fork
         def register_tool(self, **kwargs): self.tools[kwargs["name"]] = kwargs
-    return Context()
+
+    ctx = Context()
+    if role is not None:
+        ctx.process_role = lambda: role  # type: ignore[attr-defined]
+    if source is not None:
+        ctx.session_source = lambda: source  # type: ignore[attr-defined]
+    if cron is not None:
+        ctx.current_cron_execution = lambda: cron  # type: ignore[attr-defined]
+    if commands:
+        ctx.register_command = lambda name, handler, **kwargs: ctx.commands.__setitem__(name, {"handler": handler, **kwargs})  # type: ignore[attr-defined]
+    if skills:
+        ctx.register_skill = lambda name, path: ctx.skills.__setitem__(name, path)  # type: ignore[attr-defined]
+    if unload:
+        ctx.on_unload = lambda fn: ctx.unload_callbacks.append(fn)  # type: ignore[attr-defined]
+    if declared_secrets is not None:
+        ctx.declared_secret = lambda name: declared_secrets.get(name)  # type: ignore[attr-defined]
+    if sdk_profiles_value is not None:
+        ctx.sdk_profiles = lambda: sdk_profiles_value  # type: ignore[attr-defined]
+    return ctx
 
 
 @pytest.fixture
@@ -57,6 +108,26 @@ def wrap_state():
 @pytest.fixture
 def session_ctx():
     return _session_ctx
+
+
+@pytest.fixture
+def configure_env(monkeypatch):
+    def _configure(**overrides: str | None) -> None:
+        defaults: dict[str, str | None] = {
+            "POPPY_SINGLE_USER": "1",
+            "POPPY_CLIENT_ID": "client",
+            "POPPY_KEY_PATH": "key",
+            "POPPY_KEY_ID": "kid",
+            "POPPY_USER_ID": "user",
+        }
+        defaults.update(overrides)
+        for key, value in defaults.items():
+            if value is None:
+                monkeypatch.delenv(key, raising=False)
+            else:
+                monkeypatch.setenv(key, value)
+
+    return _configure
 
 
 @pytest.fixture(autouse=True)

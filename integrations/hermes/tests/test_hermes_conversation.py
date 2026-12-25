@@ -781,10 +781,6 @@ def test_conversation_start_routes_only_supported_protocol(monkeypatch, version,
     from types import SimpleNamespace
 
     import poppy_hermes as module
-    class Context:
-        tools = {}
-        def register_tool(self, **kwargs):
-            self.tools[kwargs["name"]] = kwargs
     ctx = session_ctx()
     module.register(ctx)
     company = SimpleNamespace(protocol_version=version, interfaces={"agent": {"protocols": protocols}})

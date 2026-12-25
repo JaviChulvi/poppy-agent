@@ -14,8 +14,26 @@ from urllib.parse import quote, urljoin, urlsplit
 import httpx
 import jsonschema
 
-from . import PoppyError, _authorize_cross_host, _authorize_url, _fetch, _safe_client
-from .oauth import _SCOPE_LIST, OAuthError, Tokens, _resource_for_server
+from . import (
+    DiscoveryError,
+    PoppyError,
+    _authorize_cross_host,
+    _authorize_url,
+    _fetch,
+    _is_compatible_version,
+    _is_https_url,
+    _parse_rfc3339,
+    _safe_client,
+)
+from .oauth import (
+    _SCOPE_LIST,
+    OAuthError,
+    Tokens,
+    _resource_for_server,
+    _token_binding,
+    _valid_session_tokens,
+)
+from .session import _parse_auth_challenges
 
 if TYPE_CHECKING:
     from . import DiscoveryResult
@@ -67,19 +85,8 @@ _MAX_EXPANDED_PARAM_BYTES = 131072
 _MAX_INT_BITS = 1024
 _UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", re.ASCII)
 _DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", re.ASCII)
-_DATETIME_RE = re.compile(
-    r"([0-9]{4})-([0-9]{2})-([0-9]{2})[Tt]([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.[0-9]{1,9})?(?:[Zz]|([+-])([0-9]{2}):([0-9]{2}))",
-    re.ASCII,
-)
-_SUPPORTED_FORMATS = {
-    ("integer", "int32"),
-    ("integer", "int64"),
-    ("number", "float"),
-    ("number", "double"),
-    ("string", "uuid"),
-    ("string", "date"),
-    ("string", "date-time"),
-}
+_SUPPORTED_FORMATS = {("integer", "int32"), ("integer", "int64"), ("number", "float"), ("number", "double"),
+    ("string", "uuid"), ("string", "date"), ("string", "date-time")}
 
 
 class OpenAPIError(PoppyError, ValueError):
@@ -228,23 +235,11 @@ def _check_format(kind, fmt, value):
         except ValueError:
             return False
     if kind == "string" and fmt == "date-time":
-        match = _DATETIME_RE.fullmatch(value)
-        if match is None:
-            return False
         try:
-            datetime.datetime(
-                int(match.group(1)),
-                int(match.group(2)),
-                int(match.group(3)),
-                int(match.group(4)),
-                int(match.group(5)),
-                int(match.group(6)),
-            )
+            _parse_rfc3339(value)
+            return True
         except ValueError:
             return False
-        if match.group(7) is not None and (int(match.group(8)) > 23 or int(match.group(9)) > 59):
-            return False
-        return True
     return False
 
 
@@ -397,21 +392,10 @@ def _parameters_with_size(document, path, operation, version="1.0"):
     return params, op_bytes
 
 
-def _parameters(document, path, operation, version="1.0"):
-    params, _ = _parameters_with_size(document, path, operation, version)
-    return params
-
-
 class ReadOnlyAPI:
     """A selected advertised description; all operation and response data is untrusted."""
-    def __init__(
-        self,
-        session: SignedOutSession | None,
-        document: dict[str, Any],
-        description_url: str,
-        *,
-        protocol_version: str | None = None,
-    ) -> None:
+    def __init__(self, session: SignedOutSession | None, document: dict[str, Any], description_url: str, *,
+        protocol_version: str | None = None) -> None:
         self.session, self.document, self.description_url = session, document, description_url
         company_version = protocol_version or getattr(getattr(session, "company", None), "protocol_version", "1.0")
         self.version = "0.4" if company_version == "0.4" else "1.0"
@@ -431,36 +415,25 @@ class ReadOnlyAPI:
         return url
 
     @classmethod
-    async def load(
-        cls,
-        session: SignedOutSession,
-        *,
-        api_index: int = 0,
-        authorize_destination: Callable[[str], bool] | None = None,
-    ) -> ReadOnlyAPI:
+    async def load(cls, session: SignedOutSession, *, api_index: int = 0,
+        authorize_destination: Callable[[str], bool] | None = None) -> ReadOnlyAPI:
         url = cls._description_url(session.company, api_index)
         host = urlsplit(session.company.source_url).hostname or ""
-        await _authorize_cross_host(
-            url,
-            host,
-            authorize_destination,
-            OpenAPIError("Description destination requires operator authorization"),
-        )
+        await _authorize_cross_host(url, host, authorize_destination,
+            OpenAPIError("Description destination requires operator authorization"))
         async with _safe_client() as client:
             document, _ = await _fetch(client, url, None)
         return cls(session, document, url)
 
     @classmethod
-    async def inspect(
-        cls,
-        company: DiscoveryResult,
-        *,
-        api_index: int = 0,
-        operation_id: str | None = None,
-        authorize_destination: Callable[[str], bool] | None = None,
-    ) -> OpenAPIInspectionResult:
+    async def inspect(cls, company: DiscoveryResult, *, api_index: int = 0, operation_id: str | None = None,
+        authorize_destination: Callable[[str], bool] | None = None) -> OpenAPIInspectionResult:
         """Inspect a public advertised description, without a Session or operation request."""
-        if not isinstance(company.protocol_version, str) or not (company.protocol_version == "0.4" or re.fullmatch(r"1\.(0|[1-9][0-9]*)", company.protocol_version)):
+        try:
+            compatible = _is_compatible_version(company.protocol_version)
+        except DiscoveryError:
+            compatible = False
+        if not compatible:
             raise OpenAPIError("OpenAPI inspection requires Poppy 0.4 or 1.x")
         if operation_id is not None and (not isinstance(operation_id, str) or not operation_id or len(operation_id) > 200):
             raise OpenAPIError("Invalid operation ID")
@@ -474,8 +447,9 @@ class ReadOnlyAPI:
         count = 0
         budget = [0]
         truncated = [False]
-        for key, operations in (("anonymous_operations", api._iter_operations(account=False, operation_id=operation_id, budget=budget, truncated=truncated)),
-                                ("account_operations", api._iter_operations(account=True, operation_id=operation_id, budget=budget, truncated=truncated))):
+        for key, operations in (
+            ("anonymous_operations", api._iter_operations(account=False, operation_id=operation_id, budget=budget, truncated=truncated, operations=operations_by_id)),
+            ("account_operations", api._iter_operations(account=True, operation_id=operation_id, budget=budget, truncated=truncated, operations=operations_by_id))):
             for operation in operations:
                 spec = operations_by_id[operation["operation_id"]][2]
                 security = spec.get("security", document.get("security"))
@@ -516,13 +490,16 @@ class ReadOnlyAPI:
             raise OpenAPIError("Server variables are unsupported")
         server = urljoin(self.description_url, server)
         parsed = urlsplit(server)
-        if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment or parsed.port not in (None, 443) or not re.fullmatch(r"/[A-Za-z0-9_./~-]*|", parsed.path) or any(part in (".", "..") for part in parsed.path.split("/")):
+        if (not _is_https_url(server, allow_query=False)
+                or not re.fullmatch(r"/[A-Za-z0-9_./~-]*|", parsed.path)
+                or any(part in (".", "..") for part in parsed.path.split("/"))):
             raise OpenAPIError("Invalid server URL")
         return server
 
-    def _iter_operations(self, *, account, operation_id=None, budget=None, truncated=None):
+    def _iter_operations(self, *, account, operation_id=None, budget=None, truncated=None, operations=None):
         budget = [0] if budget is None else budget
-        for name, (path, entry, spec) in self._operations().items():
+        source = self._operations() if operations is None else operations
+        for name, (path, entry, spec) in source.items():
             if operation_id is not None and name != operation_id:
                 continue
             try:
@@ -562,51 +539,30 @@ class ReadOnlyAPI:
         """List interpretable OAuth GETs, their scope alternatives and runtime support."""
         return cast(list[OpenAPIAccountOperationSummary], list(self._iter_operations(account=True)))
 
-    async def get(
-        self,
-        operation_id: str,
-        parameters: dict[str, Any] | None = None,
-        *,
-        authorize_destination: Callable[[str], bool] | None = None,
-    ) -> SessionResponse:
+    async def get(self, operation_id: str, parameters: dict[str, Any] | None = None, *,
+        authorize_destination: Callable[[str], bool] | None = None) -> SessionResponse:
         return await self._get(operation_id, parameters, authorize_destination=authorize_destination)
 
-    async def signed_in_get(
-        self,
-        operation_id: str,
-        tokens: Tokens,
-        parameters: dict[str, Any] | None = None,
-        *,
+    async def signed_in_get(self, operation_id: str, tokens: Tokens, parameters: dict[str, Any] | None = None, *,
         authorize_account: Callable[[str], bool],
-        authorize_destination: Callable[[str], bool] | None = None,
-    ) -> SessionResponse:
+        authorize_destination: Callable[[str], bool] | None = None) -> SessionResponse:
         """Read one approved OAuth operation using the existing Session and coverage."""
-        if authorize_account is None:
+        if not callable(authorize_account):
             raise OpenAPIError('Account use requires host authorization')
         return await self._get(operation_id, parameters, authorize_destination=authorize_destination,
                                tokens=tokens, authorize_account=authorize_account)
 
-    async def challenge_signed_in_get(
-        self,
-        operation_id: str,
-        tokens: Tokens,
-        parameters: dict[str, Any] | None = None,
-        *,
-        authorize_account: Callable[[str, frozenset[str]], bool],
-        authorize_destination: Callable[[str], bool] | None = None,
-    ) -> SessionResponse:
+    async def challenge_signed_in_get(self, operation_id: str, tokens: Tokens,
+        parameters: dict[str, Any] | None = None, *, authorize_account: Callable[[str, frozenset[str]], bool],
+        authorize_destination: Callable[[str], bool] | None = None) -> SessionResponse:
         """Probe a declared Bearer alternative and use a token only after host approval."""
         if not callable(authorize_account):
             raise OpenAPIError('Account use requires host authorization')
         return await self._get(operation_id, parameters, authorize_destination=authorize_destination,
                                tokens=tokens, authorize_account=authorize_account, challenge=True)
 
-    async def resource_for(
-        self,
-        operation_id: str,
-        *,
-        authorize_destination: Callable[[str], bool] | None = None,
-    ) -> str | None:
+    async def resource_for(self, operation_id: str, *,
+        authorize_destination: Callable[[str], bool] | None = None) -> str | None:
         """Return the resource argument needed for a token for an advertised GET."""
         if self.session is None:
             raise OpenAPIError('OpenAPI session is required')
@@ -616,12 +572,8 @@ class ReadOnlyAPI:
         _, entry, spec = operation
         server = self._server(entry, spec)
         expected_host = urlsplit(self.session.company.source_url).hostname or ""
-        await _authorize_cross_host(
-            server,
-            expected_host,
-            authorize_destination,
-            OpenAPIError('API destination requires operator authorization'),
-        )
+        await _authorize_cross_host(server, expected_host, authorize_destination,
+            OpenAPIError('API destination requires operator authorization'))
         return await self._resource_for_server(server)
 
     async def _resource_for_server(self, server):
@@ -633,49 +585,19 @@ class ReadOnlyAPI:
             message = 'Invalid protected resource metadata' if exc.code == 'invalid_metadata' else 'Resource issuer is not the company issuer'
             raise OpenAPIError(message) from exc
 
-    async def _get(self, operation_id, parameters=None, *, authorize_destination=None, tokens=None, authorize_account=None, challenge=False):
-        if self.session is None:
-            raise OpenAPIError('OpenAPI session is required')
-        operation = self._operations().get(operation_id)
-        if operation is None:
-            raise OpenAPIError("Unknown GET operation")
-        path, entry, spec = operation
-        security = spec.get("security", self.document.get("security"))
-        if tokens is None and None not in _security_options(self.document, security):
-            raise OpenAPIError("Operation requires authentication")
-        if tokens is not None:
-            if self.version == "0.4":
-                raise OpenAPIError("Account reads require Poppy 1.x")
-            if not isinstance(tokens, Tokens):
-                raise OpenAPIError('Unsupported account authorization')
-            options = [set(option) for option in _security_options(self.document, security) if option is not None]
-            if not challenge and (not options or not any(option <= tokens.scopes for option in options)):
-                raise OpenAPIError('Account scope is insufficient or unsupported')
-            if challenge:
-                token_scheme = tokens.token_type.lower() if isinstance(tokens.token_type, str) else ''
-                if (token_scheme not in ('bearer', 'dpop')
-                        or (token_scheme == 'dpop' and tokens.dpop_key is None)
-                        or not _challenge_supported(self.document, security, token_type=token_scheme)):
-                    raise OpenAPIError('Unsupported Bearer alternative')
-                if not tokens.scopes <= tokens.grant_scopes:
-                    raise OpenAPIError('Token exceeds its grant')
-            from .oauth import _token_binding
-            binding = _token_binding(tokens, self.session)
-            if (tokens.issuer != self.session.company.identifier or tokens.client_id != self.session.client_id
-                    or not tokens.user_id or tokens.user_id != self.session.user_id
-                    or tokens.refresh_status != 'ready'):
-                raise OpenAPIError('Account is not valid for this session')
+    def _build_request_target(self, path: str, entry: dict[str, Any], spec: dict[str, Any],
+        parameters: dict[str, Any] | None) -> tuple[str, str, dict[str, Any]]:
         server = self._server(entry, spec)
         values = {} if parameters is None else parameters
         if not isinstance(values, dict) or len(values) > 30:
             raise OpenAPIError("Invalid parameters")
-        definitions = _parameters(self.document, entry, spec, self.version)
+        definitions, _ = _parameters_with_size(self.document, entry, spec, self.version)
         if not _valid_path(path, definitions):
             raise OpenAPIError("Invalid operation path")
         if set(values) - {p["name"] for p in definitions}:
             raise OpenAPIError("Unknown parameter")
         is_30 = _is_openapi_30(self.document)
-        query = {}
+        query: dict[str, Any] = {}
         for param in definitions:
             name, schema = param["name"], param["schema"]
             if name not in values:
@@ -710,24 +632,51 @@ class ReadOnlyAPI:
                 query[name] = str(value).lower() if isinstance(value, bool) else value
         if "{" in path or "}" in path or any(part in (".", "..") for part in path.split("/")) or "\\" in path or "//" in path:
             raise OpenAPIError("Invalid operation path")
-        url = server.rstrip("/") + path
+        return server, server.rstrip("/") + path, query
+
+    async def _get(self, operation_id, parameters=None, *, authorize_destination=None, tokens=None, authorize_account=None, challenge=False):
+        if self.session is None:
+            raise OpenAPIError('OpenAPI session is required')
+        operation = self._operations().get(operation_id)
+        if operation is None:
+            raise OpenAPIError("Unknown GET operation")
+        path, entry, spec = operation
+        security = spec.get("security", self.document.get("security"))
+        if tokens is None and None not in _security_options(self.document, security):
+            raise OpenAPIError("Operation requires authentication")
+        binding: tuple[Any, ...] | None = None
+        if tokens is not None:
+            if self.version == "0.4":
+                raise OpenAPIError("Account reads require Poppy 1.x")
+            if not isinstance(tokens, Tokens):
+                raise OpenAPIError('Unsupported account authorization')
+            options = [set(option) for option in _security_options(self.document, security) if option is not None]
+            if not challenge and (not options or not any(option <= tokens.scopes for option in options)):
+                raise OpenAPIError('Account scope is insufficient or unsupported')
+            if challenge:
+                token_scheme = tokens.token_type.lower() if isinstance(tokens.token_type, str) else ''
+                if (token_scheme not in ('bearer', 'dpop')
+                        or (token_scheme == 'dpop' and tokens.dpop_key is None)
+                        or not _challenge_supported(self.document, security, token_type=token_scheme)):
+                    raise OpenAPIError('Unsupported Bearer alternative')
+                if not tokens.scopes <= tokens.grant_scopes:
+                    raise OpenAPIError('Token exceeds its grant')
+            if not _valid_session_tokens(tokens, issuer=self.session.company.identifier,
+                client_id=self.session.client_id, user_id=self.session.user_id):
+                raise OpenAPIError('Account is not valid for this session')
+            binding = _token_binding(tokens, self.session)
+        server, url, query = self._build_request_target(path, entry, spec, parameters)
         expected_host = urlsplit(self.session.company.source_url).hostname or ""
-        await _authorize_cross_host(
-            url,
-            expected_host,
-            authorize_destination,
-            OpenAPIError("API destination requires operator authorization"),
-        )
+        await _authorize_cross_host(url, expected_host, authorize_destination,
+            OpenAPIError("API destination requires operator authorization"))
         target = str(httpx.URL(url).copy_merge_params(query))
         if tokens is not None:
             if challenge:
-                from .session import _parse_auth_challenges
                 response = await self.session._request('GET', url, params=query,
                     authorize_url=lambda candidate: candidate == target, capture_challenge=True)
                 header = response.headers.get('www-authenticate', '') if response.headers else ''
                 parsed = _parse_auth_challenges(header, detect_duplicates=True) if (
-                    response.status_code == 401 and isinstance(header, str) and 0 < len(header) <= 2048
-                ) else []
+                    response.status_code == 401 and isinstance(header, str) and 0 < len(header) <= 2048) else []
                 scopes: list[str] = []
                 if parsed:
                     preferred = tokens.token_type.lower()

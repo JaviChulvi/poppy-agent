@@ -7,7 +7,11 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
 from referencing import Registry, Resource
 
+import poppy_agent.ask as ask_module
+import poppy_agent.catalog as catalog_module
 from poppy_agent import ask, catalog, session
+from poppy_agent._ask_result import parse_ask_response
+from poppy_agent._page_content import extract_page_content
 from poppy_agent.conversation import ProtocolError, Signer
 
 
@@ -194,3 +198,78 @@ def test_ask_supports_ucp_supported_versions_and_listed_mcp_negotiation(monkeypa
         answer = asyncio.run(ask.ask_business('example.com', 'Do you ship worldwide?', **kwargs))
         assert answer.answer == 'Ships worldwide.'
         assert seen_versions == [('notify', server_version), ('call', server_version), ('DELETE', server_version)]
+
+
+def test_ucp_cancelled_owner_does_not_cancel_waiters_and_ask_hardening(monkeypatch):
+    """Verify _cached_schema_registry owner cancellation recovery, Ask HTTPS link filter, and HTML5 hidden extraction."""
+    monkeypatch.setattr(catalog_module, "_registry_cache", {})
+    monkeypatch.setattr(catalog_module, "_registry_pending", {})
+    entered = asyncio.Event()
+    calls = 0
+
+    async def slow_load(_client, _roots):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            entered.set()
+            await asyncio.sleep(5)
+        return ("registry", {})
+
+    monkeypatch.setattr(catalog_module, "_schema_registry", slow_load)
+
+    async def run():
+        t1 = asyncio.create_task(catalog_module._cached_schema_registry(object(), [catalog_module.SCHEMA]))
+        await entered.wait()
+        t2 = asyncio.create_task(catalog_module._cached_schema_registry(object(), [catalog_module.SCHEMA]))
+        await asyncio.sleep(0)
+        t1.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t1
+        res = await t2
+        assert res == ("registry", {})
+
+    asyncio.run(run())
+    assert calls == 2
+
+    # Ask links filter strips javascript: / http: links while preserving HTTPS
+    ans = parse_ask_response({
+        "answer": {"plain": "Hello"},
+        "links": [
+            {"type": "web", "url": "javascript:alert(1)", "title": "bad"},
+            {"type": "web", "url": "http://example.com/plain", "title": "http"},
+            {"type": "web", "url": "https://example.com/ok", "title": "ok"},
+        ],
+    }, binding=("id",))
+    assert ans.links == [{"type": "web", "url": "https://example.com/ok", "title": "ok"}]
+
+    # HTML5 optional end tags inside hidden containers do not swallow subsequent content
+    extracted = extract_page_content(
+        b"<nav aria-hidden='true'><ul><li>Item 1<li>Item 2</ul></nav><main><h1>Help</h1><p>Visible text.</p></main>",
+        "text/html; charset=utf-8",
+    )
+    assert "Visible text." in extracted["text"] and "Item 1" not in extracted["text"]
+
+    # Case-insensitive UCP Ask domain advertisement
+    company = SimpleNamespace(
+        organization={"domain": "Example.COM"},
+        document={"agent": {"protocols": [{"type": "ucp", "endpoint": "https://example.com/.well-known/ucp"}]}},
+    )
+    ask_module._advertised(company)
+
+
+def test_ask_capability_intersection_checks_name_and_version_pairs():
+    business = {"ucp": {"version": "2026-08-25", "capabilities": {
+        ask_module.CAPABILITY: [{"version": "2026-08-25"}],
+        "com.example.extra": [{"version": "2026-01-01"}],
+    }}}
+    platform = {"ucp": {"version": "2026-08-25", "capabilities": {
+        ask_module.CAPABILITY: [{"version": "2026-08-25"}],
+        "com.example.extra": [{"version": "2026-08-25"}],
+    }}}
+    with pytest.raises(ProtocolError, match="Unexpected negotiated capability"):
+        ask_module._active({
+            "ucp": {"version": "2026-08-25", "capabilities": {
+                ask_module.CAPABILITY: [{"version": "2026-08-25"}],
+                "com.example.extra": [{"version": "2026-08-25"}],
+            }}
+        }, business, platform, version="2026-08-25")

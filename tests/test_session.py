@@ -7,25 +7,27 @@ import httpx
 import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
 
+import poppy_agent
+import poppy_agent.oauth as oauth_module
+import poppy_agent.openapi as openapi_module
 import poppy_agent.session as module
-from poppy_agent import DiscoveryError
-from poppy_agent.conversation import ProtocolError, Signer
+from poppy_agent import DiscoveryError, DiscoveryResult
+from poppy_agent.conversation import ProtocolError, SignedOutConversation, Signer
+from poppy_agent.oauth import Tokens
+from poppy_agent.openapi import OpenAPIError, ReadOnlyAPI
 from poppy_agent.session import SignedOutSession
+
+from .conftest import make_company, patch_sdk_http
+
+
+def _mock_client(monkeypatch, handler, target=module):
+    monkeypatch.setattr(target, '_safe_client', lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
 
 
 @pytest.fixture
 def setup(monkeypatch):
-    company = SimpleNamespace(protocol_version='1.0', organization={'domain': 'example.com'},
-        source_url='https://example.com/.well-known/poppy.json', identifier='https://example.com',
-        document={'tasks': {'endpoint': 'https://example.com/tasks'}, 'apis': [
-            {'type': 'mcp', 'url': 'https://example.com/mcp'}]})
-    async def discover(_):
-        return company
-    async def safe(_):
-        pass
-    monkeypatch.setattr(module, 'discover_async', discover)
-    monkeypatch.setattr(module, '_assert_safe_url', safe)
-    monkeypatch.setattr(module, '_rate_limited', lambda *args: 0)
+    company = make_company(with_conversation=False, document_extra={'tasks': {'endpoint': 'https://example.com/tasks'}})
+    patch_sdk_http(monkeypatch, modules=(module,), company=company)
     return company
 
 
@@ -52,7 +54,7 @@ async def test_task_coverage_same_session_and_reference_filter(setup, monkeypatc
                 {'type': 'mcp', 'url': 'https://other.example/mcp', 'tool': 'find'},
                 {'type': 'unknown', 'url': 'https://example.com'},
                 {'type': 'web', 'url': 'https://other.example/help'}]}}]})
-    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    _mock_client(monkeypatch, handler)
     async with session() as s:
         result = await s.task_coverage()
         assert result['excluded_tasks'][0]['task'] == 'Do X when Y'
@@ -71,7 +73,7 @@ async def test_task_coverage_same_session_and_reference_filter(setup, monkeypatc
 @run_async
 async def test_unadvertised_and_unapproved_destinations(setup, monkeypatch):
     setup.document.pop('tasks')
-    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(lambda _: pytest.fail('unexpected request'))))
+    _mock_client(monkeypatch, lambda _: pytest.fail('unexpected request'))
     async with session() as s:
         assert await s.task_coverage() is None
         with pytest.raises(ValueError):
@@ -82,13 +84,11 @@ async def test_unadvertised_and_unapproved_destinations(setup, monkeypatch):
 
 @run_async
 async def test_redirect_and_bad_coverage_fail_closed(setup, monkeypatch):
-    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(
-        lambda _: httpx.Response(302, headers={'location': 'https://other.example/tasks'}))))
+    _mock_client(monkeypatch, lambda _: httpx.Response(302, headers={'location': 'https://other.example/tasks'}))
     async with session() as s:
         with pytest.raises(ProtocolError, match='Redirect'):
             await s.task_coverage()
-    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(
-        lambda _: httpx.Response(200, json={'excluded_tasks': 'invalid'}))))
+    _mock_client(monkeypatch, lambda _: httpx.Response(200, json={'excluded_tasks': 'invalid'}))
     async with session() as s:
         with pytest.raises(ProtocolError, match='Invalid task coverage'):
             await s.task_coverage()
@@ -97,8 +97,7 @@ async def test_redirect_and_bad_coverage_fail_closed(setup, monkeypatch):
 @run_async
 async def test_authorization_uses_final_normalized_url(setup, monkeypatch):
     seen, decisions = [], []
-    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(
-        lambda req: (seen.append(str(req.url)) or httpx.Response(200, json={})))) )
+    _mock_client(monkeypatch, lambda req: (seen.append(str(req.url)) or httpx.Response(200, json={})) )
     async with session() as s:
         await s.task_coverage()
         await s.request('GET', 'https://example.com/public/../admin', params={'q': 'a b'},
@@ -120,7 +119,7 @@ async def test_session_end_requires_new_coverage_before_retried_operation(setup,
         if req.url.path == '/operation' and calls.count('https://example.com/operation') == 1:
             return httpx.Response(400, json={'error': 'session_ended'})
         return httpx.Response(200, json={'excluded_tasks': [{'task': 'Only if condition'}]})
-    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    _mock_client(monkeypatch, handler)
     async with session() as s:
         await s.task_coverage()
         old_sid = s.sid
@@ -141,7 +140,7 @@ async def test_task_coverage_retries_session_end_once(setup, monkeypatch):
     def handler(req):
         calls.append(req)
         return httpx.Response(400, json={'error': 'session_ended'}) if len(calls) == 1 else httpx.Response(200, json={})
-    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    _mock_client(monkeypatch, handler)
     async with session() as s:
         before = s.sid
         assert await s.task_coverage() == {}
@@ -157,8 +156,7 @@ async def test_429_before_body_and_origin_cooldown(setup, monkeypatch):
         return cooldowns.get(origin, 0)
     monkeypatch.setattr(module, '_rate_limited', limit)
     calls = []
-    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(
-        lambda req: (calls.append(req) or httpx.Response(429, content=b'not json')))))
+    _mock_client(monkeypatch, lambda req: (calls.append(req) or httpx.Response(429, content=b'not json')))
     from poppy_agent.conversation import RetryLater
     async with session() as s:
         with pytest.raises(RetryLater) as exc:
@@ -185,7 +183,7 @@ async def test_version_recovery_rediscovery_and_new_task_endpoint(setup, monkeyp
             return httpx.Response(400, json={'error': 'version_unsupported'})
         return httpx.Response(200, json={'excluded_tasks': [{'task': 'New restriction'}]})
     monkeypatch.setattr(module, 'discover_async', discover)
-    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    _mock_client(monkeypatch, handler)
     async with session() as s:
         old_sid = s.sid
         result = await s.task_coverage()
@@ -204,7 +202,7 @@ async def test_explicit_continue_after_no_response_only_for_current_session(setu
         if req.url.path == '/ended':
             return httpx.Response(400, json={'error': 'session_ended'})
         return httpx.Response(200, json={})
-    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    _mock_client(monkeypatch, handler)
     async with session() as s:
         with pytest.raises(ValueError):
             s.continue_without_task_coverage()
@@ -227,7 +225,7 @@ async def test_explicit_continue_after_no_response_only_for_current_session(setu
 async def test_cannot_bypass_malformed_rate_limited_or_fetched_coverage(setup, monkeypatch):
     cases = [httpx.Response(200, content=b'bad json'), httpx.Response(429),
              httpx.Response(200, json={'excluded_tasks': [{'task': 'Do not do this'}]})]
-    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(lambda _: cases.pop(0))))
+    _mock_client(monkeypatch, lambda _: cases.pop(0))
     async with session() as s:
         for _ in range(2):
             with pytest.raises(ProtocolError):
@@ -243,7 +241,6 @@ async def test_cannot_bypass_malformed_rate_limited_or_fetched_coverage(setup, m
 async def test_lookup_failure_and_non_public_coverage_are_distinct(setup, monkeypatch):
     import socket
 
-    import poppy_agent
 
     monkeypatch.setattr(module, '_assert_safe_url', poppy_agent._assert_safe_url)
     loop = asyncio.get_running_loop()
@@ -280,7 +277,7 @@ async def test_read_skill_verified_private_snapshot_and_clean_redirect(setup, mo
         if request.url.path == '/skills/find':
             return httpx.Response(302, headers={'location': 'https://cdn.example/file', 'set-cookie': 'secret=bad'})
         return httpx.Response(200, content=body)
-    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    _mock_client(monkeypatch, handler)
     async with session(authorize_destination=lambda url: url == 'https://cdn.example/file') as s:
         coverage = await s.task_coverage()
         coverage['skill_index']['skills'][0]['url'] = 'https://attacker.example/'
@@ -300,7 +297,7 @@ async def test_read_skill_rejects_ambiguity_digest_limits_and_failed_refetch(set
         if request.url.path == '/tasks':
             return httpx.Response(state['status'], json={'skill_index': {'$schema': 'https://schemas.agentskills.io/discovery/0.2.0/schema.json', 'skills': state['entries']}})
         return httpx.Response(200, content=state['body'])
-    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    _mock_client(monkeypatch, handler)
     async with session() as s:
         await s.task_coverage()
         assert await s.read_skill('find') == 'valid'
@@ -328,7 +325,7 @@ async def test_skill_denied_redirect_and_compression(setup, monkeypatch):
         if state['redirect']:
             return httpx.Response(302, headers={'location': 'https://other.example/skill'})
         return httpx.Response(200, headers={'content-encoding': 'gzip'}, content=__import__('gzip').compress(b'yes'))
-    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    _mock_client(monkeypatch, handler)
     async with session() as s:
         await s.task_coverage()
         with pytest.raises(ValueError, match='not authorized'): await s.read_skill('find')
@@ -348,7 +345,7 @@ async def test_skill_rejects_coverage_changed_during_fetch(setup, monkeypatch):
         started.set()
         await release.wait()
         return httpx.Response(200, content=b'yes')
-    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    _mock_client(monkeypatch, handler)
     async with session() as s:
         await s.task_coverage()
         pending = asyncio.create_task(s.read_skill('find'))
@@ -369,7 +366,7 @@ async def test_skill_available_after_coverage_recovers_session(setup, monkeypatc
             if count == 1: return httpx.Response(400, json={'error': 'session_ended'})
             return httpx.Response(200, json={'skill_index': {'$schema': 'https://schemas.agentskills.io/discovery/0.2.0/schema.json', 'skills': [entry]}})
         return httpx.Response(200, content=b'yes')
-    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    _mock_client(monkeypatch, handler)
     async with session() as s:
         old = s.sid
         await s.task_coverage()
@@ -384,7 +381,7 @@ async def test_skill_429_cools_down_origin(setup, monkeypatch):
         if request.url.path == '/tasks':
             return httpx.Response(200, json={'skill_index': {'$schema': 'https://schemas.agentskills.io/discovery/0.2.0/schema.json', 'skills': [entry]}})
         return httpx.Response(429, headers={'retry-after': '12'})
-    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    _mock_client(monkeypatch, handler)
     monkeypatch.setattr(module, '_rate_limited', lambda url, delay=None: calls.append((url, delay)) or (delay or 0))
     async with session() as s:
         await s.task_coverage()
@@ -412,7 +409,7 @@ async def test_task_alternatives_keep_user_https_links_and_only_advertised_apis(
         return httpx.Response(200, json={'excluded_tasks': [
             {'task': 'Change account', 'alternative': {'instructions': 'Use the help site.', 'references': references}},
             {'task': 'Cancel account', 'alternative': {'instructions': 'Call the company.', 'references': references[3:]}}]})
-    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    _mock_client(monkeypatch, handler)
     async with session() as s:
         coverage = await s.task_coverage()
         first, second = coverage['excluded_tasks']
@@ -434,7 +431,7 @@ async def test_feedback_authorized_uses_current_coverage_and_filters_alternative
             {'type': 'web', 'url': 'https://help.example:8443/page'},
             {'type': 'openapi', 'url': 'https://example.com/schema.json', 'operation_id': 'read'},
             {'type': 'mcp', 'url': 'https://evil.example/mcp', 'tool': 'bad'}]})
-    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    _mock_client(monkeypatch, handler)
     async with session() as s:
         coverage = await s.task_coverage()
         coverage['feedback']['endpoint'] = 'https://evil.example/'
@@ -456,7 +453,7 @@ async def test_feedback_review_exclusion_and_absent_endpoint_fail_before_post(se
     def handler(request):
         calls.append(request)
         return httpx.Response(200, json={'excluded_tasks': [{'task': 'Close account'}], 'feedback': {'endpoint': 'https://example.com/feedback'}})
-    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    _mock_client(monkeypatch, handler)
     async with session() as s:
         with pytest.raises(ProtocolError): await s.send_feedback('Task', 'Description', authorize_report=lambda *_: True)
         await s.task_coverage()
@@ -478,7 +475,7 @@ async def test_feedback_uncertain_never_automatically_retries(setup, monkeypatch
         if outcome == 'server_error': return httpx.Response(503)
         if outcome == 'unexpected_2xx': return httpx.Response(204)
         return httpx.Response(200, content=b'{')
-    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    _mock_client(monkeypatch, handler)
     async with session() as s:
         await s.task_coverage()
         with pytest.raises(FeedbackOutcomeUnknown): await s.send_feedback('Find a shop', 'No shop found', authorize_report=lambda *_: True)
@@ -493,7 +490,7 @@ async def test_feedback_202_and_known_rejection(setup, monkeypatch):
         calls.append(request)
         if request.url.path == '/tasks': return httpx.Response(200, json={'feedback': {'endpoint': 'https://example.com/feedback'}})
         return httpx.Response(400) if len(calls) == 2 else httpx.Response(202)
-    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    _mock_client(monkeypatch, handler)
     async with session() as s:
         await s.task_coverage()
         with pytest.raises(ProtocolError) as exc: await s.send_feedback('Find a shop', 'No shop found', authorize_report=lambda *_: True)
@@ -510,7 +507,7 @@ async def test_feedback_cross_host_and_429_never_replays(setup, monkeypatch):
         calls.append(request)
         if request.url.path == '/tasks': return httpx.Response(200, json={'feedback': {'endpoint': 'https://other.example/report'}})
         return httpx.Response(429, headers={'retry-after': '12'})
-    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    _mock_client(monkeypatch, handler)
     async with session() as s:
         await s.task_coverage()
         with pytest.raises(ValueError, match='destination'): await s.send_feedback('Find a shop', 'No shop found', authorize_report=lambda *_: True)
@@ -527,7 +524,7 @@ async def test_feedback_stale_review_cannot_dispatch(setup, monkeypatch):
     def handler(request):
         calls.append(request)
         return httpx.Response(200, json={'feedback': {'endpoint': 'https://example.com/feedback'}})
-    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    _mock_client(monkeypatch, handler)
     async with session() as s:
         await s.task_coverage()
         def approve(*_):
@@ -546,7 +543,7 @@ async def test_feedback_expired_during_review_is_provably_unsent(setup, monkeypa
         calls.append(request)
         if request.url.path == '/tasks': return httpx.Response(200, json={'feedback': {'endpoint': 'https://example.com/feedback'}})
         return httpx.Response(202)
-    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    _mock_client(monkeypatch, handler)
     async with session() as s:
         await s.task_coverage()
         def approve(*_):
@@ -573,7 +570,7 @@ async def test_feedback_version_rejection_rediscovery_never_reposts(setup, monke
             organization={'domain': 'example.com'}, source_url='https://example.com/.well-known/poppy.json',
             identifier='https://other.example' if outcome == 'different_issuer' else setup.identifier, document=setup.document)
     monkeypatch.setattr(module, 'discover_async', discover)
-    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    _mock_client(monkeypatch, handler)
     async with session() as s:
         await s.task_coverage()
         before = s.sid
@@ -599,7 +596,7 @@ async def test_feedback_definitive_rejection_survives_response_cleanup_failure(s
     def handler(request):
         if request.url.path == '/tasks': return httpx.Response(200, json={'feedback': {'endpoint': 'https://example.com/feedback'}})
         return httpx.Response(400, stream=FailingClose())
-    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    _mock_client(monkeypatch, handler)
     async with session() as s:
         await s.task_coverage()
         before = s.sid
@@ -610,7 +607,6 @@ async def test_feedback_definitive_rejection_survives_response_cleanup_failure(s
 
 @run_async
 async def test_feedback_version_rediscovery_uses_uncached_discovery_and_no_repost(setup, monkeypatch):
-    import poppy_agent
     seen = []
     discoveries = 0
     def handler(request):
@@ -671,7 +667,7 @@ async def test_session_extensions_header_validation_and_consistency(setup, monke
         if request.url.path == '/feedback':
             return httpx.Response(202)
         return httpx.Response(200, json={'ok': True})
-    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    _mock_client(monkeypatch, handler)
     async with session(extensions='"ucp";v="1"') as s:
         with pytest.raises(AttributeError):
             s.extensions = None
@@ -721,7 +717,7 @@ async def test_operator_signer_applies_to_all_session_requests_and_enforces_cove
         if request.url.path == '/feedback':
             return httpx.Response(202)
         return httpx.Response(200, json={'ok': True})
-    monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    _mock_client(monkeypatch, handler)
     async with session(operator_signer=op_sign) as s:
         await s.task_coverage()
         await s.request('GET', 'https://example.com/items', authorize_url=lambda _: True)
@@ -761,3 +757,406 @@ def test_operator_signer_rejects_invalid_or_spoofed_headers(extra):
         'GET', 'https://example.com/x', ok_headers,
     )
     assert ok_headers['Signature'] == 'sig1=:AAAA:'
+
+
+def test_company_reuse_snapshots_validates_and_rediscovers_on_version_unsupported(monkeypatch):
+    """Passing company= skips initial discovery, rejects tampering, enforces cross-host policy, and rediscovers on version_unsupported."""
+    signer = Signer(ec.generate_private_key(ec.SECP256R1()), "kid")
+    company = make_company()
+
+    # Rejects non-DiscoveryResult and domain mismatch immediately in __init__.
+    with pytest.raises(TypeError, match="DiscoveryResult"):
+        SignedOutSession("example.com", client_id="https://agent.example/c", pairwise_user_id="u", signer=signer, company={"bad": True})  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="does not match"):
+        SignedOutConversation("other.example", client_id="https://agent.example/c", pairwise_user_id="u", signer=signer, company=company)
+
+    # Rejects tampered protocol_version / organization / unverified issuer / PRM.
+    tampered_ver = make_company()
+    tampered_ver.protocol_version = "1.1"
+    with pytest.raises(DiscoveryError, match="Protocol version"):
+        SignedOutSession("example.com", client_id="https://agent.example/c", pairwise_user_id="u", signer=signer, company=tampered_ver)
+
+    tampered_org = make_company()
+    tampered_org.organization["domain"] = "evil.example"
+    with pytest.raises(DiscoveryError, match="Organization"):
+        SignedOutSession("example.com", client_id="https://agent.example/c", pairwise_user_id="u", signer=signer, company=tampered_org)
+
+    tampered_issuer = make_company()
+    tampered_issuer.document["auth"] = {"issuer": "https://issuer.example"}
+    with pytest.raises(DiscoveryError, match="Issuer"):
+        SignedOutSession("example.com", client_id="https://agent.example/c", pairwise_user_id="u", signer=signer, company=tampered_issuer)
+
+    tampered_prm = make_company()
+    tampered_prm.protected_resource_metadata = {"resource": "https://evil.example"}
+    with pytest.raises(DiscoveryError, match="protected resource"):
+        SignedOutSession("example.com", client_id="https://agent.example/c", pairwise_user_id="u", signer=signer, company=tampered_prm)
+
+    # Rejects forged identifier, incomplete issuer_metadata, signed_in without issuer, fabricated interfaces, cross-host document_source_url, and higher supported_versions.
+    forged_id = make_company()
+    forged_id.identifier = "https://other.example"
+    with pytest.raises(DiscoveryError, match="verified issuer or resource"):
+        SignedOutSession("example.com", client_id="https://agent.example/c", pairwise_user_id="u", signer=signer, company=forged_id)
+
+    incomplete_issuer = make_company()
+    incomplete_issuer.identifier = "https://issuer.example"
+    incomplete_issuer.protected_resource_metadata = {"resource": "https://example.com", "authorization_servers": ["https://issuer.example"]}
+    incomplete_issuer.issuer_metadata = {"issuer": "https://issuer.example"}
+    with pytest.raises(DiscoveryError, match="Issuer is not verified"):
+        SignedOutSession("example.com", client_id="https://agent.example/c", pairwise_user_id="u", signer=signer, company=incomplete_issuer)
+
+    signed_in_no_issuer = make_company()
+    signed_in_no_issuer.document["agent"]["protocols"][0]["access"] = "signed_in"
+    signed_in_no_issuer.interfaces["agent"] = signed_in_no_issuer.document["agent"]
+    with pytest.raises(DiscoveryError, match="Sign-in requires an enabled issuer"):
+        SignedOutSession("example.com", client_id="https://agent.example/c", pairwise_user_id="u", signer=signer, company=signed_in_no_issuer)
+
+    bad_interfaces = make_company()
+    bad_interfaces.interfaces = {"apis": []}
+    with pytest.raises(DiscoveryError, match="Interfaces"):
+        SignedOutSession("example.com", client_id="https://agent.example/c", pairwise_user_id="u", signer=signer, company=bad_interfaces)
+
+    cross_doc_source = make_company()
+    cross_doc_source.document_source_url = "https://evil.example/v1.json"
+    with pytest.raises(DiscoveryError, match="Version document"):
+        SignedOutSession("example.com", client_id="https://agent.example/c", pairwise_user_id="u", signer=signer, company=cross_doc_source)
+
+    stale_version = make_company()
+    stale_version.document["supported_versions"] = {"1.1": "https://example.com/v1.1.json"}
+    with pytest.raises(DiscoveryError, match="highest compatible version"):
+        SignedOutSession("example.com", client_id="https://agent.example/c", pairwise_user_id="u", signer=signer, company=stale_version)
+
+    # Ambiguous issuer path rejected via shared _well_known_url validation.
+    bad_issuer_path = make_company()
+    bad_issuer_path.document["auth"] = {"issuer": "https://issuer.example/a//b"}
+    bad_issuer_path.protected_resource_metadata = {
+        "resource": "https://example.com",
+        "authorization_servers": ["https://issuer.example/a//b"],
+    }
+    bad_issuer_path.issuer_metadata = {
+        "issuer": "https://issuer.example/a//b",
+        "protected_resources": ["https://example.com"],
+        "grant_types_supported": ["refresh_token"],
+        "token_endpoint": "https://issuer.example/token",
+        "revocation_endpoint": "https://issuer.example/revoke",
+    }
+    bad_issuer_path.identifier = "https://issuer.example/a//b"
+    with pytest.raises(DiscoveryError, match="Invalid issuer"):
+        SignedOutSession("example.com", client_id="https://agent.example/c", pairwise_user_id="u", signer=signer, company=bad_issuer_path)
+
+    # Multi-issuer snapshot (whether version doc or claiming root source_url) falls back to fresh discovery.
+    for doc_src in ("https://example.com/poppy-1.0.json", "https://example.com/.well-known/poppy.json"):
+        multi_ver = make_company()
+        multi_ver.document_source_url = doc_src
+        multi_ver.document["auth"] = {"issuer": "https://issuer-a.example"}
+        multi_ver.protected_resource_metadata = {
+            "resource": "https://example.com",
+            "authorization_servers": ["https://issuer-a.example", "https://issuer-b.example"],
+        }
+        multi_ver.issuer_metadata = {
+            "issuer": "https://issuer-a.example",
+            "protected_resources": ["https://example.com"],
+            "grant_types_supported": ["refresh_token"],
+            "token_endpoint": "https://issuer-a.example/token",
+            "revocation_endpoint": "https://issuer-a.example/revoke",
+        }
+        multi_ver.identifier = "https://issuer-a.example"
+        multi_sess = SignedOutSession("example.com", client_id="https://agent.example/c", pairwise_user_id="u", signer=signer, company=multi_ver)
+        assert multi_sess._initial_company is None
+
+    # Trailing-dot conversation endpoint still requires explicit authorize_destination.
+    trailing_dot_company = make_company()
+    trailing_dot_company.document["agent"]["protocols"][0]["endpoint"] = "https://example.com./conversations"
+    trailing_dot_company.interfaces["agent"] = trailing_dot_company.document["agent"]
+    with pytest.raises(ValueError, match="not on the company domain"):
+        async def _check_trailing_dot():
+            async with SignedOutConversation(
+                "example.com", client_id="https://agent.example/c", pairwise_user_id="u",
+                signer=signer, company=trailing_dot_company,
+            ):
+                pass
+        asyncio.run(_check_trailing_dot())
+
+    # Post-init caller mutation does not affect snapshotted company.
+    mutable = make_company()
+    sess = SignedOutSession("example.com", client_id="https://agent.example/c", pairwise_user_id="u", signer=signer, company=mutable)
+    mutable.document["organization"]["name"] = "Mutated"
+
+    discover_calls: list[str] = []
+
+    async def fake_discover(domain: str) -> DiscoveryResult:
+        discover_calls.append(domain)
+        return make_company(domain, protocol_version="1.1")
+
+    async def safe(_url: str) -> None:
+        return None
+
+    hits = 0
+
+    def handle(req: httpx.Request) -> httpx.Response:
+        nonlocal hits
+        hits += 1
+        if hits == 1:
+            return httpx.Response(400, json={"error": "version_unsupported"})
+        return httpx.Response(200, json={"ok": True})
+
+    monkeypatch.setattr(module, "discover_async", fake_discover)
+    monkeypatch.setattr(module, "_assert_safe_url", safe)
+    monkeypatch.setattr(module, "_rate_limited", lambda *_: 0)
+    monkeypatch.setattr(module, "_safe_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(handle)))
+
+    async def run():
+        async with sess as active:
+            assert active.company.organization["name"] == "Example"
+            assert discover_calls == []
+            await active.task_coverage()
+            with pytest.raises(ProtocolError) as err:
+                await active.request("GET", "https://example.com/item", authorize_url=lambda _: True)
+            assert err.value.code == "coverage_required"
+            assert discover_calls == ["example.com"]
+            assert active.selected_version == "1.1"
+
+        # Cross-domain redirect in reused company STILL requires authorize_destination.
+        redirected = make_company("old.example", org_domain="new.example")
+        with pytest.raises(ValueError, match="different domain"):
+            async with SignedOutConversation(
+                "old.example", client_id="https://agent.example/c", pairwise_user_id="u", signer=signer, company=redirected
+            ):
+                pass
+
+        # Conversation skips initial discover_async when company= is supplied.
+        discover_calls.clear()
+        monkeypatch.setattr(poppy_agent, "discover_async", fake_discover)
+        monkeypatch.setattr(poppy_agent, "_safe_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(handle)))
+        async with SignedOutConversation(
+            "example.com", client_id="https://agent.example/c", pairwise_user_id="u", signer=signer, company=make_company()
+        ) as conv:
+            assert conv.company.organization["name"] == "Example"
+            assert discover_calls == []
+
+    asyncio.run(run())
+
+
+def test_session_04_upgrade_operator_multi_label_and_feedback_dedup(monkeypatch):
+    """Verify 0.4->1.0 version upgrade, multi-label operator signature check, and cross-sid feedback dedup."""
+    from poppy_agent.session import _OperatorSignatureError, _sign_operator_request
+
+    # Multi-label operator signature: if ANY label omits poppy-session, reject
+    bad_signer = lambda m, u, h, b: {
+        "Signature-Input": 'sig1=("@method"), sig2=("poppy-session")',
+        "Signature": "sig1=:AAAA:, sig2=:BBBB:",
+    }
+    with pytest.raises(_OperatorSignatureError):
+        _sign_operator_request(bad_signer, "GET", "https://example.com/x", {"Poppy-Session": "tok"})
+
+    # 0.4 -> 1.0 upgrade on version_unsupported
+    versions = iter(["0.4", "1.0"])
+    seen_versions: list[str] = []
+
+    async def discover(_domain):
+        ver = next(versions)
+        return SimpleNamespace(
+            protocol_version=ver, identifier="https://example.com",
+            source_url="https://example.com/.well-known/poppy.json",
+            organization={"name": "Ex", "domain": "example.com"},
+            document={"apis": [{"type": "openapi", "url": "https://example.com/openapi.json"}]},
+        )
+
+    async def safe(_url):
+        pass
+
+    def handler(req: httpx.Request):
+        seen_versions.append(req.headers["poppy-version"])
+        if req.headers["poppy-version"] == "0.4":
+            return httpx.Response(400, json={"error": "version_unsupported"})
+        return httpx.Response(200, json={"ok": True})
+
+    monkeypatch.setattr(module, "discover_async", discover)
+    monkeypatch.setattr(module, "_assert_safe_url", safe)
+    monkeypatch.setattr(module, "_rate_limited", lambda *a: 0)
+    monkeypatch.setattr(module, "_safe_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+
+    async def run():
+        async with SignedOutSession(
+            "example.com", client_id="https://agent.example/c.json", pairwise_user_id="u",
+            signer=Signer(ec.generate_private_key(ec.SECP256R1()), "k"), allow_legacy_openapi=True,
+        ) as s:
+            await s.task_coverage()
+            with pytest.raises(ProtocolError) as err:
+                await s._request("GET", "https://example.com/api", authorize_url=lambda _: True, legacy_openapi=True)
+            assert err.value.code == "coverage_required"
+            assert s.selected_version == "1.0"
+            await s.task_coverage()
+            res = await s.request("GET", "https://example.com/api", authorize_url=lambda _: True)
+            assert res.data == {"ok": True}
+
+    asyncio.run(run())
+    assert seen_versions == ["0.4", "1.0"]
+
+
+def test_auth_challenge_scheme_isolation_and_extension_required(monkeypatch):
+    """Regression coverage for #4 (OpenAPI scheme match), #5 (strict use_dpop_nonce), #8 (no cross-challenge mixing), #9 (403 extension_required)."""
+    # #8: Never combine error from DPoP with scope from Bearer; reject duplicate security params / ambiguous schemes
+    mixed = httpx.Headers([("WWW-Authenticate", 'DPoP error="invalid_token", Bearer scope="admin"')])
+    assert module._extract_auth_challenge(mixed, preferred_scheme="dpop") == ("invalid_token", None, None)
+    assert module._extract_auth_challenge(mixed, preferred_scheme="bearer") == (None, "admin", None)
+    dup = httpx.Headers([("WWW-Authenticate", 'Bearer error="invalid_token", error="insufficient_scope", scope="orders:read"')])
+    assert module._extract_auth_challenge(dup, preferred_scheme="bearer") == (None, None, None)
+    ambig = httpx.Headers([("WWW-Authenticate", 'Bearer scope="a", Bearer scope="b"')])
+    assert module._extract_auth_challenge(ambig, preferred_scheme="bearer") == (None, None, None)
+
+    # #5: Strict DPoP use_dpop_nonce check must reject Bearer error_description="use_dpop_nonce"
+    assert module._is_dpop_nonce_challenge(httpx.Headers([
+        ("WWW-Authenticate", 'Bearer error="invalid_token", error_description="use_dpop_nonce"'),
+    ])) is False
+    assert module._is_dpop_nonce_challenge(httpx.Headers([
+        ("WWW-Authenticate", 'DPoP error="invalid_token", error_description="use_dpop_nonce"'),
+    ])) is False
+    assert module._is_dpop_nonce_challenge(httpx.Headers([
+        ("WWW-Authenticate", 'Bearer realm="shop", DPoP error="use_dpop_nonce", algs="ES256"'),
+    ])) is True
+
+    # #4 & #9: OpenAPI challenge_signed_in_get enforces matching scheme and propagates 403 extension_required
+    company = SimpleNamespace(
+        protocol_version="1.0", organization={"domain": "example.com"},
+        source_url="https://example.com/.well-known/poppy.json", identifier="https://issuer.example", document={"apis": []},
+    )
+    async def discover(_): return company
+    async def safe(_): pass
+    async def fetch(*args, **kwargs):
+        return {"resource": "https://example.com/service", "authorization_servers": [company.identifier]}, None
+
+    scenario = {"resp": httpx.Response(401, headers={"www-authenticate": 'DPoP scope="orders:read"'})}
+    def handler(req: httpx.Request):
+        if "authorization" not in req.headers:
+            return scenario["resp"]
+        return httpx.Response(200, json={"ok": True})
+
+    monkeypatch.setattr(openapi_module, "_fetch", fetch)
+    monkeypatch.setattr(oauth_module, "_fetch", fetch)
+    monkeypatch.setattr(module, "discover_async", discover)
+    monkeypatch.setattr(module, "_assert_safe_url", safe)
+    monkeypatch.setattr(module, "_rate_limited", lambda *a: 0)
+    monkeypatch.setattr(module, "_safe_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+
+    doc_both = {
+        "openapi": "3.1.0",
+        "servers": [{"url": "https://example.com/service"}],
+        "components": {
+            "securitySchemes": {
+                "session": {"type": "apiKey", "in": "header", "name": "Poppy-Session"},
+                "bearer": {"type": "http", "scheme": "bearer"},
+                "dpop": {"type": "http", "scheme": "DPoP"},
+            }
+        },
+        "security": [{"session": []}, {"session": [], "bearer": []}, {"session": [], "dpop": []}],
+        "paths": {"/orders": {"get": {"operationId": "orders"}}},
+    }
+    doc_dpop_only = {
+        "openapi": "3.1.0",
+        "servers": [{"url": "https://example.com/service"}],
+        "components": {
+            "securitySchemes": {
+                "session": {"type": "apiKey", "in": "header", "name": "Poppy-Session"},
+                "dpop": {"type": "http", "scheme": "DPoP"},
+            }
+        },
+        "security": [{"session": []}, {"session": [], "dpop": []}],
+        "paths": {"/orders": {"get": {"operationId": "orders"}}},
+    }
+    key = ec.generate_private_key(ec.SECP256R1())
+    bearer_tok = Tokens(
+        "tok", "Bearer", "ref", frozenset({"orders:read"}), None,
+        issuer=company.identifier, client_id="https://agent.example/c.json",
+        resource="https://example.com/service", user_id="u1",
+    )
+    dpop_tok = Tokens(
+        "tok", "DPoP", "ref", frozenset({"orders:read"}), ec.generate_private_key(ec.SECP256R1()),
+        issuer=company.identifier, client_id="https://agent.example/c.json",
+        resource="https://example.com/service", user_id="u1",
+    )
+
+    async def run():
+        async with SignedOutSession("example.com", client_id=bearer_tok.client_id, pairwise_user_id="u1", signer=Signer(key, "k")) as s:
+            await s.task_coverage()
+            # Bearer token against DPoP-only OpenAPI security scheme -> rejected
+            api_dpop = ReadOnlyAPI(s, doc_dpop_only, "https://example.com/openapi.json")
+            with pytest.raises(OpenAPIError, match="Unsupported Bearer"):
+                await api_dpop.challenge_signed_in_get("orders", bearer_tok, authorize_account=lambda *_: True)
+
+            api = ReadOnlyAPI(s, doc_both, "https://example.com/openapi.json")
+            # Bearer token against DPoP HTTP challenge -> rejected
+            scenario["resp"] = httpx.Response(401, headers={"www-authenticate": 'DPoP scope="orders:read"'})
+            with pytest.raises(OpenAPIError, match="Bearer challenge"):
+                await api.challenge_signed_in_get("orders", bearer_tok, authorize_account=lambda *_: True)
+
+            # Ambiguous duplicate Bearer challenges -> rejected
+            scenario["resp"] = httpx.Response(401, headers={"www-authenticate": 'Bearer scope="orders:read", Bearer scope="other"'})
+            with pytest.raises(OpenAPIError, match="Bearer challenge"):
+                await api.challenge_signed_in_get("orders", bearer_tok, authorize_account=lambda *_: True)
+
+            # DPoP token with unrelated Bearer realm + single matching DPoP challenge -> accepted
+            scenario["resp"] = httpx.Response(401, headers={"www-authenticate": 'Bearer realm="shop", DPoP scope="orders:read"'})
+            res = await api.challenge_signed_in_get("orders", dpop_tok, authorize_account=lambda *_: True)
+            assert res.status_code == 200 and res.data == {"ok": True}
+
+            # #9: 403 extension_required propagates as ProtocolError(code='extension_required')
+            scenario["resp"] = httpx.Response(403, json={"error": "extension_required", "extension": "ucp"})
+            with pytest.raises(ProtocolError) as err:
+                await api.challenge_signed_in_get("orders", bearer_tok, authorize_account=lambda *_: True)
+            assert err.value.status_code == 403 and err.value.code == "extension_required" and err.value.extension == "ucp"
+
+    asyncio.run(run())
+
+
+def test_signed_request_invalidation_clears_feedback_coverage_and_bumps_generation(monkeypatch, p256_key):
+    company = make_company(document_extra={"tasks": {"endpoint": "https://example.com/tasks"}})
+    hits = 0
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal hits
+        if req.url.path == "/tasks":
+            return httpx.Response(200, json={"feedback": {"endpoint": "https://example.com/feedback"}})
+        hits += 1
+        return httpx.Response(400, json={"error": "session_ended"})
+    async def safe(_): return None
+    monkeypatch.setattr(module, "_assert_safe_url", safe)
+    monkeypatch.setattr(module, "_rate_limited", lambda *_: 0)
+    monkeypatch.setattr(module, "_safe_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    async def run():
+        async with SignedOutSession("example.com", client_id="https://agent.example/c", pairwise_user_id="u", signer=Signer(p256_key, "k"), company=company) as s:
+            await s.task_coverage()
+            assert s._feedback_coverage is not None
+            gen_before = s._skill_generation
+            with pytest.raises(ProtocolError) as err:
+                await s.request("GET", "https://example.com/item", authorize_url=lambda _: True)
+            assert err.value.code == "coverage_required"
+            assert s._feedback_coverage is None
+            assert s._skill_generation == gen_before + 1
+    asyncio.run(run())
+
+
+@run_async
+async def test_failed_second_task_coverage_and_aexit_invalidate_coverage(setup, monkeypatch):
+    calls = 0
+
+    def handler(request):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(200, json={'excluded_tasks': []})
+        return httpx.Response(503)
+
+    _mock_client(monkeypatch, handler)
+    s = session()
+    async with s:
+        assert await s.task_coverage() == {'excluded_tasks': []}
+        assert s._coverage_sid == s.sid
+        with pytest.raises(ProtocolError) as exc:
+            await s.task_coverage()
+        assert exc.value.code == 'coverage_unavailable'
+        assert s._coverage_sid is None and s._coverage_unavailable_sid == s.sid
+        with pytest.raises(ProtocolError) as req_exc:
+            await s.request('GET', 'https://example.com/ok', authorize_url=lambda _: True)
+        assert req_exc.value.code == 'coverage_required'
+        s.continue_without_task_coverage()
+        assert s._coverage_sid == s.sid and s._coverage_unavailable_sid is None
+    assert s._coverage_sid is None and s._coverage_unavailable_sid is None

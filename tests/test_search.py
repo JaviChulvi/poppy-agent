@@ -243,3 +243,9 @@ def test_simple_view_old_error_body_is_bounded_and_filter_is_acknowledged(body, 
         search('coffee', base_url='http://localhost', agent_protocol='ucp', view='simple',
                transport=httpx.MockTransport(handler))
     assert seen == (['simple', 'compact'] if fallback else ['simple'])
+
+
+@pytest.mark.parametrize('raw', [b'{"results": [NaN]}', b'{"results": ' + b'[' * 80 + b']' * 80 + b'}'])
+def test_search_rejects_nan_and_deep_json(raw):
+    with pytest.raises(SearchError):
+        search('coffee', base_url='http://localhost', transport=httpx.MockTransport(lambda _: httpx.Response(200, content=raw)))

@@ -3,8 +3,17 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from cryptography.hazmat.primitives.asymmetric import ec
 
+import poppy_agent.oauth as oauth_module
+import poppy_agent.openapi as openapi_module
+import poppy_agent.session as session_module
+from poppy_agent.conversation import Signer
+from poppy_agent.oauth import Tokens
 from poppy_agent.openapi import OpenAPIError, ReadOnlyAPI
+from poppy_agent.session import SignedOutSession
+
+from .conftest import patch_sdk_http
 
 
 class Session:
@@ -59,27 +68,16 @@ def test_no_external_or_encoded_operation_and_inherited_auth():
 
 
 def test_operation_uses_real_session_and_exact_query(monkeypatch):
-    from cryptography.hazmat.primitives.asymmetric import ec
 
-    import poppy_agent.session as session_module
-    from poppy_agent.conversation import Signer
-    from poppy_agent.session import SignedOutSession
 
     company = SimpleNamespace(protocol_version='1.0', organization={'domain': 'example.com'},
         source_url='https://example.com/.well-known/poppy.json', identifier='https://example.com',
         document={'apis': []})
-    async def discover(_):
-        return company
-    async def safe(_):
-        pass
     requests = []
     def handler(req):
         requests.append(req)
         return httpx.Response(200, json={'ok': True})
-    monkeypatch.setattr(session_module, 'discover_async', discover)
-    monkeypatch.setattr(session_module, '_assert_safe_url', safe)
-    monkeypatch.setattr(session_module, '_rate_limited', lambda *args: 0)
-    monkeypatch.setattr(session_module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    patch_sdk_http(monkeypatch, handler, modules=(session_module,), company=company)
     async def run():
         async with SignedOutSession('example.com', client_id='https://agent.example/client', pairwise_user_id='user', signer=Signer(ec.generate_private_key(ec.SECP256R1()), 'key')) as session:
             await session.task_coverage()
@@ -240,12 +238,10 @@ def test_legacy_openapi_signed_transport_and_isolation(monkeypatch, rsa_identity
     import json
 
     from cryptography.hazmat.primitives import hashes
-    from cryptography.hazmat.primitives.asymmetric import ec
     from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 
     import poppy_agent.session as module
     from poppy_agent.conversation import ProtocolError, Signer
-    from poppy_agent.session import SignedOutSession
 
     company = SimpleNamespace(protocol_version='0.4', organization={'domain': 'example.com'},
         source_url='https://example.com/.well-known/poppy.json', identifier='https://example.com',
@@ -735,3 +731,58 @@ def test_parameter_count_limit_huge_schema_int_and_compact_enum(monkeypatch):
     for bad_op in ('overflow', 'deep', 'req31'):
         with pytest.raises(OpenAPIError):
             asyncio.run(api_hdr.get(bad_op, {}))
+
+
+def test_openapi_challenge_supports_dpop_and_multi_param_headers(monkeypatch):
+    """Verify ReadOnlyAPI.challenge_signed_in_get supports DPoP and RFC 9110 realm/error/resource_metadata params."""
+    company = SimpleNamespace(
+        protocol_version="1.0", organization={"domain": "example.com"},
+        source_url="https://example.com/.well-known/poppy.json", identifier="https://issuer.example", document={"apis": []},
+    )
+    async def discover(_): return company
+    async def safe(_): pass
+    async def fetch(*args, **kwargs):
+        return {"resource": "https://example.com/service", "authorization_servers": [company.identifier]}, None
+
+    def handler(req: httpx.Request):
+        if "authorization" not in req.headers:
+            return httpx.Response(
+                401,
+                headers={"www-authenticate": 'DPoP realm="shop", algs="ES256", scope="orders:read", resource_metadata="https://example.com/.well-known/oauth-protected-resource"'},
+            )
+        return httpx.Response(200, json={"ok": True})
+
+    monkeypatch.setattr(openapi_module, "_fetch", fetch)
+    monkeypatch.setattr(oauth_module, "_fetch", fetch)
+    monkeypatch.setattr(session_module, "discover_async", discover)
+    monkeypatch.setattr(session_module, "_assert_safe_url", safe)
+    monkeypatch.setattr(session_module, "_rate_limited", lambda *a: 0)
+    monkeypatch.setattr(session_module, "_safe_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+
+    doc = {
+        "openapi": "3.1.0",
+        "servers": [{"url": "https://example.com/service"}],
+        "components": {
+            "securitySchemes": {
+                "session": {"type": "apiKey", "in": "header", "name": "Poppy-Session"},
+                "dpop": {"type": "http", "scheme": "DPoP"},
+            }
+        },
+        "security": [{"session": []}, {"session": [], "dpop": []}],
+        "paths": {"/orders": {"get": {"operationId": "orders"}}},
+    }
+    key = ec.generate_private_key(ec.SECP256R1())
+    tokens = Tokens(
+        "tok", "DPoP", "ref", frozenset({"orders:read"}), ec.generate_private_key(ec.SECP256R1()),
+        issuer=company.identifier, client_id="https://agent.example/c.json",
+        resource="https://example.com/service", user_id="u1",
+    )
+
+    async def run():
+        async with SignedOutSession("example.com", client_id=tokens.client_id, pairwise_user_id="u1", signer=Signer(key, "k")) as s:
+            await s.task_coverage()
+            api = ReadOnlyAPI(s, doc, "https://example.com/openapi.json")
+            res = await api.challenge_signed_in_get("orders", tokens, authorize_account=lambda u, sc: sc == frozenset({"orders:read"}))
+            assert res.status_code == 200 and res.data == {"ok": True}
+
+    asyncio.run(run())

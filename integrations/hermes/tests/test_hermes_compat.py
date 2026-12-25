@@ -20,45 +20,18 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
-from poppy_agent.oauth import DirectSignIn, OAuthError
+from .conftest import _session_ctx
 
 
 def _fake_ctx(*, platform='local', key='local:s1', origin=None, surface='gateway',
               profile='default', delegated=False, fork=''):
-    class Context:
-        profile_name = profile
-
-        def __init__(self):
-            self.tools = {}
-            self.commands = {}
-            self.unloaders = []
-            self.skills = {}
-            self.sessions = SimpleNamespace(
-                identity=lambda: {'platform': platform, 'key': key, 'origin': origin}
-            )
-
-        def session_surface(self):
-            return surface
-
-        def in_delegated_child(self):
-            return delegated
-
-        def fork_origin(self):
-            return fork
-
-        def register_tool(self, **kwargs):
-            self.tools[kwargs['name']] = kwargs
-
-        def register_command(self, name, handler, **kwargs):
-            self.commands[name] = handler
-
-        def register_skill(self, name, path):
-            self.skills[name] = path
-
-        def on_unload(self, callback):
-            self.unloaders.append(callback)
-
-    return Context()
+    ctx = _session_ctx(platform=platform, key=key, origin=origin, surface=surface,
+                       profile=profile, delegated=delegated, fork=fork, skills=True)
+    ctx.commands = {}
+    ctx.unloaders = []
+    ctx.register_command = lambda name, handler, **_kw: ctx.commands.__setitem__(name, handler)
+    ctx.on_unload = lambda cb: ctx.unloaders.append(cb)
+    return ctx
 
 
 def test_on_unload_per_registration_isolation_concurrency_and_failure_safety(monkeypatch):
@@ -1128,46 +1101,6 @@ def test_authorization_message_overflow_checked_before_acknowledge(monkeypatch):
         host.close()
 
 
-def test_poppy_search_rejects_empty_criteria_and_direct_preflight_handles_null_auth(monkeypatch):
-    monkeypatch.setenv('POPPY_SEARCH_URL', 'https://directory.example')
-    ctx = _fake_ctx()
-    poppy_hermes.register(ctx)
-    handler = ctx.tools['poppy_search']['handler']
-    for bad in ({}, {'limit': 5}):
-        res = json.loads(handler(bad))
-        assert res['success'] is False and res['error'] == 'search_failed'
-
-    # DirectSignIn.preflight handles "auth": null cleanly without AttributeError
-    company = SimpleNamespace(
-        protocol_version='1.0',
-        identifier='https://issuer.example',
-        organization={'domain': 'example.com'},
-        document={'auth': None},
-        issuer_metadata={
-            'issuer': 'https://issuer.example',
-            'authorization_endpoint': 'https://issuer.example/authorize',
-            'token_endpoint': 'https://issuer.example/token',
-            'grant_types_supported': ['authorization_code'],
-            'response_types_supported': ['code'],
-            'code_challenge_methods_supported': ['S256'],
-            'token_endpoint_auth_methods_supported': ['private_key_jwt'],
-        },
-        protected_resource_metadata={'resource': 'https://example.com'},
-    )
-    flow = DirectSignIn(
-        company,
-        'https://agent.example/client.json',
-        signer=SimpleNamespace(),
-        redirect_uri='http://127.0.0.1:8765/callback',
-        registered_redirect_uris=['http://127.0.0.1/callback'],
-        authorize_callback=lambda _url: True,
-    )
-    assert flow.preflight(['orders:read']) == frozenset({'orders:read'})
-    company.issuer_metadata['grant_types_supported'] = []
-    with pytest.raises(OAuthError) as exc:
-        flow.preflight(['orders:read'])
-    assert exc.value.code == 'direct_sign_in_unavailable'
-
 
 def test_hermes_v2_tui_desktop_standalone_cli_and_non_local_blocking(monkeypatch, tmp_path):
     """Hermes PluginContext v2 (post-v1.0.6 main): support tui_gateway & standalone cli.py, block non-interactive surfaces/sources, and fail closed on older v1.0.6 contexts."""
@@ -1206,95 +1139,43 @@ def test_hermes_v2_tui_desktop_standalone_cli_and_non_local_blocking(monkeypatch
     bad_args = json.loads(desktop_ctx.commands["poppy-review"]("", session_id="sid-1", session_key="tui:sess-1", platform="desktop"))
     assert bad_args["error"] == "invalid_input"
 
-    class _StandaloneCliCtx:
-        profile_name = "default"
-        sessions = SimpleNamespace(identity=lambda: {"platform": "", "key": "", "origin": None})
-        def process_role(self): return "cli"
-        def session_surface(self): return ""
-        def in_delegated_child(self): return False
-        def fork_origin(self): return ""
-
-    cli_ctx = _StandaloneCliCtx()
+    cli_ctx = _session_ctx(platform="", key="", role="cli", surface="")
     assert poppy_hermes._session_owner("cli-sid", ctx=cli_ctx) == ("cli", "cli-sid", "cli-sid", "default", False, "")
     assert poppy_hermes._local_origin("cli-sid", ctx=cli_ctx) == ("cli-sid", "cli-sid", "default")
     assert poppy_hermes._local_origin("cli-sid", ctx=cli_ctx, expected_platform="cli") == ("cli-sid", "cli-sid", "default")
 
     for non_local in ("bot_room", "a2a", "cron", "kanban", "tool", "acp", "oneshot"):
-        class _NonLocalCtx:
-            profile_name = "default"
-            sessions = SimpleNamespace(
-                identity=lambda: {"platform": "local", "key": "local:room-1", "origin": None},
-                get=lambda sid, _nl=non_local: {"id": sid, "source": _nl},
-            )
-            def session_source(self, _nl=non_local): return _nl
-            def session_surface(self, _nl=non_local): return _nl
-            def in_delegated_child(self): return False
-            def fork_origin(self): return ""
+        nl_ctx = _session_ctx(
+            platform="local", key="local:room-1", surface=non_local, source=non_local,
+            sessions_get=lambda sid, _nl=non_local: {"id": sid, "source": _nl},
+        )
+        assert poppy_hermes._local_origin("sid-nl", ctx=nl_ctx) is None
+        assert poppy_hermes._local_origin("sid-nl", ctx=nl_ctx, expected_platform="local") is None
 
-        assert poppy_hermes._local_origin("sid-nl", ctx=_NonLocalCtx()) is None
-        assert poppy_hermes._local_origin("sid-nl", ctx=_NonLocalCtx(), expected_platform="local") is None
-
-    class _CronCtx:
-        profile_name = "default"
-        sessions = SimpleNamespace(identity=lambda: {"platform": "local", "key": "local:cron", "origin": None})
-        def current_cron_execution(self): return SimpleNamespace(job_id="j1")
-        def in_delegated_child(self): return False
-        def fork_origin(self): return ""
-
-    assert poppy_hermes._local_origin("sid-cron", ctx=_CronCtx()) is None
+    cron_ctx = _session_ctx(platform="local", key="local:cron", cron=SimpleNamespace(job_id="j1"))
+    assert poppy_hermes._local_origin("sid-cron", ctx=cron_ctx) is None
 
     # Mixed role/surface/source: CLI process_role MUST NOT override non-interactive surface or source
-    class _CliAcpCtx:
-        profile_name = "default"
-        sessions = SimpleNamespace(identity=lambda: {"platform": "", "key": "", "origin": None})
-        def process_role(self): return "cli"
-        def session_surface(self): return "acp"
-        def in_delegated_child(self): return False
-        def fork_origin(self): return ""
-
-    assert poppy_hermes._session_owner("cli-acp", ctx=_CliAcpCtx()) is None
-    assert poppy_hermes._local_origin("cli-acp", ctx=_CliAcpCtx()) is None
+    cli_acp_ctx = _session_ctx(platform="", key="", role="cli", surface="acp")
+    assert poppy_hermes._session_owner("cli-acp", ctx=cli_acp_ctx) is None
+    assert poppy_hermes._local_origin("cli-acp", ctx=cli_acp_ctx) is None
 
     for non_interactive_src in ("tool", "oneshot", "cron", "a2a"):
-        class _CliNonInteractiveSrcCtx:
-            profile_name = "default"
-            sessions = SimpleNamespace(identity=lambda: {"platform": "", "key": "", "origin": None})
-            def process_role(self): return "cli"
-            def session_surface(self): return ""
-            def session_source(self, _s=non_interactive_src): return _s
-            def in_delegated_child(self): return False
-            def fork_origin(self): return ""
+        ni_ctx = _session_ctx(platform="", key="", role="cli", surface="", source=non_interactive_src)
+        assert poppy_hermes._local_origin("cli-ni", ctx=ni_ctx) is None
 
-        assert poppy_hermes._local_origin("cli-ni", ctx=_CliNonInteractiveSrcCtx()) is None
+    tui_tool_ctx = _session_ctx(
+        platform="", key="tui:1", role="tui", surface="", source="tool",
+        sessions_get=lambda sid: {"id": sid, "source": "tui"},
+    )
+    assert poppy_hermes._local_origin("tui-tool", ctx=tui_tool_ctx) is None
 
-    class _TuiToolSrcCtx:
-        profile_name = "default"
-        sessions = SimpleNamespace(
-            identity=lambda: {"platform": "", "key": "tui:1", "origin": None},
-            get=lambda sid: {"id": sid, "source": "tui"},
-        )
-        def process_role(self): return "tui"
-        def session_surface(self): return ""
-        def session_source(self): return "tool"
-        def in_delegated_child(self): return False
-        def fork_origin(self): return ""
-
-    assert poppy_hermes._local_origin("tui-tool", ctx=_TuiToolSrcCtx()) is None
-
-    class _TuiTelegramConflictCtx:
-        profile_name = "default"
-        sessions = SimpleNamespace(
-            identity=lambda: {"platform": "", "key": "tui:1", "origin": None},
-            get=lambda sid: {"id": sid, "source": "tui"},
-        )
-        def process_role(self): return "tui"
-        def session_surface(self): return "tui"
-        def session_source(self): return "telegram"
-        def in_delegated_child(self): return False
-        def fork_origin(self): return ""
-
-    assert poppy_hermes._local_origin("tui-tg", ctx=_TuiTelegramConflictCtx()) is None
-    assert poppy_hermes._local_origin("tui-tg", ctx=_TuiTelegramConflictCtx(), expected_platform="tui") is None
+    tui_tg_ctx = _session_ctx(
+        platform="", key="tui:1", role="tui", surface="tui", source="telegram",
+        sessions_get=lambda sid: {"id": sid, "source": "tui"},
+    )
+    assert poppy_hermes._local_origin("tui-tg", ctx=tui_tg_ctx) is None
+    assert poppy_hermes._local_origin("tui-tg", ctx=tui_tg_ctx, expected_platform="tui") is None
 
     # Older tagged v1.0.6-shaped PluginContext (lacking sessions/process_role/sdk_profiles/declared_secret) fails closed cleanly
     class _LegacyV106Ctx:
@@ -1356,23 +1237,10 @@ def test_hermes_v2_host_isolation_live_config_multi_profile_and_unload_stateless
         "POPPY_STATE_DIR": None,
     }
     profiles_state = {"profiles": ["default", "work"], "active": "default"}
-    unloads = []
-
-    class _HostIsoCtx:
-        profile_name = "default"
-        def __init__(self):
-            self.tools = {}
-            self.sessions = SimpleNamespace(identity=lambda: {"platform": "local", "key": "local:h", "origin": None})
-        def declared_secret(self, name: str): return live_secrets.get(name)
-        def sdk_profiles(self): return profiles_state["profiles"], profiles_state["active"]
-        def session_surface(self): return "cli"
-        def session_source(self): return "cli"
-        def in_delegated_child(self): return False
-        def fork_origin(self): return ""
-        def register_tool(self, **kw): self.tools[kw["name"]] = kw
-        def on_unload(self, fn): unloads.append(fn)
-
-    hctx = _HostIsoCtx()
+    hctx = _session_ctx(platform="local", key="local:h", surface="cli", source="cli", unload=True)
+    hctx.declared_secret = lambda name: live_secrets.get(name)
+    hctx.sdk_profiles = lambda: (profiles_state["profiles"], profiles_state["active"])
+    unloads = hctx.unload_callbacks
     poppy_hermes.register(hctx)
     assert hctx.tools["poppy_search"]["check_fn"]() is True
     live_secrets["POPPY_SEARCH_URL"] = None
@@ -1395,170 +1263,11 @@ def test_hermes_v2_host_isolation_live_config_multi_profile_and_unload_stateless
     assert json.loads(hctx.tools["poppy_search"]["handler"]({"query": "shoes"}))["error"] == "plugin_unloaded"
 
 
-def test_direct_bare_response_polls_event_page_and_recovers_across_invocations(monkeypatch, tmp_path):
-    """direct.py persists accepted bare Responses through real SQLite continuation receipts and recovers across invocations."""
-    import httpx
-    from cryptography.hazmat.primitives import serialization
-    from cryptography.hazmat.primitives.asymmetric import ec
-    from poppy_hermes import continuation as cont_module
-    from poppy_hermes import direct as direct_module
-
-    import poppy_agent
-    import poppy_agent.session as session_module
-    from poppy_agent import DiscoveryResult
-    from poppy_agent.conversation import ProtocolError, Signer
-
-    key = ec.generate_private_key(ec.SECP256R1())
-    key_dir = tmp_path / "keys"
-    key_dir.mkdir(mode=0o700)
-    key_path = key_dir / "key.pem"
-    key_path.write_bytes(
-        key.private_bytes(
-            serialization.Encoding.PEM,
-            serialization.PrivateFormat.PKCS8,
-            serialization.NoEncryption(),
-        )
-    )
-    key_path.chmod(0o600)
-    state_dir = tmp_path / "state"
-    state_dir.mkdir(mode=0o700)
-
-    monkeypatch.setenv("POPPY_SINGLE_USER", "1")
-    monkeypatch.setenv("POPPY_TRUSTED_OPERATOR_TERMINAL", "1")
-    monkeypatch.setenv("POPPY_CLIENT_ID", "https://agent.example/client.json")
-    monkeypatch.setenv("POPPY_KEY_PATH", str(key_path))
-    monkeypatch.setenv("POPPY_KEY_ID", "k-direct")
-    monkeypatch.setenv("POPPY_USER_ID", "user-1")
-    monkeypatch.setenv("POPPY_STATE_DIR", str(state_dir))
-
-    signer = Signer(key, "k-direct")
-    company = DiscoveryResult(
-        input_domain="shop.example",
-        source_url="https://shop.example/.well-known/poppy.json",
-        document_source_url="https://shop.example/.well-known/poppy.json",
-        protocol_version="1.0",
-        organization={"name": "Shop", "domain": "shop.example"},
-        interfaces={"agent": {"protocols": [{"type": "poppy", "endpoint": "https://shop.example/conversations"}]}},
-        document={
-            "protocol_version": "1.0",
-            "organization": {"name": "Shop", "domain": "shop.example"},
-            "agent": {"protocols": [{"type": "poppy", "endpoint": "https://shop.example/conversations"}]},
-        },
-        identifier="https://shop.example",
-    )
-
-    state = {"fail_read": False, "reads": 0, "opens": 0, "sends": 0}
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/.well-known/poppy.json":
-            return httpx.Response(200, json=company.document)
-        if request.url.path == "/.well-known/oauth-protected-resource":
-            return httpx.Response(404)
-        if request.url.path == "/conversations" and request.method == "POST":
-            state["opens"] += 1
-            return httpx.Response(201, json={"conversation_id": "cnv_child_1"})
-        if request.url.path == "/conversations/cnv_child_1/messages" and request.method == "POST":
-            state["sends"] += 1
-            return httpx.Response(202, json={"conversation_id": "cnv_child_1"})
-        if request.url.path == "/conversations/cnv_child_1/events" and request.method == "GET":
-            state["reads"] += 1
-            if state["fail_read"]:
-                return httpx.Response(500, json={"error": "server_error"})
-            cur = f"cur_{state['reads']}"
-            return httpx.Response(200, json={
-                "conversation_id": "cnv_child_1",
-                "cursor": cur,
-                "has_more": False,
-                "working": False,
-                "closed": False,
-                "handoff": "none",
-                "responder": "human",
-                "events": [{"id": f"e_{state['reads']}", "type": "message", "created_at": "2026-10-08T19:03:00Z",
-                            "message": {"id": f"m_{state['reads']}", "role": "company", "author": {"type": "human"}, "text": "Hello"}}],
-            })
-        return httpx.Response(404)
-
-    async def resolve(_host):
-        return ["93.184.216.34"]
-
-    monkeypatch.setattr(direct_module.sys.stdin, "isatty", lambda: True)
-    monkeypatch.setattr(direct_module.sys.stdout, "isatty", lambda: True)
-    monkeypatch.setattr(poppy_agent, "_rate_limits", {})
-    monkeypatch.setattr(poppy_agent, "_resolve_addresses", resolve)
-    monkeypatch.setattr(poppy_agent, "_safe_client", lambda **_kw: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
-    monkeypatch.setattr(session_module, "_safe_client", lambda **_kw: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
-    monkeypatch.setattr(direct_module, "_identity", lambda _d: ("https://agent.example/client.json", signer, "user-1", None))
-
-    parent_cp = {
-        "version": 1,
-        "domain": "shop.example",
-        "client_id": "https://agent.example/client.json",
-        "issuer": "https://shop.example",
-        "endpoint": "https://shop.example/conversations",
-        "user_id": "user-1",
-        "account_key": None,
-        "conversation_id": "cnv_parent_1",
-        "cursor": "cur_p1",
-        "protocol_version": "1.0",
-    }
-
-    # Save real receipt in isolated SQLite DB via production save_direct()
-    ref = cont_module.save_direct("shop.example", parent_cp, None)
-
-    # 1. Opening WITHOUT invitation -> bare Response accepted, follow-up GET fails -> real _DirectClaim.update() persists read intent
-    state["fail_read"] = True
-    monkeypatch.setattr("builtins.input", lambda _p="": "JOIN")
-    monkeypatch.setattr(direct_module, "_words", lambda: "Uninvited opening text")
-    with pytest.raises(ProtocolError):
-        asyncio.run(direct_module.run_direct("shop.example", ref))
-    rec1 = cont_module.get_direct("shop.example", ref)
-    assert state["opens"] == 1
-    assert rec1["status"] == "open"
-    assert rec1["child_id"] == "cnv_child_1"
-    assert rec1["child_checkpoint"]["conversation_id"] == "cnv_child_1"
-    assert rec1["child_checkpoint"]["cursor"] is None
-    assert rec1["intent"]["operation"] == "read"
-
-    # 2. Next invocation on the SAME real receipt recovers via strict read (no second open!), clears intent, then sends a message whose bare-Response GET ALSO fails
-    def _next_fail_on_send(prompt=""):
-        val = next(run2_inputs)
-        if val == "SEND":
-            state["fail_read"] = True
-        return val
-
-    state["fail_read"] = False
-    run2_inputs = iter(["SEND"])
-    monkeypatch.setattr("builtins.input", _next_fail_on_send)
-    monkeypatch.setattr(direct_module, "_words", lambda: "First follow-up after open recovery")
-    with pytest.raises(ProtocolError):
-        asyncio.run(direct_module.run_direct("shop.example", ref))
-    rec2 = cont_module.get_direct("shop.example", ref)
-    assert state["opens"] == 1
-    assert state["sends"] == 1
-    assert rec2["status"] == "open"
-    assert rec2["intent"]["operation"] == "read"
-    assert rec2["child_checkpoint"]["cursor"] == "cur_2"
-
-    # 3. Third invocation on the SAME real receipt recovers the accepted send via strict read, clears intent, and allows a further SEND + LEAVE
-    state["fail_read"] = False
-    run3_inputs = iter(["SEND", "LEAVE"])
-    monkeypatch.setattr("builtins.input", lambda _p="": next(run3_inputs))
-    monkeypatch.setattr(direct_module, "_words", lambda: "Second follow-up proving send is unlocked")
-    asyncio.run(direct_module.run_direct("shop.example", ref))
-    rec3 = cont_module.get_direct("shop.example", ref)
-    assert state["opens"] == 1
-    assert state["sends"] == 2
-    assert rec3["status"] == "open"
-    assert rec3["intent"] is None
-    assert rec3["child_checkpoint"]["cursor"] == "cur_5"
-
-    # 4. Also verify confirm_direct_closed transitions an awaiting-delivery 'open' receipt cleanly to 'draining'
-    ref_close = cont_module.save_direct("shop.example", parent_cp, None)
-    state["fail_read"] = True
-    monkeypatch.setattr("builtins.input", lambda _p="": "JOIN")
-    monkeypatch.setattr(direct_module, "_words", lambda: "Opening before parent direct_closed")
-    with pytest.raises(ProtocolError):
-        asyncio.run(direct_module.run_direct("shop.example", ref_close))
-    drained = cont_module.confirm_direct_closed("shop.example", ref_close, "cnv_child_1")
-    assert drained["status"] == "draining"
-    assert drained["intent"]["operation"] == "read"
+def test_unhashable_actions_return_invalid_input(session_ctx):
+    ctx = session_ctx()
+    poppy_hermes.register(ctx)
+    for tool_name in ("poppy_conversation", "poppy_mcp"):
+        handler = ctx.tools[tool_name]["handler"]
+        for bad_action in ([], {}, {"x": 1}):
+            res = json.loads(handler({"action": bad_action}))
+            assert res == {"success": False, "error": "invalid_input"}

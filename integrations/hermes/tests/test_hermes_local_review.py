@@ -115,29 +115,19 @@ def test_local_review_invalid_expired_and_replayed_codes(local_coverage_host, mo
     assert host.sessions[handle].conversation.sent == []
 
 
-def test_local_review_command_rejects_environment_only_and_other_surfaces(local_coverage_host, monkeypatch):
+def test_local_review_command_rejects_environment_only_and_other_surfaces(local_coverage_host, monkeypatch, session_ctx):
     from types import SimpleNamespace
 
     import poppy_hermes as module
     host = local_coverage_host
     ident = {'platform': 'local', 'key': 'local:session', 'origin': None}
     delegated = {'child': False, 'fork': ''}
-    class Context:
-        profile_name = 'default'
-        def __init__(self):
-            self.tools, self.commands = {}, {}
-            self.sessions = SimpleNamespace(identity=lambda: dict(ident))
-        def session_surface(self): return 'gateway'
-        def in_delegated_child(self): return delegated['child']
-        def fork_origin(self): return delegated['fork']
-        def register_tool(self, **kwargs): self.tools[kwargs['name']] = kwargs
-        def register_command(self, name, handler, **kwargs): self.commands[name] = handler
     monkeypatch.setattr(module, 'Host', lambda **kw: host)
     monkeypatch.setattr(module, 'identity_configured', lambda: True)
     monkeypatch.setenv('HERMES_SESSION_ID', 'session-id')
-    ctx = Context()
+    ctx = session_ctx(ident=ident, delegated=lambda: delegated['child'], fork=lambda: delegated['fork'], commands=True)
     module.register(ctx)
-    command = ctx.commands['poppy-review']
+    command = ctx.commands['poppy-review']['handler']
     handle = json.loads(ctx.tools['poppy_conversation']['handler'](
         {'action': 'start', 'domain': 'example.com', 'text': 'Check order'}, session_id='session-id'
     ))['session']
@@ -422,31 +412,22 @@ def test_operation_review_decline_invalid_code_and_wrong_origin(local_operation_
     assert not host.sessions['handle'].conversation.sent
 
 
-def test_operation_command_requires_trusted_local_human(local_operation_host, monkeypatch):
+def test_operation_command_requires_trusted_local_human(local_operation_host, monkeypatch, session_ctx):
     from types import SimpleNamespace
 
     import poppy_hermes as module
     origin = ('local:key', 'session', 'profile')
     ident = {'platform': 'local', 'key': origin[0], 'origin': None}
     delegated = {'child': False}
-    class Context:
-        profile_name = origin[2]
-        def __init__(self):
-            self.commands = {}; self.tools = {}
-            self.sessions = SimpleNamespace(identity=lambda: dict(ident))
-        def session_surface(self): return 'gateway'
-        def in_delegated_child(self): return delegated['child']
-        def fork_origin(self): return ''
-        def register_tool(self, **kwargs): self.tools[kwargs['name']] = kwargs
-        def register_command(self, name, handler, **kwargs): self.commands[name] = handler
     monkeypatch.setattr(module, 'Host', lambda **kw: local_operation_host)
-    ctx = Context(); module.register(ctx)
+    ctx = session_ctx(profile=origin[2], ident=ident, delegated=lambda: delegated['child'], commands=True)
+    module.register(ctx)
     assert json.loads(ctx.tools['poppy_conversation']['handler'](
         {'action': 'operation_preview', 'session': 'handle'}, session_id='session'
     ))['success']
     source = SimpleNamespace(platform=SimpleNamespace(value='local'), profile='profile')
     kwargs = {'source': source, 'session_id': 'session', 'session_key': 'local:key', 'platform': 'local'}
-    command = ctx.commands['poppy-operation']
+    command = ctx.commands['poppy-operation']['handler']
     for wrong in ({'platform': 'telegram'}, {'session_id': ''}, {'session_key': 'other'},
                   {'source': SimpleNamespace(platform=SimpleNamespace(value='telegram'), profile='profile')},
                   {'source': SimpleNamespace(platform=SimpleNamespace(value='local'), profile='other')}):
@@ -513,7 +494,7 @@ def test_operation_waits_for_all_events_and_blocks_changed_state(local_operation
     assert not state.conversation.sent
 
 
-def test_hermes_local_origin_prefers_public_bound_session_env(monkeypatch):
+def test_hermes_local_origin_prefers_public_bound_session_env():
     from types import SimpleNamespace
 
     import poppy_hermes as module
@@ -540,26 +521,16 @@ def test_hermes_local_origin_prefers_public_bound_session_env(monkeypatch):
     assert module._local_origin('cli-1', ctx=ctx) is None
 
 
-def test_hermes_review_and_operation_commands_expose_explicit_dispatch_signatures():
+def test_hermes_review_and_operation_commands_expose_explicit_dispatch_signatures(session_ctx):
     import inspect
 
     import poppy_hermes as module
 
-    class Context:
-        def __init__(self):
-            self.commands = {}
-
-        def register_tool(self, **kwargs):
-            pass
-
-        def register_command(self, name, handler, **kwargs):
-            self.commands[name] = handler
-
-    ctx = Context()
+    ctx = session_ctx(commands=True)
     module.register(ctx)
     expected = {'raw_args', 'source', 'session_id', 'session_key', 'platform'}
     for name in ('poppy-review', 'poppy-operation'):
-        params = inspect.signature(ctx.commands[name]).parameters
+        params = inspect.signature(ctx.commands[name]['handler']).parameters
         assert set(params) == expected
         assert all(p.kind is not inspect.Parameter.VAR_KEYWORD for p in params.values())
 

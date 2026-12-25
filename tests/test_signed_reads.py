@@ -1,6 +1,4 @@
 import asyncio
-import base64
-import json
 from types import SimpleNamespace
 
 import httpx
@@ -14,10 +12,10 @@ from poppy_agent.oauth import Tokens
 from poppy_agent.openapi import OpenAPIError, ReadOnlyAPI
 from poppy_agent.session import SignedOutSession
 
+from .conftest import jwt_claims
 
-def claims(token):
-    body = token.split('.')[1]
-    return json.loads(base64.urlsafe_b64decode(body + '=' * (-len(body) % 4)))
+
+def claims(token): return jwt_claims(token)[1]
 
 
 @pytest.mark.parametrize('kind', ['Bearer', 'DPoP'])

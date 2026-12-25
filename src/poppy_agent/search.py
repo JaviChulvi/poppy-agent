@@ -13,13 +13,9 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from . import PoppyError
+from . import PoppyError, _parse_json_strict, _read_identity_body_sync
 
-__all__ = [
-    "SearchError",
-    "SearchResponse",
-    "search",
-]
+__all__ = ["SearchError", "SearchResponse", "search"]
 
 
 _WORKERS = threading.BoundedSemaphore(4)
@@ -86,16 +82,9 @@ def _clean(value, depth=0, path=()):
     return None
 
 
-def search(
-    query: str | None = None,
-    *,
-    base_url: str,
-    limit: int = 5,
-    offset: int = 0,
-    agent_protocol: str | None = None,
-    view: Literal["compact", "simple"] = "compact",
-    transport: httpx.BaseTransport | None = None,
-) -> SearchResponse:
+def search(query: str | None = None, *, base_url: str, limit: int = 5, offset: int = 0,
+    agent_protocol: str | None = None, view: Literal["compact", "simple"] = "compact",
+    transport: httpx.BaseTransport | None = None) -> SearchResponse:
     """Search the configured index. Returned fields are untrusted data."""
     if query is not None and (not isinstance(query, str) or not query.strip() or len(query) > 200):
         raise SearchError("Query must contain 1 to 200 characters")
@@ -116,11 +105,9 @@ def search(
         if not _WORKERS.acquire(blocking=False):
             raise SearchError("Search service is busy")
         try:
-            completed = subprocess.run(
-                [sys.executable, "-m", "poppy_agent.search", "--worker"],
+            completed = subprocess.run([sys.executable, "-m", "poppy_agent.search", "--worker"],
                 input=json.dumps({"endpoint": endpoint, "query": query, "limit": limit, "offset": offset, "agent_protocol": agent_protocol, "view": view}),
-                capture_output=True, text=True, timeout=_TOTAL_TIMEOUT, check=False,
-            )
+                capture_output=True, text=True, timeout=_TOTAL_TIMEOUT, check=False)
             if completed.returncode != 0:
                 raise SearchError("Search service request failed or returned invalid data")
             return json.loads(completed.stdout)
@@ -178,7 +165,7 @@ def _fetch(endpoint, query, limit, offset, agent_protocol, transport, view="comp
                 with client.stream("GET", endpoint, params=params, headers={"Accept-Encoding": "identity"}) as response:
                     response.raise_for_status()
                     body = _read_body(response)
-        data = json.loads(body, parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
+        data = _parse_json_strict(body)
         if not isinstance(data, dict) or not isinstance(data.get("results"), list):
             raise ValueError
         if agent_protocol is not None and (not isinstance(data.get("applied_filters"), dict) or data["applied_filters"].get("agent_protocol") != agent_protocol):
@@ -195,6 +182,16 @@ def _fetch(endpoint, query, limit, offset, agent_protocol, transport, view="comp
         raise SearchError("Search service request failed or returned invalid data") from None
 
 
+def _read_body(response: httpx.Response) -> bytearray:
+    return _read_identity_body_sync(
+        response,
+        256 * 1024,
+        SearchError("Search service returned unsupported encoding"),
+        SearchError("Search response is too large"),
+        strip=False,
+    )
+
+
 def _unsupported_view(response):
     if response.reason_phrase == "invalid search view":
         return True
@@ -207,17 +204,6 @@ def _unsupported_view(response):
             return False
         body.extend(chunk)
     return b"<p>Message: invalid search view.</p>" in body
-
-
-def _read_body(response):
-    if response.headers.get("content-encoding", "identity").lower() != "identity":
-        raise SearchError("Search service returned unsupported encoding")
-    body = bytearray()
-    for chunk in response.iter_bytes():
-        body.extend(chunk)
-        if len(body) > 256 * 1024:
-            raise SearchError("Search response is too large")
-    return body
 
 
 def _worker():

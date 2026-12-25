@@ -11,7 +11,10 @@ import poppy_agent.browser as browser_module
 import poppy_agent.session as session_module
 from poppy_agent.browser import BrowserJoinError, join_browser
 from poppy_agent.conversation import ProtocolError, Signer
+from poppy_agent.oauth import Tokens
 from poppy_agent.session import SignedOutSession
+
+from .conftest import jwt_claims, make_company, patch_sdk_http
 
 
 class Page:
@@ -38,20 +41,12 @@ class Browser:
 
 
 def install(monkeypatch, *, web=None, status=204):
-    company = SimpleNamespace(protocol_version='1.0', organization={'domain': 'example.com'},
-        source_url='https://example.com/.well-known/poppy.json', identifier='https://example.com',
-        document={'web': web or {'browser_session_endpoint': 'https://example.com/join'}})
-    async def discover(_): return company
-    async def safe(_): pass
+    company = make_company(with_conversation=False, with_mcp=False, document_extra={'web': web or {'browser_session_endpoint': 'https://example.com/join'}})
     sent = []
     def handle(req):
         sent.append(req)
         return httpx.Response(status, json={'error': 'invalid_request'} if status != 204 else None)
-    monkeypatch.setattr(session_module, 'discover_async', discover)
-    monkeypatch.setattr(session_module, '_assert_safe_url', safe)
-    monkeypatch.setattr(browser_module, '_assert_safe_url', safe)
-    monkeypatch.setattr(session_module, '_rate_limited', lambda *args: 0)
-    monkeypatch.setattr(session_module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handle)))
+    patch_sdk_http(monkeypatch, handle, modules=(session_module, browser_module), company=company)
     return sent
 
 
@@ -74,8 +69,7 @@ def test_join_authorizes_only_browser_code_then_submits(monkeypatch):
     assert json.loads(req.content) == {'code': 'browser-only-secret'}
     assert req.headers['Poppy-Version'] == '1.0'
     assert 'authorization' not in req.headers
-    payload = req.headers['Poppy-Session'].split('.')[1]
-    claims = json.loads(base64.urlsafe_b64decode(payload + '=' * (-len(payload) % 4)))
+    _, claims = jwt_claims(req.headers['Poppy-Session'])
     assert claims['htu'] == 'https://example.com/join/authorize' and claims['htm'] == 'POST' and 'ath' not in claims
 
 
@@ -254,7 +248,6 @@ def test_signed_in_browser_join_bearer_and_dpop_nonce_retry(monkeypatch, token_t
     import hashlib
 
     import poppy_agent.oauth as oauth
-    from poppy_agent.oauth import Tokens
 
     requests = []
     def handle(req):
@@ -310,7 +303,6 @@ def test_signed_in_browser_join_bearer_and_dpop_nonce_retry(monkeypatch, token_t
 
 def test_signed_in_browser_join_enforces_scope_unscoped_policy_and_challenges(monkeypatch):
     import poppy_agent.oauth as oauth
-    from poppy_agent.oauth import Tokens
 
     requests = []
     def handle(req):
@@ -390,5 +382,117 @@ def test_signed_in_browser_join_enforces_scope_unscoped_policy_and_challenges(mo
                                    authorize_account=mutating_authorize, allow_unscoped=True)
             assert err.value.code == 'account_preflight_failed'
             assert mut_browser.page is None
+
+    asyncio.run(run())
+
+
+def test_browser_join_validation_branches(monkeypatch):
+    """Cover browser join preconditions, disabled/invalid endpoints, Poppy 0.4, and invalid codes."""
+    signer = Signer(ec.generate_private_key(ec.SECP256R1()), "kid")
+
+    class DummyPage:
+        def __init__(self, url: str, code: object):
+            self.url = url
+            self._code = code
+
+        async def read_code(self):
+            return self._code
+
+        async def submit(self):
+            return None
+
+        async def aclose(self):
+            return None
+
+    class DummyBrowser:
+        def __init__(self, code: object = "ok"):
+            self.code = code
+            self.discarded = False
+
+        async def open_join(self, endpoint: str):
+            return DummyPage(endpoint, self.code)
+
+        async def discard(self):
+            self.discarded = True
+
+    async def safe(_url):
+        return None
+
+    monkeypatch.setattr(browser_module, "_assert_safe_url", safe)
+    monkeypatch.setattr(session_module, "_assert_safe_url", safe)
+    monkeypatch.setattr(session_module, "_rate_limited", lambda *_: 0)
+    monkeypatch.setattr(session_module, "_safe_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(204))))
+
+    async def run():
+        # enable_operations session rejected.
+        ops_company = make_company()
+        ops_company.document["extensions"] = {"operations": [{"version": "3"}]}
+        async with SignedOutSession(
+            "example.com", client_id="https://agent.example/c", pairwise_user_id="u",
+            signer=signer, enable_operations=True, company=ops_company,
+        ) as sess:
+            with pytest.raises(ValueError, match="enable_operations"):
+                await join_browser(sess, DummyBrowser())
+
+        # authorize_account without tokens rejected; non-Tokens rejected.
+        c_plain = make_company()
+        c_plain.document["web"] = {"browser_session_endpoint": "https://example.com/join"}
+        c_plain.interfaces["web"] = c_plain.document["web"]
+        async with SignedOutSession(
+            "example.com", client_id="https://agent.example/c", pairwise_user_id="u",
+            signer=signer, company=c_plain,
+        ) as sess:
+            await sess.task_coverage()
+            with pytest.raises(ValueError, match="authorize_account requires tokens"):
+                await join_browser(sess, DummyBrowser(), authorize_account=lambda *_: True)
+            with pytest.raises(ValueError, match="valid tokens"):
+                await join_browser(sess, DummyBrowser(), tokens="not-tokens", authorize_account=lambda *_: True)
+
+            # Empty / oversized code from page discards context.
+            for bad_code in ("", "x" * 1025, 123):
+                b = DummyBrowser(code=bad_code)
+                with pytest.raises(BrowserJoinError, match="Invalid browser join page"):
+                    await join_browser(sess, b)
+                assert b.discarded
+
+        # web.disabled, missing endpoint, and query endpoint rejected.
+        for web_doc, match in (
+            ({"disabled": True}, "not available"),
+            ({}, "not advertised"),
+            ({"browser_session_endpoint": "https://example.com/join?x=1"}, "not authorized"),
+        ):
+            c = make_company()
+            c.document["web"] = web_doc
+            c.interfaces["web"] = web_doc
+            async with SignedOutSession(
+                "example.com", client_id="https://agent.example/c", pairwise_user_id="u",
+                signer=signer, company=c,
+            ) as sess:
+                await sess.task_coverage()
+                with pytest.raises(BrowserJoinError, match=match):
+                    await join_browser(sess, DummyBrowser())
+
+        # Poppy 0.4 signed-in browser join rejected.
+        c04 = SimpleNamespace(
+            protocol_version="0.4",
+            organization={"domain": "example.com"},
+            source_url="https://example.com/.well-known/poppy.json",
+            identifier="https://issuer.example",
+            document={"web": {"browser_session_endpoint": "https://example.com/join"}},
+        )
+        async def discover04(_):
+            return c04
+        monkeypatch.setattr(session_module, "discover_async", discover04)
+        tokens = Tokens(
+            "tok", "Bearer", "ref", frozenset({"poppy:browser-sign-in"}), None,
+            issuer="https://issuer.example", client_id="https://agent.example/c", user_id="u",
+        )
+        async with SignedOutSession(
+            "example.com", client_id="https://agent.example/c", pairwise_user_id="u",
+            signer=signer, allow_legacy_openapi=True,
+        ) as sess:
+            await sess.task_coverage()
+            with pytest.raises(ValueError, match=r"Poppy 1\.x"):
+                await join_browser(sess, DummyBrowser(), tokens=tokens, authorize_account=lambda *_: True)
 
     asyncio.run(run())

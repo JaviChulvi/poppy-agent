@@ -1,12 +1,23 @@
 import base64
 import json
+import os
+from pathlib import Path
 
 import httpx
 import pytest
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, utils
+from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
-from poppy_agent.identity import HostedIdentityClient, IdentityError, _b64
+import poppy_agent.identity as identity_module
+from poppy_agent.conversation import Signer
+from poppy_agent.identity import (
+    HostedIdentityClient,
+    IdentityError,
+    _b64,
+    create_static_identity,
+    read_private_key_bytes,
+)
 
 
 def test_identity_retry_rotation_and_retirement(tmp_path):
@@ -233,3 +244,382 @@ def test_identity_default_transport_blocks_private_hosts_and_works_in_running_lo
         ('checked', 'https://identity.example/identity/challenges'),
         ('post', 'https://identity.example/identity/challenges', 'identity'),
     ]
+
+
+def test_create_static_identity_es256_ps384_and_umask(tmp_path: Path):
+    old_umask = os.umask(0o077)
+    try:
+        key_dir = tmp_path / "private-state"
+        pub_dir = tmp_path / "public-es256"
+        result = create_static_identity(
+            "https://agent.example/poppy/client.json",
+            key_path=key_dir / "identity.pem",
+            public_dir=pub_dir,
+        )
+    finally:
+        os.umask(old_umask)
+
+    assert result["algorithm"] == "ES256"
+    assert result["jwks_uri"] == "https://agent.example/poppy/jwks.json"
+    assert (key_dir.stat().st_mode & 0o777) == 0o700
+    assert ((key_dir / "identity.pem").stat().st_mode & 0o777) == 0o600
+    # Explicit fchmod guarantees readable 0644 public JSON even under umask 0077
+    assert ((pub_dir / "client.json").stat().st_mode & 0o777) == 0o644
+    assert ((pub_dir / "jwks.json").stat().st_mode & 0o777) == 0o644
+
+    client_doc = json.loads((pub_dir / "client.json").read_text(encoding="utf-8"))
+    jwks_doc = json.loads((pub_dir / "jwks.json").read_text(encoding="utf-8"))
+    assert client_doc["client_id"] == "https://agent.example/poppy/client.json"
+    assert client_doc["jwks_uri"] == "https://agent.example/poppy/jwks.json"
+    assert client_doc["token_endpoint_auth_method"] == "private_key_jwt"
+    assert client_doc["redirect_uris"] == ["http://127.0.0.1/callback"]
+    assert len(jwks_doc["keys"]) == 1
+    jwk = jwks_doc["keys"][0]
+    assert jwk["kty"] == "EC" and jwk["crv"] == "P-256" and jwk["alg"] == "ES256"
+    assert jwk["kid"] == result["key_id"]
+    assert "d" not in jwk
+
+    # Key loads via read_private_key_bytes and signs with Signer
+    loaded = load_pem_private_key(read_private_key_bytes(key_dir / "identity.pem"), password=None)
+    assert isinstance(loaded, ec.EllipticCurvePrivateKey)
+    delegation = Signer(loaded, result["key_id"]).delegate(result["client_id"])
+    assert delegation.token.count(".") == 2
+
+    # PS384 RSA support + explicit same-domain jwks_uri + explicit key_id + custom redirects
+    rsa_pub = tmp_path / "public-rsa"
+    rsa_res = create_static_identity(
+        "https://agent.example/id",
+        jwks_uri="https://agent.example/keys.json",
+        key_path=key_dir / "rsa.pem",
+        public_dir=rsa_pub,
+        key_id="-rsa-key-1",
+        algorithm="PS384",
+        redirect_uris=("https://agent.example/cb", "http://[::1]/callback"),
+    )
+    assert rsa_res["algorithm"] == "PS384"
+    assert rsa_res["key_id"] == "-rsa-key-1"
+    rsa_jwk = json.loads((rsa_pub / "jwks.json").read_text(encoding="utf-8"))["keys"][0]
+    assert rsa_jwk["kty"] == "RSA" and rsa_jwk["alg"] == "PS384" and rsa_jwk["kid"] == "-rsa-key-1"
+    assert "d" not in rsa_jwk
+
+
+def test_create_static_identity_safety_symlinks_and_rollback(monkeypatch, tmp_path: Path):
+    key_dir = tmp_path / "priv"
+    pub_dir = tmp_path / "pub"
+    first = create_static_identity(
+        "https://agent.example/client.json",
+        key_path=key_dir / "id.pem",
+        public_dir=pub_dir,
+    )
+    orig_pem = (key_dir / "id.pem").read_bytes()
+    orig_jwks = (pub_dir / "jwks.json").read_bytes()
+    orig_client = (pub_dir / "client.json").read_bytes()
+
+    # Refuses overwrite without force=True and leaves files untouched
+    with pytest.raises(FileExistsError):
+        create_static_identity(
+            "https://agent.example/client.json",
+            key_path=key_dir / "id.pem",
+            public_dir=pub_dir,
+        )
+    assert (key_dir / "id.pem").read_bytes() == orig_pem
+
+    # Forced replacement rollback: if installing the 3rd file fails, existing identity is restored intact
+    real_replace = os.replace
+    replace_calls = 0
+
+    def failing_replace(src, dst, **kwargs):
+        nonlocal replace_calls
+        replace_calls += 1
+        if replace_calls == 3:
+            raise OSError("simulated disk full during client.json replace")
+        return real_replace(src, dst, **kwargs)
+
+    monkeypatch.setattr(identity_module.os, "replace", failing_replace)
+    with pytest.raises(OSError, match="simulated disk full"):
+        create_static_identity(
+            "https://agent.example/client.json",
+            key_path=key_dir / "id.pem",
+            public_dir=pub_dir,
+            force=True,
+        )
+    monkeypatch.setattr(identity_module.os, "replace", real_replace)
+    assert (key_dir / "id.pem").read_bytes() == orig_pem
+    assert (pub_dir / "jwks.json").read_bytes() == orig_jwks
+    assert (pub_dir / "client.json").read_bytes() == orig_client
+    assert not [p for p in key_dir.iterdir() if p.name.startswith(".")]
+    assert not [p for p in pub_dir.iterdir() if p.name.startswith(".")]
+
+    # Rollback failure itself is reported (not silently suppressed) and preserves the backup file
+    rb_calls = 0
+
+    def failing_install_and_restore(src, dst, **kwargs):
+        nonlocal rb_calls
+        rb_calls += 1
+        if rb_calls == 2:
+            raise OSError("install boom")
+        if rb_calls == 3:
+            raise OSError("restore boom")
+        return real_replace(src, dst, **kwargs)
+
+    monkeypatch.setattr(identity_module.os, "replace", failing_install_and_restore)
+    with pytest.raises(OSError, match=r"rollback errors:.*preserved backups:"):
+        create_static_identity(
+            "https://agent.example/client.json",
+            key_path=key_dir / "id.pem",
+            public_dir=pub_dir,
+            force=True,
+        )
+    monkeypatch.setattr(identity_module.os, "replace", real_replace)
+    preserved = [p for p in key_dir.iterdir() if p.name.startswith(".poppy-bak-")]
+    assert len(preserved) == 1
+    assert preserved[0].read_bytes() == orig_pem
+    preserved[0].unlink()
+    (key_dir / "id.pem").write_bytes(orig_pem)
+    (key_dir / "id.pem").chmod(0o600)
+
+    # Non-force rollback: if os.link fails mid-way, zero files or temps remain
+    fresh_key_dir = tmp_path / "fresh_priv"
+    fresh_pub_dir = tmp_path / "fresh_pub"
+    real_link = os.link
+    link_calls = 0
+
+    def failing_link(src, dst, **kwargs):
+        nonlocal link_calls
+        assert kwargs.get("follow_symlinks") is False
+        link_calls += 1
+        if link_calls == 2:
+            raise OSError("simulated link failure")
+        return real_link(src, dst, **kwargs)
+
+    monkeypatch.setattr(identity_module.os, "link", failing_link)
+    with pytest.raises(OSError, match="simulated link failure"):
+        create_static_identity(
+            "https://agent.example/client.json",
+            key_path=fresh_key_dir / "id.pem",
+            public_dir=fresh_pub_dir,
+        )
+    monkeypatch.setattr(identity_module.os, "link", real_link)
+    assert list(fresh_key_dir.iterdir()) == []
+    assert list(fresh_pub_dir.iterdir()) == []
+
+    # Normal force=True replaces cleanly with a fresh key and leaves no temps/backups
+    second = create_static_identity(
+        "https://agent.example/client.json",
+        key_path=key_dir / "id.pem",
+        public_dir=pub_dir,
+        force=True,
+    )
+    assert second["key_id"] != first["key_id"]
+    assert ((key_dir / "id.pem").stat().st_mode & 0o777) == 0o600
+    assert not [p for p in key_dir.iterdir() if p.name.startswith(".")]
+    assert not [p for p in pub_dir.iterdir() if p.name.startswith(".")]
+
+    # Refuses key inside public_dir or a subdirectory of public_dir (inode check)
+    with pytest.raises(ValueError, match="must not be inside public_dir"):
+        create_static_identity(
+            "https://agent.example/client.json",
+            key_path=pub_dir / "nested" / "id.pem",
+            public_dir=pub_dir,
+            force=True,
+        )
+
+    # Refuses intermediate symlink unconditionally via descriptor walk (even as root)
+    real_sub = tmp_path / "real_sub"
+    real_sub.mkdir(mode=0o700)
+    real_sub.chmod(0o700)
+    sym_parent = tmp_path / "sym_parent"
+    sym_parent.symlink_to(real_sub)
+    with pytest.raises(ValueError, match="symlink"):
+        create_static_identity(
+            "https://agent.example/client.json",
+            key_path=sym_parent / "sub" / "id.pem",
+            public_dir=tmp_path / "pub_sym",
+        )
+    # read_private_key_bytes also rejects intermediate symlinks
+    nested_real = real_sub / "deep"
+    nested_real.mkdir(mode=0o700)
+    nested_real.chmod(0o700)
+    (nested_real / "k.pem").write_bytes(orig_pem)
+    (nested_real / "k.pem").chmod(0o600)
+    with pytest.raises(OSError):
+        read_private_key_bytes(sym_parent / "deep" / "k.pem")
+
+    # Post-install backup cleanup failure preserves the installed identity and reports cleanup_warnings
+    real_unlink = os.unlink
+
+    def fail_backup_unlink(path, **kwargs):
+        if isinstance(path, str) and path.startswith(".poppy-bak-"):
+            raise OSError("simulated backup unlink permission error")
+        return real_unlink(path, **kwargs)
+
+    monkeypatch.setattr(identity_module.os, "unlink", fail_backup_unlink)
+    cleanup_res = create_static_identity(
+        "https://agent.example/client.json",
+        key_path=key_dir / "id.pem",
+        public_dir=pub_dir,
+        force=True,
+    )
+    monkeypatch.setattr(identity_module.os, "unlink", real_unlink)
+    assert cleanup_res.get("cleanup_warnings")
+    assert any(".poppy-bak-" in w for w in cleanup_res["cleanup_warnings"])
+    assert json.loads((pub_dir / "jwks.json").read_text(encoding="utf-8"))["keys"][0]["kid"] == cleanup_res["key_id"]
+    for leftover in list(key_dir.glob(".poppy-bak-*")) + list(pub_dir.glob(".poppy-bak-*")):
+        leftover.unlink()
+
+    # Rejects raw '..' path components and empty public_dir/key_path before normalization
+    with pytest.raises(ValueError, match="invalid"):
+        create_static_identity(
+            "https://agent.example/client.json",
+            key_path=key_dir / "sub" / ".." / "id.pem",
+            public_dir=tmp_path / "pub_dotdot",
+        )
+    with pytest.raises(ValueError, match="public_dir path is invalid"):
+        create_static_identity(
+            "https://agent.example/client.json",
+            key_path=key_dir / "empty_pub.pem",
+            public_dir="",
+        )
+    with pytest.raises(ValueError, match="Private key path is invalid"):
+        create_static_identity(
+            "https://agent.example/client.json",
+            key_path="",
+            public_dir=tmp_path / "pub_empty_key",
+        )
+    with pytest.raises(ValueError, match="sequence of directory paths"):
+        create_static_identity(
+            "https://agent.example/client.json",
+            key_path=key_dir / "bad_pdirs.pem",
+            public_dir=tmp_path / "pub_bad_pdirs",
+            private_dirs="db",
+        )
+
+    # Refuses pre-existing group/world-accessible parent directory (e.g. 0755)
+    loose_dir = tmp_path / "loose"
+    loose_dir.mkdir(mode=0o755)
+    loose_dir.chmod(0o755)
+    with pytest.raises(ValueError, match="group or other permissions"):
+        create_static_identity(
+            "https://agent.example/client.json",
+            key_path=loose_dir / "id.pem",
+            public_dir=tmp_path / "pub2",
+        )
+
+    # Refuses symlink target even with force=True
+    sym_dir = tmp_path / "sympriv"
+    sym_dir.mkdir(mode=0o700)
+    sym_dir.chmod(0o700)
+    target = tmp_path / "decoy.pem"
+    target.write_text("decoy", encoding="utf-8")
+    (sym_dir / "id.pem").symlink_to(target)
+    with pytest.raises(ValueError, match="non-regular"):
+        create_static_identity(
+            "https://agent.example/client.json",
+            key_path=sym_dir / "id.pem",
+            public_dir=tmp_path / "pub3",
+            force=True,
+        )
+
+    # Validation: cross-domain JWKS, normalized-identical URLs, empty delimiters, backslashes, nonprintable name, redirects
+    with pytest.raises(ValueError, match="same domain"):
+        create_static_identity(
+            "https://agent.example/client.json",
+            jwks_uri="https://other.example/jwks.json",
+            key_path=key_dir / "k1.pem",
+            public_dir=tmp_path / "pub4",
+        )
+    with pytest.raises(ValueError, match="differ from client_id"):
+        create_static_identity(
+            "https://agent.example/client.json",
+            jwks_uri="https://AGENT.example:443/client.json",
+            key_path=key_dir / "k1b.pem",
+            public_dir=tmp_path / "pub4b",
+        )
+    for bad_url in (
+        "https://agent.example/client.json?",
+        "https://agent.example/client.json#",
+        "https://agent.example/a\\client.json",
+        "https://agent.example/metadata/../client.json",
+    ):
+        with pytest.raises(ValueError, match=r"HTTPS URL|dot path"):
+            create_static_identity(
+                bad_url,
+                jwks_uri="https://agent.example/jwks.json",
+                key_path=key_dir / "k2.pem",
+                public_dir=tmp_path / "pub5",
+            )
+    with pytest.raises(ValueError, match="printable"):
+        create_static_identity(
+            "https://agent.example/client.json",
+            client_name="Agent \u202e evil",
+            key_path=key_dir / "k3.pem",
+            public_dir=tmp_path / "pub6",
+        )
+    for bad_redirect in (
+        "https://other.example/cb",
+        "https://agent.example./cb",
+        "http://127.0.0.1/cb?state=abc",
+        "http://127.0.0.1/cb#",
+        "http://127.0.0.1/cb\\x",
+        "http://example.com/cb",
+    ):
+        with pytest.raises(ValueError):
+            create_static_identity(
+                "https://agent.example/client.json",
+                key_path=key_dir / "k4.pem",
+                public_dir=tmp_path / "pub7",
+                redirect_uris=(bad_redirect,),
+            )
+
+
+def test_pairwise_user_store_stability_isolation_and_permissions(tmp_path: Path):
+    import asyncio
+
+    store = identity_module.PairwiseUserStore(tmp_path / "state" / "pairwise.sqlite3")
+    store.ensure_private()
+    sub_a1 = store.get_or_create("alice", "https://a.example")
+    sub_a2 = asyncio.run(store.get_or_create_async("alice", "https://a.example"))
+    sub_b = asyncio.run(store.resolver("alice")("https://b.example"))
+    assert sub_a1 == sub_a2 and sub_a1 != sub_b
+    store.path.chmod(0o644)
+    with pytest.raises(ValueError, match="not private"):
+        store.ensure_private()
+
+
+def test_pairwise_store_direct_enforces_private_file_and_pre_extend_body_bound(tmp_path):
+    import poppy_agent
+
+    # Direct get_or_create must enforce private directory/file permissions and reject symlinks
+    store_dir = tmp_path / "pw_private"
+    store_dir.mkdir(mode=0o700)
+    target = store_dir / "real.sqlite"
+    target.write_bytes(b"")
+    target.chmod(0o600)
+    link = store_dir / "link.sqlite"
+    link.symlink_to(target)
+    with pytest.raises((OSError, ValueError)):
+        identity_module.PairwiseUserStore(link).get_or_create("u1", "https://issuer.example")
+
+    world_file = store_dir / "world.sqlite"
+    world_file.write_bytes(b"")
+    world_file.chmod(0o644)
+    with pytest.raises(ValueError, match="not private"):
+        identity_module.PairwiseUserStore(world_file).get_or_create("u1", "https://issuer.example")
+
+    ok_path = store_dir / "ok.sqlite"
+    sub = identity_module.PairwiseUserStore(ok_path).get_or_create("u1", "https://issuer.example")
+    assert sub and (os.stat(ok_path).st_mode & 0o777) == 0o600
+
+    # _read_identity_body_sync checks length BEFORE calling bytearray.extend(chunk)
+    class _ForbiddenCopyChunk:
+        def __len__(self): return 100
+        def __iter__(self): raise AssertionError("extended buffer before checking max_bytes")
+
+    class _FakeSyncResp:
+        headers = {"content-encoding": "identity"}
+        def iter_bytes(self):
+            yield b"a" * 50
+            yield _ForbiddenCopyChunk()
+
+    with pytest.raises(ValueError, match="too large"):
+        poppy_agent._read_identity_body_sync(_FakeSyncResp(), 64, ValueError("enc"), ValueError("too large"))

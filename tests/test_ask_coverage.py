@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from poppy_agent._ask_coverage import check_ask_coverage
+from poppy_agent.catalog import _check_ask_coverage as check_ask_coverage
 from poppy_agent.conversation import ProtocolError
 
 

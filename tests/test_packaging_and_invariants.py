@@ -7,6 +7,27 @@ import pytest
 from packaging.requirements import Requirement
 from packaging.specifiers import SpecifierSet
 
+from poppy_agent import (
+    DiscoveryError,
+    FeedbackNotSent,
+    FeedbackOutcomeUnknown,
+    OutcomeUnknownError,
+    PoppyError,
+)
+from poppy_agent.browser import BrowserJoinError
+from poppy_agent.conversation import (
+    CloseOutcomeUnknown,
+    HandoffOutcomeUnknown,
+    OutcomeUnknown,
+    ProtocolError,
+    RetryLater,
+    UnsupportedConversation,
+)
+from poppy_agent.identity import IdentityError
+from poppy_agent.oauth import OAuthError
+from poppy_agent.openapi import OpenAPIError
+from poppy_agent.search import SearchError
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -158,3 +179,41 @@ def test_public_modules_export_all_and_py_typed():
         exported = ast.literal_eval(all_nodes[0])
         assert isinstance(exported, list) and exported and all(isinstance(n, str) for n in exported)
         assert len(exported) == len(set(exported)), f"{py_file.name}.__all__ has duplicate names"
+
+
+def test_exception_hierarchy_and_outcome_unknown_isolation():
+    """All SDK errors inherit PoppyError; outcome-unknown errors stay distinct from OutcomeUnknown."""
+    for exc_type in (
+        DiscoveryError,
+        FeedbackNotSent,
+        FeedbackOutcomeUnknown,
+        OutcomeUnknownError,
+        UnsupportedConversation,
+        OutcomeUnknown,
+        CloseOutcomeUnknown,
+        HandoffOutcomeUnknown,
+        ProtocolError,
+        RetryLater,
+        OAuthError,
+        IdentityError,
+        SearchError,
+        OpenAPIError,
+        BrowserJoinError,
+    ):
+        assert issubclass(exc_type, PoppyError)
+
+    for exc_type in (
+        OutcomeUnknown,
+        CloseOutcomeUnknown,
+        HandoffOutcomeUnknown,
+        FeedbackOutcomeUnknown,
+    ):
+        assert issubclass(exc_type, OutcomeUnknownError)
+
+    # Critical invariant: Hermes relies on `except OutcomeUnknown:` matching message sends only.
+    for exc_type in (CloseOutcomeUnknown, HandoffOutcomeUnknown, FeedbackOutcomeUnknown):
+        assert not issubclass(exc_type, OutcomeUnknown)
+
+    # Dual inheritance preserved for backwards compatibility.
+    assert issubclass(UnsupportedConversation, ValueError)
+    assert issubclass(OpenAPIError, ValueError)

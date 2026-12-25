@@ -271,3 +271,199 @@ def test_closed_but_working_read_does_not_finish():
     assert not asyncio.run(direct._read(Conversation(), receipt))
     assert receipt.data['status'] == 'draining'
     assert receipt.data['child_checkpoint']['cursor'] == 'next'
+
+
+def test_direct_bare_response_polls_event_page_and_recovers_across_invocations(monkeypatch, tmp_path):
+    """direct.py persists accepted bare Responses through real SQLite continuation receipts and recovers across invocations."""
+    import httpx
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from poppy_hermes import continuation as cont_module
+    from poppy_hermes import direct as direct_module
+
+    import poppy_agent
+    import poppy_agent.session as session_module
+    from poppy_agent import DiscoveryResult
+    from poppy_agent.conversation import ProtocolError, Signer
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    key_dir = tmp_path / "keys"
+    key_dir.mkdir(mode=0o700)
+    key_path = key_dir / "key.pem"
+    key_path.write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    key_path.chmod(0o600)
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(mode=0o700)
+
+    monkeypatch.setenv("POPPY_SINGLE_USER", "1")
+    monkeypatch.setenv("POPPY_TRUSTED_OPERATOR_TERMINAL", "1")
+    monkeypatch.setenv("POPPY_CLIENT_ID", "https://agent.example/client.json")
+    monkeypatch.setenv("POPPY_KEY_PATH", str(key_path))
+    monkeypatch.setenv("POPPY_KEY_ID", "k-direct")
+    monkeypatch.setenv("POPPY_USER_ID", "user-1")
+    monkeypatch.setenv("POPPY_STATE_DIR", str(state_dir))
+
+    signer = Signer(key, "k-direct")
+    company = DiscoveryResult(
+        input_domain="shop.example",
+        source_url="https://shop.example/.well-known/poppy.json",
+        document_source_url="https://shop.example/.well-known/poppy.json",
+        protocol_version="1.0",
+        organization={"name": "Shop", "domain": "shop.example"},
+        interfaces={"agent": {"protocols": [{"type": "poppy", "endpoint": "https://shop.example/conversations"}]}},
+        document={
+            "protocol_version": "1.0",
+            "organization": {"name": "Shop", "domain": "shop.example"},
+            "agent": {"protocols": [{"type": "poppy", "endpoint": "https://shop.example/conversations"}]},
+        },
+        identifier="https://shop.example",
+    )
+
+    state = {"fail_read": False, "reads": 0, "opens": 0, "sends": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/.well-known/poppy.json":
+            return httpx.Response(200, json=company.document)
+        if request.url.path == "/.well-known/oauth-protected-resource":
+            return httpx.Response(404)
+        if request.url.path == "/conversations" and request.method == "POST":
+            state["opens"] += 1
+            return httpx.Response(201, json={"conversation_id": "cnv_child_1"})
+        if request.url.path == "/conversations/cnv_child_1/messages" and request.method == "POST":
+            state["sends"] += 1
+            return httpx.Response(202, json={"conversation_id": "cnv_child_1"})
+        if request.url.path == "/conversations/cnv_child_1/events" and request.method == "GET":
+            state["reads"] += 1
+            if state["fail_read"]:
+                return httpx.Response(500, json={"error": "server_error"})
+            cur = f"cur_{state['reads']}"
+            return httpx.Response(200, json={
+                "conversation_id": "cnv_child_1",
+                "cursor": cur,
+                "has_more": False,
+                "working": False,
+                "closed": False,
+                "handoff": "none",
+                "responder": "human",
+                "events": [{"id": f"e_{state['reads']}", "type": "message", "created_at": "2026-10-08T19:03:00Z",
+                            "message": {"id": f"m_{state['reads']}", "role": "company", "author": {"type": "human"}, "text": "Hello"}}],
+            })
+        return httpx.Response(404)
+
+    async def resolve(_host):
+        return ["93.184.216.34"]
+
+    monkeypatch.setattr(direct_module.sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(direct_module.sys.stdout, "isatty", lambda: True)
+    monkeypatch.setattr(poppy_agent, "_rate_limits", {})
+    monkeypatch.setattr(poppy_agent, "_resolve_addresses", resolve)
+    monkeypatch.setattr(poppy_agent, "_safe_client", lambda **_kw: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    monkeypatch.setattr(session_module, "_safe_client", lambda **_kw: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    monkeypatch.setattr(direct_module, "_identity", lambda _d: ("https://agent.example/client.json", signer, "user-1", None))
+
+    parent_cp = {
+        "version": 1,
+        "domain": "shop.example",
+        "client_id": "https://agent.example/client.json",
+        "issuer": "https://shop.example",
+        "endpoint": "https://shop.example/conversations",
+        "user_id": "user-1",
+        "account_key": None,
+        "conversation_id": "cnv_parent_1",
+        "cursor": "cur_p1",
+        "protocol_version": "1.0",
+    }
+
+    # Save real receipt in isolated SQLite DB via production save_direct()
+    ref = cont_module.save_direct("shop.example", parent_cp, None)
+
+    # 1. Opening WITHOUT invitation -> bare Response accepted, follow-up GET fails -> real _DirectClaim.update() persists read intent
+    state["fail_read"] = True
+    monkeypatch.setattr("builtins.input", lambda _p="": "JOIN")
+    monkeypatch.setattr(direct_module, "_words", lambda: "Uninvited opening text")
+    with pytest.raises(ProtocolError):
+        asyncio.run(direct_module.run_direct("shop.example", ref))
+    rec1 = cont_module.get_direct("shop.example", ref)
+    assert state["opens"] == 1
+    assert rec1["status"] == "open"
+    assert rec1["child_id"] == "cnv_child_1"
+    assert rec1["child_checkpoint"]["conversation_id"] == "cnv_child_1"
+    assert rec1["child_checkpoint"]["cursor"] is None
+    assert rec1["intent"]["operation"] == "read"
+
+    # 2. Next invocation on the SAME real receipt recovers via strict read (no second open!), clears intent, then sends a message whose bare-Response GET ALSO fails
+    def _next_fail_on_send(prompt=""):
+        val = next(run2_inputs)
+        if val == "SEND":
+            state["fail_read"] = True
+        return val
+
+    state["fail_read"] = False
+    run2_inputs = iter(["SEND"])
+    monkeypatch.setattr("builtins.input", _next_fail_on_send)
+    monkeypatch.setattr(direct_module, "_words", lambda: "First follow-up after open recovery")
+    with pytest.raises(ProtocolError):
+        asyncio.run(direct_module.run_direct("shop.example", ref))
+    rec2 = cont_module.get_direct("shop.example", ref)
+    assert state["opens"] == 1
+    assert state["sends"] == 1
+    assert rec2["status"] == "open"
+    assert rec2["intent"]["operation"] == "read"
+    assert rec2["child_checkpoint"]["cursor"] == "cur_2"
+
+    # 3. Third invocation on the SAME real receipt recovers the accepted send via strict read, clears intent, and allows a further SEND + LEAVE
+    state["fail_read"] = False
+    run3_inputs = iter(["SEND", "LEAVE"])
+    monkeypatch.setattr("builtins.input", lambda _p="": next(run3_inputs))
+    monkeypatch.setattr(direct_module, "_words", lambda: "Second follow-up proving send is unlocked")
+    asyncio.run(direct_module.run_direct("shop.example", ref))
+    rec3 = cont_module.get_direct("shop.example", ref)
+    assert state["opens"] == 1
+    assert state["sends"] == 2
+    assert rec3["status"] == "open"
+    assert rec3["intent"] is None
+    assert rec3["child_checkpoint"]["cursor"] == "cur_5"
+
+    # 4. Also verify confirm_direct_closed transitions an awaiting-delivery 'open' receipt cleanly to 'draining'
+    ref_close = cont_module.save_direct("shop.example", parent_cp, None)
+    state["fail_read"] = True
+    monkeypatch.setattr("builtins.input", lambda _p="": "JOIN")
+    monkeypatch.setattr(direct_module, "_words", lambda: "Opening before parent direct_closed")
+    with pytest.raises(ProtocolError):
+        asyncio.run(direct_module.run_direct("shop.example", ref_close))
+    drained = cont_module.confirm_direct_closed("shop.example", ref_close, "cnv_child_1")
+    assert drained["status"] == "draining"
+    assert drained["intent"]["operation"] == "read"
+
+
+def test_direct_send_closed_prints_confirmation(monkeypatch, capsys):
+    from types import SimpleNamespace
+
+    from poppy_hermes import direct as direct_module
+
+    class _Child:
+        async def task_coverage(self): return None
+        def approve_task_coverage(self, _fn, **_kw): pass
+        def acknowledge_events(self): pass
+        async def send_user(self, _text, **_kw):
+            return SimpleNamespace(
+                closed=True, has_more=False, working=False,
+                model_dump=lambda **_k: {'conversation_id': 'c', 'closed': True, 'has_more': False, 'working': False, 'events': []},
+            )
+
+    class _Receipt:
+        data = {'status': 'open'}
+        def update(self, d): self.data = d
+
+    rec = _Receipt()
+    monkeypatch.setattr('builtins.input', lambda _p='': 'SEND')
+    monkeypatch.setattr(direct_module, '_words', lambda: 'bye')
+    asyncio.run(direct_module._loop(_Child(), rec, ready=True))
+    assert rec.data['status'] == 'closed_confirmed'
+    assert 'The company confirmed the direct conversation is closed.' in capsys.readouterr().out

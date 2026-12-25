@@ -34,6 +34,7 @@ from poppy_agent.oauth import (
     Tokens,
     company_scopes,
     parse_scopes,
+    refresh_persisted,
 )
 from poppy_agent.openapi import ReadOnlyAPI
 from poppy_agent.session import SignedOutSession
@@ -117,42 +118,25 @@ async def refresh_and_persist_tokens(
 ) -> Tokens:
     """Refresh the authoritative stored OAuth credential with crash-safe state transitions.
 
-    The caller supplies a per-credential ``refresh_lock`` and ``load_tokens`` / ``persist_tokens``
-    store callbacks. Loading the authoritative credential *inside* ``refresh_lock`` ensures
-    concurrent callers never replay a stale deserialized refresh token or overwrite a newer
-    persisted replacement.
-
-    1. Acquires ``refresh_lock`` and loads the latest durable ``Tokens`` snapshot.
-    2. Validates user binding, readiness, and granted scopes BEFORE mutating durable state.
-    3. Persists ``refresh_status="unknown"`` BEFORE dispatch so a crash or indeterminate network
-       outcome prevents replaying a potentially consumed refresh token after restart.
-    4. Restores ``"ready"`` on pre-dispatch errors/cancellation where the SDK rolled back
-       ``refresh_status``, or persists the replacement immediately on success.
+    Acquires ``refresh_lock``, loads the latest durable ``Tokens`` snapshot (for example via
+    ``Tokens.from_dict``), binds ``pairwise_user_id``, and delegates crash-safe state transitions
+    to ``poppy_agent.oauth.refresh_persisted`` (persisting via ``Tokens.to_dict`` in ``persist_tokens``).
     """
     async with refresh_lock:
         current_tokens = load_tokens()
         current_tokens.bind_user(pairwise_user_id)
-        if current_tokens.refresh_status == "replaced":
-            raise OAuthError("refresh_token_replaced")
-        if current_tokens.refresh_status == "revoked":
-            raise OAuthError("refresh_token_revoked")
-        if current_tokens.refresh_status != "ready":
-            raise OAuthError("refresh_outcome_unknown")
-        needed = parse_scopes(scopes)
-        if not needed <= current_tokens.grant_scopes:
-            raise ValueError("Granted scopes do not cover the requested scopes; sign in again")
-        persist_tokens(current_tokens, "unknown")
         try:
-            refreshed = await oauth_client.refresh(current_tokens, scopes=scopes, resource=resource)
-        except BaseException as exc:
-            if current_tokens.refresh_status == "ready":
-                persist_tokens(current_tokens, "ready")
-            elif isinstance(exc, OAuthError) and exc.code == "refresh_outcome_unknown":
-                persist_tokens(current_tokens, "unknown")
+            return await refresh_persisted(
+                oauth_client,
+                current_tokens,
+                persist=persist_tokens,
+                scopes=scopes,
+                resource=resource,
+            )
+        except OAuthError as exc:
+            if exc.code == "refresh_outcome_unknown":
                 print("OAuth refresh outcome unknown; durable credential kept in 'unknown' state until reconciled.")
             raise
-        persist_tokens(refreshed, None)
-        return refreshed
 
 
 async def read_openapi_and_mcp(

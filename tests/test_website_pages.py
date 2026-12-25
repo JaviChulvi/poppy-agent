@@ -1,10 +1,21 @@
-import pytest
+import asyncio
+import base64
+import json
+from types import SimpleNamespace
 
+import httpx
+import pytest
+from cryptography.hazmat.primitives.asymmetric import ec
+
+import poppy_agent.session as session_module
+from poppy_agent import DiscoveryError
 from poppy_agent._page_content import (
     MAX_PAGE_BYTES,
     MAX_PAGE_TEXT,
     extract_page_content,
 )
+from poppy_agent.conversation import ProtocolError, RetryLater, Signer
+from poppy_agent.session import SignedOutSession
 
 
 def test_static_visible_content_and_title():
@@ -38,19 +49,6 @@ def test_empty_js_page_plain_text_and_output_limit():
 def test_invalid_pages_fail(body, content_type):
     with pytest.raises(ValueError):
         extract_page_content(body, content_type)
-
-import asyncio
-import base64
-import json
-from types import SimpleNamespace
-
-import httpx
-from cryptography.hazmat.primitives.asymmetric import ec
-
-import poppy_agent.session as session_module
-from poppy_agent import DiscoveryError
-from poppy_agent.conversation import ProtocolError, RetryLater, Signer
-from poppy_agent.session import SignedOutSession
 
 
 def run(coro):
@@ -358,3 +356,17 @@ def test_renewal_unavailable_coverage_requires_explicit_continue(page_setup, mon
             s.continue_without_task_coverage()
             assert (await s.read_page('https://example.com/page', authorize_page=lambda _: True))['text'] == 'ok'
     run(exercise())
+
+
+def test_html5_optional_end_tags_and_hidden_siblings():
+    """HTML5 optional end tags must close before evaluating visible siblings and parent end tags."""
+    assert extract_page_content(b"<ul><li hidden>Secret<li>Visible</ul><p>After</p>", "text/html")["text"] == "Visible After"
+    assert extract_page_content(b"<ul><li hidden>Secret</ul><p>After</p>", "text/html")["text"] == "After"
+    assert extract_page_content(b"<p hidden>Secret<div>Visible</div>", "text/html")["text"] == "Visible"
+    assert extract_page_content(b"<table><tr><td hidden>Secret<td>Visible</tr></table><p>After</p>", "text/html")["text"] == "Visible After"
+    assert extract_page_content(b"<table><tr><td hidden>Secret</tr></table><p>After</p>", "text/html")["text"] == "After"
+    assert extract_page_content(b"<div hidden><ul><li>A<li>B</ul></div><p>After</p>", "text/html")["text"] == "After"
+    assert extract_page_content(b"<ul><li hidden>A<ul><li>B</ul><li>C</ul>", "text/html")["text"] == "C"
+    assert extract_page_content(b"<ul><li hidden><p>Secret<li>Visible</ul>", "text/html")["text"] == "Visible"
+    assert extract_page_content(b"<dl><dd hidden><p>Secret<dt>Visible</dl>", "text/html")["text"] == "Visible"
+    assert extract_page_content(b"<table><tr><td hidden><p>Secret<td>Visible</table>", "text/html")["text"] == "Visible"

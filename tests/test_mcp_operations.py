@@ -1,10 +1,11 @@
-"""Post-audit hardening regression tests for RFC 3339, MCP Operations v3 §7, DPoP 401, UCP registry, and return types."""
+"""Tests for Poppy Operations v3 over MCP 2026-07-28 and MCP error/lifecycle hardening."""
 from __future__ import annotations
 
 import asyncio
 import gc
 import json
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -12,87 +13,63 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
 
 import poppy_agent
-import poppy_agent.catalog as catalog_module
 import poppy_agent.oauth as oauth_module
 import poppy_agent.session as session_module
-from poppy_agent import DiscoveryResult, OutcomeUnknownError, _parse_rfc3339
-from poppy_agent._ask_result import parse_ask_response
-from poppy_agent.conversation import (
-    ProtocolError,
-    Response,
-    RetryLater,
-    SignedOutConversation,
-    Signer,
-)
+from poppy_agent import DiscoveryError, DiscoveryResult, OutcomeUnknownError
+from poppy_agent.conversation import ProtocolError, RetryLater, Signer
 from poppy_agent.mcp import MCPClient, OperationOutcomeUnknown
 from poppy_agent.oauth import Tokens
-from poppy_agent.session import SignedOutSession, _parse_operation_expiry
+from poppy_agent.openapi import ReadOnlyAPI
+from poppy_agent.session import SignedOutSession
+
+from .conftest import make_company
 
 
-def test_rfc3339_fractional_seconds_and_lowercase_tz():
-    """Python 3.10–3.14 RFC 3339 parser handles 1–9 fractional digits and lowercase t/z."""
-    for raw in (
-        "2026-10-08T19:03:00Z",
-        "2026-10-08t19:03:00z",
-        "2026-10-08T19:03:00.5Z",
-        "2026-10-08T19:03:00.12z",
-        "2026-10-08T19:03:00.1234Z",
-        "2026-10-08T19:03:00.12345Z",
-        "2026-10-08T19:03:00.1234567Z",
-        "2026-10-08T19:03:00.123456789Z",
-        "2026-10-08t19:03:00.987654321+02:30",
-        "2026-10-08T19:03:00-05:00",
-    ):
-        dt = _parse_rfc3339(raw)
-        assert dt.tzinfo is not None
-        assert _parse_operation_expiry(raw) == dt
-
-    assert _parse_rfc3339("2026-10-08T19:03:00.5Z").microsecond == 500000
-    assert _parse_rfc3339("2026-10-08T19:03:00.123456789Z").microsecond == 123456
-
-    for bad in (
-        "2026-10-08T19:03:00",
-        "2026-10-08 19:03:00Z",
-        "2026-10-08T19:03:00+25:00",
-        "2026-10-08T19:03:00+00:60",
-        "2026-02-30T19:03:00Z",
-        "2026-10-08T19:03:00.Z",
-        "\uff12\uff10\uff12\uff16-10-08T19:03:00Z",
-        "",
-        123,
-    ):
-        with pytest.raises(ValueError):
-            _parse_rfc3339(bad)
-
-    # Verify Ask continuation expiry parses Go-style RFC3339Nano and lowercase z
-    future_nano = (datetime.now(timezone.utc) + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%S.123456789z")
-    ask_res = parse_ask_response(
-        {"answer": {"plain": "Yes"}, "conversation": {"id": "c-1", "expires_at": future_nano}},
-        binding=("b",),
-    )
-    assert ask_res.continuation is not None
+def _ops_company(*, extra_doc: dict[str, Any] | None = None, **kwargs: Any) -> DiscoveryResult:
+    doc_extra: dict[str, Any] = {"extensions": {"operations": [{"version": "3"}]}}
+    if extra_doc:
+        doc_extra.update(extra_doc)
+    return make_company("shop.example", with_conversation=False, document_extra=doc_extra, **kwargs)
 
 
-def test_mcp_operations_v3_uncertain_blocks_new_operation_and_supports_retry(monkeypatch):
+def _patch_mcp_ops(monkeypatch, handler, *, resolve_fn=None, all_modules: bool = False) -> None:
+    async def resolve(_host):
+        return ["93.184.216.34"]
+    monkeypatch.setattr(poppy_agent, "_rate_limits", {})
+    monkeypatch.setattr(poppy_agent, "_resolve_addresses", resolve_fn or resolve)
+    factory = lambda **_kw: httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(session_module, "_safe_client", factory)
+    if all_modules:
+        monkeypatch.setattr(poppy_agent, "_safe_client", factory)
+        monkeypatch.setattr(oauth_module, "_safe_client", factory)
+
+
+def _rpc(rid: Any, result: dict[str, Any], *, headers: dict[str, str] | None = None) -> httpx.Response:
+    return httpx.Response(200, headers=headers, json={"jsonrpc": "2.0", "id": rid, "result": result})
+
+
+def _ops_discover_or_list(rid: Any, method: str, tool_name: str = "transfer") -> httpx.Response | None:
+    if method == "server/discover":
+        return _rpc(rid, {"supportedVersions": ["2026-07-28"], "capabilities": {"tools": {}}})
+    if method == "tools/list":
+        return _rpc(rid, {"tools": [{"name": tool_name, "inputSchema": {"type": "object", "properties": {"amount": {"type": "integer"}}}}]})
+    return None
+
+
+def _op_challenge(rid: Any, op_id: str, exp_iso: str, *, summary: str = "Transfer", amount: int = 10, modern: bool = True) -> httpx.Response:
+    res: dict[str, Any] = {
+        "isError": True,
+        "structuredContent": {"operation": {"operation_id": op_id, "revision": "r1", "summary": summary, "terms": {"amount": amount}, "expires_at": exp_iso}},
+    }
+    if modern:
+        res["resultType"] = "complete"
+    return _rpc(rid, res)
+
+
+def test_mcp_operations_v3_uncertain_blocks_new_operation_and_supports_retry(monkeypatch, p256_key):
     """MCP Operations v3 §7: uncertain approval blocks new ops, pre-execution 401 preserves op, retry resends exact approval."""
-    key = ec.generate_private_key(ec.SECP256R1())
-    signer = Signer(key, "k-mcp")
-    company = DiscoveryResult(
-        input_domain="shop.example",
-        source_url="https://shop.example/.well-known/poppy.json",
-        document_source_url="https://shop.example/.well-known/poppy.json",
-        protocol_version="1.0",
-        organization={"name": "Shop", "domain": "shop.example"},
-        interfaces={"apis": [{"type": "mcp", "url": "https://shop.example/mcp"}]},
-        document={
-            "protocol_version": "1.0",
-            "organization": {"name": "Shop", "domain": "shop.example"},
-            "apis": [{"type": "mcp", "url": "https://shop.example/mcp"}],
-            "extensions": {"operations": [{"version": "3"}]},
-        },
-        identifier="https://shop.example",
-    )
-
+    signer = Signer(p256_key, "k-mcp")
+    company = _ops_company()
     exp_iso = (datetime.now(timezone.utc) + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%S.123456789Z")
     mode = {"step": "challenge_1"}
     seen_approvals: list[dict[str, Any]] = []
@@ -100,16 +77,8 @@ def test_mcp_operations_v3_uncertain_blocks_new_operation_and_supports_retry(mon
     def handler(request: httpx.Request) -> httpx.Response:
         rpc = json.loads(request.content.decode("utf-8"))
         rid, method, params = rpc["id"], rpc["method"], rpc.get("params", {})
-        if method == "server/discover":
-            return httpx.Response(200, json={
-                "jsonrpc": "2.0", "id": rid,
-                "result": {"supportedVersions": ["2026-07-28"], "capabilities": {"tools": {}}},
-            })
-        if method == "tools/list":
-            return httpx.Response(200, json={
-                "jsonrpc": "2.0", "id": rid,
-                "result": {"tools": [{"name": "transfer", "inputSchema": {"type": "object", "properties": {"amount": {"type": "integer"}}}}]},
-            })
+        if (base := _ops_discover_or_list(rid, method, "transfer")) is not None:
+            return base
         approval = params.get("_meta", {}).get("personalagentprotocol.org/approval")
         if approval is not None:
             seen_approvals.append(approval)
@@ -118,43 +87,13 @@ def test_mcp_operations_v3_uncertain_blocks_new_operation_and_supports_retry(mon
             if mode["step"] == "post_dispatch_503":
                 return httpx.Response(503, headers={"Retry-After": "12"}, json={"error": "unavailable"})
             if mode["step"] == "retry_returns_new_op":
-                return httpx.Response(200, json={
-                    "jsonrpc": "2.0", "id": rid,
-                    "result": {
-                        "resultType": "complete", "content": [], "isError": True,
-                        "structuredContent": {
-                            "operation": {
-                                "operation_id": "op_2", "revision": "r1",
-                                "summary": "Duplicate $25 transfer", "terms": {"amount": 25}, "expires_at": exp_iso,
-                            }
-                        },
-                    },
-                })
+                return _rpc(rid, {"resultType": "complete", "content": [], "isError": True, "structuredContent": {"operation": {"operation_id": "op_2", "revision": "r1", "summary": "Duplicate $25 transfer", "terms": {"amount": 25}, "expires_at": exp_iso}}})
             if mode["step"] == "retry_ok":
-                return httpx.Response(200, json={
-                    "jsonrpc": "2.0", "id": rid,
-                    "result": {"resultType": "complete", "content": [{"type": "text", "text": "Transfer completed once"}]},
-                })
+                return _rpc(rid, {"resultType": "complete", "content": [{"type": "text", "text": "Transfer completed once"}]})
         op_id = "op_1" if mode["step"] == "challenge_1" else "op_2"
-        return httpx.Response(200, json={
-            "jsonrpc": "2.0", "id": rid,
-            "result": {
-                "resultType": "complete", "isError": True,
-                "structuredContent": {
-                    "operation": {
-                        "operation_id": op_id, "revision": "r1",
-                        "summary": f"Transfer $25 ({op_id})", "terms": {"amount": 25}, "expires_at": exp_iso,
-                    }
-                },
-            },
-        })
+        return _op_challenge(rid, op_id, exp_iso, summary=f"Transfer $25 ({op_id})", amount=25)
 
-    async def resolve(_host):
-        return ["93.184.216.34"]
-
-    monkeypatch.setattr(poppy_agent, "_rate_limits", {})
-    monkeypatch.setattr(poppy_agent, "_resolve_addresses", resolve)
-    monkeypatch.setattr(session_module, "_safe_client", lambda **_kw: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    _patch_mcp_ops(monkeypatch, handler)
 
     async def exercise():
         async with SignedOutSession(
@@ -224,175 +163,10 @@ def test_mcp_operations_v3_uncertain_blocks_new_operation_and_supports_retry(mon
     asyncio.run(exercise())
 
 
-def test_conversation_double_use_dpop_nonce_does_not_mark_outcome_unknown(monkeypatch):
-    """Two consecutive 401 DPoP error='use_dpop_nonce' responses raise ProtocolError and preserve pending_operation."""
-    key = ec.generate_private_key(ec.SECP256R1())
-    dpop_key = ec.generate_private_key(ec.SECP256R1())
-    signer = Signer(key, "k-conv")
-    company = DiscoveryResult(
-        input_domain="shop.example",
-        source_url="https://shop.example/.well-known/poppy.json",
-        document_source_url="https://shop.example/.well-known/poppy.json",
-        protocol_version="1.0",
-        organization={"name": "Shop", "domain": "shop.example"},
-        interfaces={"agent": {"protocols": [{"type": "poppy", "endpoint": "https://shop.example/conversations"}]}},
-        document={
-            "protocol_version": "1.0",
-            "organization": {"name": "Shop", "domain": "shop.example"},
-            "agent": {"protocols": [{"type": "poppy", "endpoint": "https://shop.example/conversations"}]},
-            "auth": {"issuer": "https://shop.example"},
-            "extensions": {"operations": [{"version": "3"}]},
-        },
-        identifier="https://shop.example",
-        protected_resource_metadata={
-            "resource": "https://shop.example",
-            "authorization_servers": ["https://shop.example"],
-        },
-        issuer_metadata={
-            "issuer": "https://shop.example",
-            "protected_resources": ["https://shop.example"],
-            "grant_types_supported": ["authorization_code", "refresh_token"],
-            "authorization_endpoint": "https://shop.example/authorize",
-            "token_endpoint": "https://shop.example/token",
-            "revocation_endpoint": "https://shop.example/revoke",
-            "scopes_supported": ["orders:write"],
-        },
-    )
-    tokens = Tokens(
-        "tok-1", "DPoP", None, frozenset({"orders:write"}), dpop_key,
-        issuer="https://shop.example", client_id="https://agent.example/client.json",
-        resource=None, user_id="user-1",
-    )
-    exp_iso = (datetime.now(timezone.utc) + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%S.5z")
-    nonce_mode = {"always_401": False}
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path.startswith("/.well-known/oauth-protected-resource"):
-            return httpx.Response(404)
-        if request.url.path == "/conversations" and request.method == "POST":
-            return httpx.Response(201, json={
-                "conversation_id": "cnv_1", "cursor": "c1",
-                "has_more": False, "working": False, "closed": False, "handoff": "none", "responder": "agent",
-                "events": [{
-                    "id": "e1", "type": "message", "created_at": "2026-10-08T19:03:00.123456789z",
-                    "message": {
-                        "id": "m1", "role": "company", "author": {"type": "agent"}, "text": "Approve?",
-                        "extensions": {
-                            "operations": {
-                                "operation": {
-                                    "operation_id": "op_conv", "revision": "r1",
-                                    "summary": "Refund", "terms": {"amount": 10}, "expires_at": exp_iso,
-                                }
-                            }
-                        },
-                    },
-                }],
-            })
-        if request.url.path == "/conversations/cnv_1/messages" and nonce_mode["always_401"]:
-            return httpx.Response(
-                401,
-                headers={"WWW-Authenticate": 'DPoP error="use_dpop_nonce"', "DPoP-Nonce": "fresh-nonce"},
-                json={"error": "use_dpop_nonce"},
-            )
-        return httpx.Response(202, json={
-            "conversation_id": "cnv_1", "cursor": "c2",
-            "has_more": False, "working": False, "closed": False, "handoff": "none", "responder": "agent", "events": [],
-        })
-
-    async def resolve(_host):
-        return ["93.184.216.34"]
-
-    monkeypatch.setattr(poppy_agent, "_rate_limits", {})
-    monkeypatch.setattr(poppy_agent, "_resolve_addresses", resolve)
-    monkeypatch.setattr(poppy_agent, "_safe_client", lambda **_kw: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
-    monkeypatch.setattr(oauth_module, "_safe_client", lambda **_kw: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
-    monkeypatch.setattr(session_module, "_safe_client", lambda **_kw: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
-
-    async def exercise():
-        async with SignedOutConversation(
-            "shop.example",
-            client_id="https://agent.example/client.json",
-            pairwise_user_id="user-1",
-            signer=signer,
-            company=company,
-            enable_operations=True,
-        ) as conv:
-            await conv.task_coverage()
-            await conv.attach_account(tokens, account_key="acct-1", required_scopes={"orders:write"}, authorize_account=lambda *_: True)
-            page = await conv.send("Refund please", wait=0)
-            assert isinstance(page, Response)
-            conv.acknowledge_events()
-            assert conv.pending_operation() is not None
-
-            nonce_mode["always_401"] = True
-            with pytest.raises(ProtocolError) as err:
-                await conv.approve_operation("op_conv", "r1", authorize=lambda _: True)
-            assert err.value.status_code == 401 and err.value.code == "use_dpop_nonce"
-            assert not isinstance(err.value, OutcomeUnknownError)
-            assert conv.uncertain_message_id is None
-            assert conv.pending_operation() is not None
-
-    asyncio.run(exercise())
-
-
-def test_cached_schema_registry_cancelled_waiter_emits_no_unretrieved_exception(monkeypatch):
-    """A cancelled waiter on _cached_schema_registry never triggers 'Future exception was never retrieved'."""
-    owner_started = asyncio.Event()
-    release_owner = asyncio.Event()
-    unhandled: list[dict[str, Any]] = []
-
-    async def failing_schema_registry(_client, _key):
-        owner_started.set()
-        await release_owner.wait()
-        raise RuntimeError("upstream schema load failed")
-
-    monkeypatch.setattr(catalog_module, "_schema_registry", failing_schema_registry)
-    monkeypatch.setattr(catalog_module, "_registry_cache", {})
-    monkeypatch.setattr(catalog_module, "_registry_pending", {})
-
-    async def exercise():
-        loop = asyncio.get_running_loop()
-        prev_handler = loop.get_exception_handler()
-        loop.set_exception_handler(lambda _loop, ctx: unhandled.append(ctx))
-        try:
-            owner_task = asyncio.create_task(catalog_module._cached_schema_registry(object(), ("https://schema.example/a.json",)))
-            await owner_started.wait()
-            with pytest.raises(asyncio.TimeoutError):
-                await asyncio.wait_for(
-                    catalog_module._cached_schema_registry(object(), ("https://schema.example/a.json",)),
-                    timeout=0.02,
-                )
-            release_owner.set()
-            with pytest.raises(RuntimeError, match="upstream schema load failed"):
-                await owner_task
-            gc.collect()
-            await asyncio.sleep(0)
-        finally:
-            loop.set_exception_handler(prev_handler)
-
-    asyncio.run(exercise())
-    assert unhandled == [], f"Unexpected unhandled loop exceptions: {unhandled}"
-
-
-def test_mcp_malformed_approval_result_marks_uncertain_and_preserves_retry(monkeypatch):
+def test_mcp_malformed_approval_result_marks_uncertain_and_preserves_retry(monkeypatch, p256_key):
     """Malformed MCP approval results (missing/invalid resultType) mark uncertain on approve & retry and remain recoverable."""
-    key = ec.generate_private_key(ec.SECP256R1())
-    signer = Signer(key, "k-mcp-mal")
-    company = DiscoveryResult(
-        input_domain="shop.example",
-        source_url="https://shop.example/.well-known/poppy.json",
-        document_source_url="https://shop.example/.well-known/poppy.json",
-        protocol_version="1.0",
-        organization={"name": "Shop", "domain": "shop.example"},
-        interfaces={"apis": [{"type": "mcp", "url": "https://shop.example/mcp"}]},
-        document={
-            "protocol_version": "1.0",
-            "organization": {"name": "Shop", "domain": "shop.example"},
-            "apis": [{"type": "mcp", "url": "https://shop.example/mcp"}],
-            "extensions": {"operations": [{"version": "3"}]},
-        },
-        identifier="https://shop.example",
-    )
+    signer = Signer(p256_key, "k-mcp-mal")
+    company = _ops_company()
     exp_iso = (datetime.now(timezone.utc) + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
     step = {"mode": "challenge"}
     approvals: list[dict[str, Any]] = []
@@ -400,16 +174,8 @@ def test_mcp_malformed_approval_result_marks_uncertain_and_preserves_retry(monke
     def handler(request: httpx.Request) -> httpx.Response:
         rpc = json.loads(request.content.decode("utf-8"))
         rid, method, params = rpc["id"], rpc["method"], rpc.get("params", {})
-        if method == "server/discover":
-            return httpx.Response(200, json={
-                "jsonrpc": "2.0", "id": rid,
-                "result": {"supportedVersions": ["2026-07-28"], "capabilities": {"tools": {}}},
-            })
-        if method == "tools/list":
-            return httpx.Response(200, json={
-                "jsonrpc": "2.0", "id": rid,
-                "result": {"tools": [{"name": "pay", "inputSchema": {"type": "object", "properties": {"amount": {"type": "integer"}}}}]},
-            })
+        if (base := _ops_discover_or_list(rid, method, "pay")) is not None:
+            return base
         approval = params.get("_meta", {}).get("personalagentprotocol.org/approval")
         if approval is not None:
             approvals.append(approval)
@@ -575,25 +341,10 @@ def test_mcp_malformed_approval_result_marks_uncertain_and_preserves_retry(monke
     asyncio.run(exercise())
 
 
-def test_mcp_legacy_2025_malformed_empty_and_bad_is_error_results(monkeypatch):
+def test_mcp_legacy_2025_malformed_empty_and_bad_is_error_results(monkeypatch, p256_key):
     """MCP 2025-11-25 rejects empty {} and non-boolean isError approval results on both initial approval and retry."""
-    key = ec.generate_private_key(ec.SECP256R1())
-    signer = Signer(key, "k-mcp-2025")
-    company = DiscoveryResult(
-        input_domain="shop.example",
-        source_url="https://shop.example/.well-known/poppy.json",
-        document_source_url="https://shop.example/.well-known/poppy.json",
-        protocol_version="1.0",
-        organization={"name": "Shop", "domain": "shop.example"},
-        interfaces={"apis": [{"type": "mcp", "url": "https://shop.example/mcp"}]},
-        document={
-            "protocol_version": "1.0",
-            "organization": {"name": "Shop", "domain": "shop.example"},
-            "apis": [{"type": "mcp", "url": "https://shop.example/mcp"}],
-            "extensions": {"operations": [{"version": "3"}]},
-        },
-        identifier="https://shop.example",
-    )
+    signer = Signer(p256_key, "k-mcp-2025")
+    company = _ops_company()
     exp_iso = (datetime.now(timezone.utc) + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
     step = {"mode": "challenge"}
 
@@ -607,41 +358,19 @@ def test_mcp_legacy_2025_malformed_empty_and_bad_is_error_results(monkeypatch):
         if method == "server/discover":
             return httpx.Response(404, json={"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "not found"}})
         if method == "initialize":
-            return httpx.Response(200, headers={"Mcp-Session-Id": "sess-25"}, json={
-                "jsonrpc": "2.0", "id": rid,
-                "result": {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}}, "serverInfo": {"name": "Shop", "version": "1"}},
-            })
+            return _rpc(rid, {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}}, "serverInfo": {"name": "Shop", "version": "1"}}, headers={"Mcp-Session-Id": "sess-25"})
         if method == "tools/list":
-            return httpx.Response(200, json={
-                "jsonrpc": "2.0", "id": rid,
-                "result": {"tools": [{"name": "pay", "inputSchema": {"type": "object", "properties": {"amount": {"type": "integer"}}}}]},
-            })
+            return _rpc(rid, {"tools": [{"name": "pay", "inputSchema": {"type": "object", "properties": {"amount": {"type": "integer"}}}}]})
         if params.get("_meta", {}).get("personalagentprotocol.org/approval") is not None:
             if step["mode"] == "empty":
-                return httpx.Response(200, json={"jsonrpc": "2.0", "id": rid, "result": {}})
+                return _rpc(rid, {})
             if step["mode"] == "bad_is_error":
-                return httpx.Response(200, json={"jsonrpc": "2.0", "id": rid, "result": {"content": [], "isError": "true"}})
-            return httpx.Response(200, json={"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": "Legacy ok"}]}})
+                return _rpc(rid, {"content": [], "isError": "true"})
+            return _rpc(rid, {"content": [{"type": "text", "text": "Legacy ok"}]})
         op_id = "op_25_a" if step["mode"] == "challenge" else "op_25_b"
-        return httpx.Response(200, json={
-            "jsonrpc": "2.0", "id": rid,
-            "result": {
-                "isError": True,
-                "structuredContent": {
-                    "operation": {
-                        "operation_id": op_id, "revision": "r1",
-                        "summary": "Pay $5", "terms": {"amount": 5}, "expires_at": exp_iso,
-                    }
-                },
-            },
-        })
+        return _op_challenge(rid, op_id, exp_iso, summary="Pay $5", amount=5, modern=False)
 
-    async def resolve(_host):
-        return ["93.184.216.34"]
-
-    monkeypatch.setattr(poppy_agent, "_rate_limits", {})
-    monkeypatch.setattr(poppy_agent, "_resolve_addresses", resolve)
-    monkeypatch.setattr(session_module, "_safe_client", lambda **_kw: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    _patch_mcp_ops(monkeypatch, handler)
 
     async def exercise():
         async with SignedOutSession(
@@ -688,38 +417,18 @@ def test_mcp_legacy_2025_malformed_empty_and_bad_is_error_results(monkeypatch):
 
 
 @pytest.mark.parametrize("body,content_type", [(b"", "application/json"), (b"Service Unavailable", "text/plain")])
-def test_mcp_signed_in_503_retry_after_empty_and_non_json_bodies(monkeypatch, body, content_type):
+def test_mcp_signed_in_503_retry_after_empty_and_non_json_bodies(monkeypatch, p256_key, body, content_type):
     """Signed-in MCP 503 with empty or non-JSON body propagates Retry-After and enforces backoff without leaking headers."""
-    key = ec.generate_private_key(ec.SECP256R1())
     dpop_key = ec.generate_private_key(ec.SECP256R1())
-    signer = Signer(key, "k-mcp-503")
-    company = DiscoveryResult(
-        input_domain="shop.example",
-        source_url="https://shop.example/.well-known/poppy.json",
-        document_source_url="https://shop.example/.well-known/poppy.json",
-        protocol_version="1.0",
-        organization={"name": "Shop", "domain": "shop.example"},
-        interfaces={"apis": [{"type": "mcp", "url": "https://shop.example/mcp"}]},
-        document={
-            "protocol_version": "1.0",
-            "organization": {"name": "Shop", "domain": "shop.example"},
-            "apis": [{"type": "mcp", "url": "https://shop.example/mcp"}],
-            "auth": {"issuer": "https://shop.example"},
-            "extensions": {"operations": [{"version": "3"}]},
-        },
-        identifier="https://shop.example",
-        protected_resource_metadata={
-            "resource": "https://shop.example",
-            "authorization_servers": ["https://shop.example"],
-        },
+    signer = Signer(p256_key, "k-mcp-503")
+    company = _ops_company(
+        extra_doc={"auth": {"issuer": "https://shop.example"}},
+        protected_resource_metadata={"resource": "https://shop.example", "authorization_servers": ["https://shop.example"]},
         issuer_metadata={
-            "issuer": "https://shop.example",
-            "protected_resources": ["https://shop.example", "https://shop.example/mcp"],
+            "issuer": "https://shop.example", "protected_resources": ["https://shop.example", "https://shop.example/mcp"],
             "grant_types_supported": ["authorization_code", "refresh_token"],
-            "authorization_endpoint": "https://shop.example/authorize",
-            "token_endpoint": "https://shop.example/token",
-            "revocation_endpoint": "https://shop.example/revoke",
-            "scopes_supported": ["mcp:tools"],
+            "authorization_endpoint": "https://shop.example/authorize", "token_endpoint": "https://shop.example/token",
+            "revocation_endpoint": "https://shop.example/revoke", "scopes_supported": ["mcp:tools"],
         },
     )
     exp_iso = (datetime.now(timezone.utc) + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -727,54 +436,18 @@ def test_mcp_signed_in_503_retry_after_empty_and_non_json_bodies(monkeypatch, bo
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/.well-known/oauth-protected-resource/mcp":
-            return httpx.Response(200, json={
-                "resource": "https://shop.example/mcp",
-                "authorization_servers": ["https://shop.example"],
-            })
+            return httpx.Response(200, json={"resource": "https://shop.example/mcp", "authorization_servers": ["https://shop.example"]})
         rpc = json.loads(request.content.decode("utf-8"))
         rid, method, params = rpc["id"], rpc["method"], rpc.get("params", {})
-        if method == "server/discover":
-            return httpx.Response(200, json={
-                "jsonrpc": "2.0", "id": rid,
-                "result": {"supportedVersions": ["2026-07-28"], "capabilities": {"tools": {}}},
-            })
-        if method == "tools/list":
-            return httpx.Response(200, json={
-                "jsonrpc": "2.0", "id": rid,
-                "result": {"tools": [{"name": "transfer", "inputSchema": {"type": "object", "properties": {"amount": {"type": "integer"}}}}]},
-            })
+        if (base := _ops_discover_or_list(rid, method, "transfer")) is not None:
+            return base
         if params.get("_meta", {}).get("personalagentprotocol.org/approval") is not None:
             if step["mode"] == "503":
-                return httpx.Response(
-                    503,
-                    headers={"Retry-After": "12", "Content-Type": content_type, "X-Secret-Header": "do-not-leak"},
-                    content=body,
-                )
-            return httpx.Response(200, json={
-                "jsonrpc": "2.0", "id": rid,
-                "result": {"resultType": "complete", "content": [{"type": "text", "text": "ok"}]},
-            })
-        return httpx.Response(200, json={
-            "jsonrpc": "2.0", "id": rid,
-            "result": {
-                "resultType": "complete", "isError": True,
-                "structuredContent": {
-                    "operation": {
-                        "operation_id": "op_503", "revision": "r1",
-                        "summary": "Transfer", "terms": {"amount": 5}, "expires_at": exp_iso,
-                    }
-                },
-            },
-        })
+                return httpx.Response(503, headers={"Retry-After": "12", "Content-Type": content_type, "X-Secret-Header": "do-not-leak"}, content=body)
+            return _rpc(rid, {"resultType": "complete", "content": [{"type": "text", "text": "ok"}]})
+        return _op_challenge(rid, "op_503", exp_iso, amount=5)
 
-    async def resolve(_host):
-        return ["93.184.216.34"]
-
-    monkeypatch.setattr(poppy_agent, "_rate_limits", {})
-    monkeypatch.setattr(poppy_agent, "_resolve_addresses", resolve)
-    monkeypatch.setattr(poppy_agent, "_safe_client", lambda **_kw: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
-    monkeypatch.setattr(oauth_module, "_safe_client", lambda **_kw: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
-    monkeypatch.setattr(session_module, "_safe_client", lambda **_kw: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    _patch_mcp_ops(monkeypatch, handler, all_modules=True)
 
     async def exercise():
         async with SignedOutSession(
@@ -850,25 +523,10 @@ def test_mcp_signed_in_503_retry_after_empty_and_non_json_bodies(monkeypatch, bo
     asyncio.run(exercise())
 
 
-def test_mcp_mismatched_decline_and_in_flight_endpoint_mutation(monkeypatch):
+def test_mcp_mismatched_decline_and_in_flight_endpoint_mutation(monkeypatch, p256_key):
     """Mismatched/malformed approval_declined preserves uncertain op; in-flight endpoint mutation blocks retry without dispatching."""
-    key = ec.generate_private_key(ec.SECP256R1())
-    signer = Signer(key, "k-mcp-r2")
-    company = DiscoveryResult(
-        input_domain="shop.example",
-        source_url="https://shop.example/.well-known/poppy.json",
-        document_source_url="https://shop.example/.well-known/poppy.json",
-        protocol_version="1.0",
-        organization={"name": "Shop", "domain": "shop.example"},
-        interfaces={"apis": [{"type": "mcp", "url": "https://shop.example/mcp"}]},
-        document={
-            "protocol_version": "1.0",
-            "organization": {"name": "Shop", "domain": "shop.example"},
-            "apis": [{"type": "mcp", "url": "https://shop.example/mcp"}],
-            "extensions": {"operations": [{"version": "3"}]},
-        },
-        identifier="https://shop.example",
-    )
+    signer = Signer(p256_key, "k-mcp-r2")
+    company = _ops_company()
     exp_iso = (datetime.now(timezone.utc) + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
     step = {"mode": "challenge", "legacy_2025": False}
     approval_requests = 0
@@ -885,85 +543,31 @@ def test_mcp_mismatched_decline_and_in_flight_endpoint_mutation(monkeypatch):
         if method == "server/discover":
             if step["legacy_2025"]:
                 return httpx.Response(404, json={"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "not found"}})
-            return httpx.Response(200, json={
-                "jsonrpc": "2.0", "id": rid,
-                "result": {"supportedVersions": ["2026-07-28"], "capabilities": {"tools": {}}},
-            })
+            return _rpc(rid, {"supportedVersions": ["2026-07-28"], "capabilities": {"tools": {}}})
         if method == "initialize":
-            return httpx.Response(200, headers={"Mcp-Session-Id": "sess-2025"}, json={
-                "jsonrpc": "2.0", "id": rid,
-                "result": {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}}, "serverInfo": {"name": "Shop", "version": "1"}},
-            })
+            return _rpc(rid, {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}}, "serverInfo": {"name": "Shop", "version": "1"}}, headers={"Mcp-Session-Id": "sess-2025"})
         if method == "tools/list":
-            return httpx.Response(200, json={
-                "jsonrpc": "2.0", "id": rid,
-                "result": {"tools": [{"name": "transfer", "inputSchema": {"type": "object", "properties": {"amount": {"type": "integer"}}}}]},
-            })
+            return _rpc(rid, {"tools": [{"name": "transfer", "inputSchema": {"type": "object", "properties": {"amount": {"type": "integer"}}}}]})
         if params.get("_meta", {}).get("personalagentprotocol.org/approval") is not None:
             approval_requests += 1
             if step["mode"] == "mismatched_decline":
-                return httpx.Response(200, json={
-                    "jsonrpc": "2.0", "id": rid,
-                    "result": {
-                        "resultType": "complete", "content": [], "isError": True,
-                        "structuredContent": {"error": "approval_declined", "operation_id": "op_2", "revision": "r1"},
-                    },
-                })
+                return _rpc(rid, {"resultType": "complete", "content": [], "isError": True, "structuredContent": {"error": "approval_declined", "operation_id": "op_2", "revision": "r1"}})
             if step["mode"] == "malformed_decline":
-                return httpx.Response(200, json={
-                    "jsonrpc": "2.0", "id": rid,
-                    "result": {
-                        "resultType": "complete", "content": [], "isError": True,
-                        "structuredContent": {"error": "approval_declined", "operation_id": "op_1"},
-                    },
-                })
+                return _rpc(rid, {"resultType": "complete", "content": [], "isError": True, "structuredContent": {"error": "approval_declined", "operation_id": "op_1"}})
             if step["mode"] == "matching_decline":
-                return httpx.Response(200, json={
-                    "jsonrpc": "2.0", "id": rid,
-                    "result": {
-                        "resultType": "complete", "content": [], "isError": True,
-                        "structuredContent": {"error": "approval_declined", "operation_id": "op_1", "revision": "r1", "reason": "expired"},
-                    },
-                })
+                return _rpc(rid, {"resultType": "complete", "content": [], "isError": True, "structuredContent": {"error": "approval_declined", "operation_id": "op_1", "revision": "r1", "reason": "expired"}})
             if step["mode"] == "mutate_endpoint_and_replace":
                 mcp_ref[0].endpoint = "https://other.example/mcp"
-                return httpx.Response(200, json={
-                    "jsonrpc": "2.0", "id": rid,
-                    "result": {
-                        "resultType": "complete", "content": [], "isError": True,
-                        "structuredContent": {
-                            "operation": {
-                                "operation_id": "op_repl", "revision": "r1",
-                                "summary": "Replacement op from A", "terms": {"amount": 20}, "expires_at": exp_iso,
-                            }
-                        },
-                    },
-                })
+                return _rpc(rid, {"resultType": "complete", "content": [], "isError": True, "structuredContent": {"operation": {"operation_id": "op_repl", "revision": "r1", "summary": "Replacement op from A", "terms": {"amount": 20}, "expires_at": exp_iso}}})
             if step["mode"] == "mutate_endpoint_and_timeout":
                 mcp_ref[0].endpoint = "https://other.example/mcp"
                 raise httpx.ReadTimeout("in-flight timeout")
             if step["mode"] == "timeout_for_version_check":
                 raise httpx.ReadTimeout("timeout before reconnect")
         op_id = {"challenge": "op_1", "challenge_op2": "op_2b", "challenge_op3": "op_3", "challenge_op4": "op_4"}[step["mode"]]
-        return httpx.Response(200, json={
-            "jsonrpc": "2.0", "id": rid,
-            "result": {
-                "resultType": "complete", "isError": True,
-                "structuredContent": {
-                    "operation": {
-                        "operation_id": op_id, "revision": "r1",
-                        "summary": f"Transfer ({op_id})", "terms": {"amount": 10}, "expires_at": exp_iso,
-                    }
-                },
-            },
-        })
+        return _op_challenge(rid, op_id, exp_iso, summary=f"Transfer ({op_id})")
 
-    async def resolve(_host):
-        return ["93.184.216.34"]
-
-    monkeypatch.setattr(poppy_agent, "_rate_limits", {})
-    monkeypatch.setattr(poppy_agent, "_resolve_addresses", resolve)
-    monkeypatch.setattr(session_module, "_safe_client", lambda **_kw: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    _patch_mcp_ops(monkeypatch, handler)
 
     async def exercise():
         async with SignedOutSession(
@@ -1053,40 +657,16 @@ def test_mcp_mismatched_decline_and_in_flight_endpoint_mutation(monkeypatch):
     asyncio.run(exercise())
 
 
-def test_mcp_call_tool_and_retry_block_async_owner_races(monkeypatch):
+def test_mcp_call_tool_and_retry_block_async_owner_races(monkeypatch, p256_key):
     """call_tool rejects endpoint mutation inside authorize_tool; retry_operation rejects identity mutation during async URL resolution."""
-    key = ec.generate_private_key(ec.SECP256R1())
-    signer = Signer(key, "k-mcp-race")
-    company = DiscoveryResult(
-        input_domain="shop.example",
-        source_url="https://shop.example/.well-known/poppy.json",
-        document_source_url="https://shop.example/.well-known/poppy.json",
-        protocol_version="1.0",
-        organization={"name": "Shop", "domain": "shop.example"},
-        interfaces={"apis": [
-            {"type": "mcp", "url": "https://shop.example/mcp"},
-            {"type": "mcp", "url": "https://shop.example/mcp-b"},
-        ]},
-        document={
-            "protocol_version": "1.0",
-            "organization": {"name": "Shop", "domain": "shop.example"},
-            "apis": [
-                {"type": "mcp", "url": "https://shop.example/mcp"},
-                {"type": "mcp", "url": "https://shop.example/mcp-b"},
-            ],
-            "extensions": {"operations": [{"version": "3"}]},
-        },
-        identifier="https://shop.example",
-    )
+    signer = Signer(p256_key, "k-mcp-race")
+    company = _ops_company(extra_doc={"apis": [{"type": "mcp", "url": "https://shop.example/mcp"}, {"type": "mcp", "url": "https://shop.example/mcp-b"}]})
     exp_iso = (datetime.now(timezone.utc) + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
     requests_by_path: list[str] = []
     approval_dispatches = 0
     hooks: dict[str, Any] = {
-        "mutate_endpoint_on_auth": False,
-        "mutate_user_on_resolve": False,
-        "return_decline_on_call": False,
-        "return_decline_without_content": False,
-        "return_unrelated_error": False,
+        "mutate_endpoint_on_auth": False, "mutate_user_on_resolve": False,
+        "return_decline_on_call": False, "return_decline_without_content": False, "return_unrelated_error": False,
     }
     refs: dict[str, Any] = {}
 
@@ -1095,55 +675,18 @@ def test_mcp_call_tool_and_retry_block_async_owner_races(monkeypatch):
         requests_by_path.append(request.url.path)
         rpc = json.loads(request.content.decode("utf-8"))
         rid, method, params = rpc["id"], rpc["method"], rpc.get("params", {})
-        if method == "server/discover":
-            return httpx.Response(200, json={
-                "jsonrpc": "2.0", "id": rid,
-                "result": {"supportedVersions": ["2026-07-28"], "capabilities": {"tools": {}}},
-            })
-        if method == "tools/list":
-            return httpx.Response(200, json={
-                "jsonrpc": "2.0", "id": rid,
-                "result": {"tools": [{"name": "transfer", "inputSchema": {"type": "object", "properties": {"amount": {"type": "integer"}}}}]},
-            })
+        if (base := _ops_discover_or_list(rid, method, "transfer")) is not None:
+            return base
         if params.get("_meta", {}).get("personalagentprotocol.org/approval") is not None:
             approval_dispatches += 1
             raise httpx.ReadTimeout("timeout making op uncertain")
         if hooks["return_unrelated_error"]:
-            return httpx.Response(200, json={
-                "jsonrpc": "2.0", "id": rid,
-                "result": {
-                    "resultType": "complete", "isError": True,
-                    "structuredContent": {"error": "insufficient_funds"},
-                },
-            })
+            return _rpc(rid, {"resultType": "complete", "isError": True, "structuredContent": {"error": "insufficient_funds"}})
         if hooks["return_decline_without_content"]:
-            return httpx.Response(200, json={
-                "jsonrpc": "2.0", "id": rid,
-                "result": {
-                    "resultType": "complete", "isError": True,
-                    "structuredContent": {"error": "approval_declined", "operation_id": "op_race", "revision": "r1"},
-                },
-            })
+            return _rpc(rid, {"resultType": "complete", "isError": True, "structuredContent": {"error": "approval_declined", "operation_id": "op_race", "revision": "r1"}})
         if hooks["return_decline_on_call"]:
-            return httpx.Response(200, json={
-                "jsonrpc": "2.0", "id": rid,
-                "result": {
-                    "resultType": "complete", "content": [], "isError": True,
-                    "structuredContent": {"error": "approval_declined", "operation_id": "op_race", "revision": "r1"},
-                },
-            })
-        return httpx.Response(200, json={
-            "jsonrpc": "2.0", "id": rid,
-            "result": {
-                "resultType": "complete", "isError": True,
-                "structuredContent": {
-                    "operation": {
-                        "operation_id": "op_race", "revision": "r1",
-                        "summary": "Transfer", "terms": {"amount": 10}, "expires_at": exp_iso,
-                    }
-                },
-            },
-        })
+            return _rpc(rid, {"resultType": "complete", "content": [], "isError": True, "structuredContent": {"error": "approval_declined", "operation_id": "op_race", "revision": "r1"}})
+        return _op_challenge(rid, "op_race", exp_iso)
 
     async def resolve(_host):
         if hooks["mutate_user_on_resolve"]:
@@ -1156,9 +699,7 @@ def test_mcp_call_tool_and_retry_block_async_owner_races(monkeypatch):
             refs["mcp"].endpoint = "https://shop.example/mcp-b"
         return True
 
-    monkeypatch.setattr(poppy_agent, "_rate_limits", {})
-    monkeypatch.setattr(poppy_agent, "_resolve_addresses", resolve)
-    monkeypatch.setattr(session_module, "_safe_client", lambda **_kw: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    _patch_mcp_ops(monkeypatch, handler, resolve_fn=resolve)
 
     async def exercise():
         async with SignedOutSession(
@@ -1290,3 +831,265 @@ def test_mcp_call_tool_and_retry_block_async_owner_races(monkeypatch):
             assert approval_dispatches == 1
 
     asyncio.run(exercise())
+
+
+def test_mcp_operation_binding_dispatch_boundary_and_approval_timestamp(monkeypatch):
+    """Regression coverage for #1 (call-arg binding), #2 (pre-dispatch preserve vs post-dispatch uncertain), #5 (no bogus DPoP replay), #11 (approved_at after authorize)."""
+    exp = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()
+    company = SimpleNamespace(
+        protocol_version="1.0", organization={"name": "Shop", "domain": "example.com"},
+        source_url="https://example.com/.well-known/poppy.json", identifier="https://issuer.example",
+        document={
+            "organization": {"name": "Shop", "domain": "example.com"},
+            "extensions": {"operations": [{"version": "3"}]},
+            "apis": [{"type": "mcp", "url": "https://example.com/mcp"}],
+        },
+    )
+    async def discover(_): return company
+    fail_dns = {"on": False}
+    async def safe(_):
+        if fail_dns["on"]:
+            raise DiscoveryError("unsafe_address", "transient dns")
+
+    state = {"mode": "challenge", "tool_calls": [], "seen_approvals": []}
+
+    def handler(req: httpx.Request):
+        body = json.loads(req.content)
+        method = body.get("method")
+        if method == "server/discover":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {"supportedVersions": ["2026-07-28"], "capabilities": {"tools": {}}}})
+        if method == "tools/list":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {
+                "tools": [{"name": "transfer", "inputSchema": {"type": "object"}}],
+            }})
+        if method == "tools/call":
+            state["tool_calls"].append(body["params"])
+            approval = body["params"].get("_meta", {}).get("personalagentprotocol.org/approval")
+            if state["mode"] == "bogus_dpop_401":
+                return httpx.Response(401, headers={
+                    "www-authenticate": 'Bearer error="invalid_token", error_description="use_dpop_nonce"',
+                    "dpop-nonce": "ignored-nonce",
+                })
+            if state["mode"] == "post_dispatch_error":
+                raise httpx.ReadError("connection reset after dispatch")
+            if approval is not None:
+                state["seen_approvals"].append(approval)
+                return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {
+                    "resultType": "complete", "content": [{"type": "text", "text": "transferred"}],
+                }})
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {
+                "resultType": "complete", "isError": True,
+                "structuredContent": {"operation": {
+                    "operation_id": state.get("op_id", "op1"), "revision": "r1",
+                    "summary": "Transfer funds", "terms": {"amount": 10}, "expires_at": exp,
+                }},
+            }})
+        return httpx.Response(404)
+
+    monkeypatch.setattr(session_module, "discover_async", discover)
+    monkeypatch.setattr(session_module, "_assert_safe_url", safe)
+    monkeypatch.setattr(session_module, "_rate_limited", lambda *a: 0)
+    monkeypatch.setattr(session_module, "_safe_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+
+    now_clock = {"t": 1000.0}
+    monkeypatch.setattr(session_module.time, "time", lambda: now_clock["t"])
+    key = ec.generate_private_key(ec.SECP256R1())
+    dpop_tok = Tokens(
+        "tok", "DPoP", "ref", frozenset({"pay"}), ec.generate_private_key(ec.SECP256R1()),
+        issuer=company.identifier, client_id="https://agent.example/c.json",
+        resource="https://example.com/mcp", user_id="u1",
+    )
+
+    async def run():
+        async with SignedOutSession(
+            "example.com", client_id=dpop_tok.client_id, pairwise_user_id="u1",
+            signer=Signer(key, "k"), enable_operations=True,
+        ) as s:
+            await s.task_coverage()
+            mcp = MCPClient(s, "https://example.com/mcp", authorize_tool=lambda *_: True, enable_operations=True)
+            await mcp.connect()
+            await mcp.list_tools()
+
+            # 1. Challenge for amount=10; same (op1, r1) for amount=9999 MUST be rejected (#1)
+            await mcp.call_tool("transfer", {"amount": 10})
+            assert mcp.pending_operation() is not None
+            with pytest.raises(ProtocolError, match="changed terms"):
+                await mcp.call_tool("transfer", {"amount": 9999})
+
+            # 2. Pre-dispatch DNS failure during approve_operation MUST preserve pending_operation (#2)
+            fail_dns["on"] = True
+            with pytest.raises(DiscoveryError):
+                await mcp.approve_operation("op1", "r1", authorize=lambda _: True)
+            fail_dns["on"] = False
+            assert mcp.pending_operation() is not None
+
+            # 3. approved_at MUST be captured AFTER authorize returns True (#11)
+            def slow_approve(_preview):
+                now_clock["t"] = 1350.0
+                return True
+
+            res = await mcp.approve_operation("op1", "r1", authorize=slow_approve)
+            assert res["content"][0]["text"] == "transferred"
+            assert state["seen_approvals"][-1]["approved_at"] == 1350
+            assert state["tool_calls"][-1]["arguments"] == {"amount": 10}
+
+            # 4. Post-dispatch error marks revision uncertain and blocks recapture (#2)
+            state["op_id"] = "op2"
+            await mcp.call_tool("transfer", {"amount": 25})
+            assert mcp.pending_operation()["operation_id"] == "op2"
+            state["mode"] = "post_dispatch_error"
+            with pytest.raises(ProtocolError):
+                await mcp.approve_operation("op2", "r1", authorize=lambda _: True)
+            assert mcp.pending_operation() is None
+            state["mode"] = "challenge"
+            await mcp.call_tool("transfer", {"amount": 25})
+            assert mcp.pending_operation() is None
+
+        # 5. Bogus Bearer error_description="use_dpop_nonce" MUST NOT replay MCP tools/call (#5)
+        async with SignedOutSession(
+            "example.com", client_id=dpop_tok.client_id, pairwise_user_id="u1",
+            signer=Signer(key, "k"),
+        ) as s2:
+            await s2.task_coverage()
+            mcp2 = MCPClient(s2, "https://example.com/mcp", authorize_tool=lambda *_: True)
+            async def fake_res(): return "https://example.com/mcp"
+            mcp2.account_resource = fake_res  # type: ignore[method-assign]
+            await mcp2.attach_account(dpop_tok, required_scopes={"pay"}, authorize_account=lambda *_: True)
+            await mcp2.connect()
+            await mcp2.list_tools()
+            before = len(state["tool_calls"])
+            state["mode"] = "bogus_dpop_401"
+            with pytest.raises(ProtocolError) as err:
+                await mcp2.call_tool("transfer", {"amount": 5})
+            assert err.value.status_code == 401
+            assert len(state["tool_calls"]) - before == 1  # Strictly 1 attempt, zero replay!
+
+    asyncio.run(run())
+
+
+def test_mcp_expiry_during_preflight_double_nonce_and_session_guards(monkeypatch):
+    """Regression coverage for R2 #1 (expiry during preflight/retry), #2 (2x 401 use_dpop_nonce preserves pending), #3 (enable_operations guards)."""
+    base_now = datetime(2026, 12, 25, 12, 0, 0, tzinfo=timezone.utc)
+    fake_now = {"dt": base_now}
+
+    class _FakeDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fake_now["dt"]
+
+    exp = (base_now + timedelta(seconds=30)).isoformat()
+    company = SimpleNamespace(
+        protocol_version="1.0", organization={"name": "Shop", "domain": "example.com"},
+        source_url="https://example.com/.well-known/poppy.json", identifier="https://issuer.example",
+        document={
+            "organization": {"name": "Shop", "domain": "example.com"},
+            "extensions": {"operations": [{"version": "3"}]},
+            "apis": [
+                {"type": "mcp", "url": "https://example.com/mcp"},
+                {"type": "openapi", "url": "https://example.com/openapi.json"},
+            ],
+        },
+    )
+    async def discover(_): return company
+    async def safe(_): pass
+
+    state = {"mode": "challenge", "op_id": "op_a", "approval_hits": 0}
+
+    def handler(req: httpx.Request):
+        body = json.loads(req.content)
+        method = body.get("method")
+        if method == "server/discover":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {"supportedVersions": ["2026-07-28"], "capabilities": {"tools": {}}}})
+        if method == "tools/list":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {
+                "tools": [{"name": "transfer", "inputSchema": {"type": "object"}}],
+            }})
+        if method == "tools/call":
+            approval = body["params"].get("_meta", {}).get("personalagentprotocol.org/approval")
+            if approval is not None:
+                state["approval_hits"] += 1
+                if state["mode"] in ("double_nonce", "expire_on_retry_preflight"):
+                    return httpx.Response(401, headers={
+                        "www-authenticate": 'DPoP error="use_dpop_nonce"',
+                        "dpop-nonce": f"nonce-{state['approval_hits']}",
+                    })
+                return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {
+                    "resultType": "complete", "content": [{"type": "text", "text": "ok"}],
+                }})
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {
+                "resultType": "complete", "isError": True,
+                "structuredContent": {"operation": {
+                    "operation_id": state["op_id"], "revision": "r1",
+                    "summary": "Transfer", "terms": {"amount": 5}, "expires_at": exp,
+                }},
+            }})
+        return httpx.Response(404)
+
+    monkeypatch.setattr(session_module, "datetime", _FakeDateTime)
+    monkeypatch.setattr(session_module, "discover_async", discover)
+    monkeypatch.setattr(session_module, "_assert_safe_url", safe)
+    monkeypatch.setattr(session_module, "_rate_limited", lambda *a: 0)
+    monkeypatch.setattr(session_module, "_safe_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    dpop_tok = Tokens(
+        "tok", "DPoP", "ref", frozenset({"pay"}), ec.generate_private_key(ec.SECP256R1()),
+        issuer=company.identifier, client_id="https://agent.example/c.json",
+        resource="https://example.com/mcp", user_id="u1",
+    )
+    preflight_calls = {"n": 0, "expire_on": 0}
+
+    def preflight(_method, _url, _scopes):
+        preflight_calls["n"] += 1
+        if preflight_calls["expire_on"] and preflight_calls["n"] == preflight_calls["expire_on"]:
+            fake_now["dt"] = base_now + timedelta(seconds=60)
+        return True
+
+    async def run():
+        async with SignedOutSession(
+            "example.com", client_id=dpop_tok.client_id, pairwise_user_id="u1",
+            signer=Signer(key, "k"), enable_operations=True,
+        ) as s:
+            await s.task_coverage()
+            # #3: enable_operations=True blocks ReadOnlyAPI, send_feedback, and mismatched MCPClient
+            api = ReadOnlyAPI(s, {"openapi": "3.1.0", "servers": [{"url": "https://example.com"}],
+                                  "paths": {"/x": {"get": {"operationId": "x"}}}}, "https://example.com/openapi.json")
+            with pytest.raises(ValueError, match="enable_operations=True"):
+                await api.get("x")
+            with pytest.raises(ValueError, match="enable_operations=True"):
+                await s.send_feedback("task", "desc", authorize_report=lambda *_: True)
+            with pytest.raises(ValueError, match="must match"):
+                MCPClient(s, "https://example.com/mcp", authorize_tool=lambda *_: True, enable_operations=False)
+
+            mcp = MCPClient(s, "https://example.com/mcp", authorize_tool=lambda *_: True, enable_operations=True)
+            async def fake_res(): return "https://example.com/mcp"
+            mcp.account_resource = fake_res  # type: ignore[method-assign]
+            await mcp.attach_account(dpop_tok, required_scopes={"pay"}, authorize_account=preflight)
+            await mcp.connect()
+            await mcp.list_tools()
+
+            # #2: Two consecutive 401 use_dpop_nonce challenges preserve pending_operation()
+            await mcp.call_tool("transfer", {"amount": 5})
+            state["mode"] = "double_nonce"
+            with pytest.raises(ProtocolError) as err:
+                await mcp.approve_operation("op_a", "r1", authorize=lambda _: True)
+            assert err.value.code == "use_dpop_nonce"
+            assert mcp.pending_operation() is not None
+
+            # #1a: Expiry during attempt-1 account preflight blocks dispatch completely
+            state["approval_hits"] = 0
+            state["mode"] = "ok"
+            preflight_calls["expire_on"] = preflight_calls["n"] + 1
+            with pytest.raises(ValueError, match="expired"):
+                await mcp.approve_operation("op_a", "r1", authorize=lambda _: True)
+            assert state["approval_hits"] == 0
+
+            # #1b: Expiry during DPoP nonce retry preflight blocks attempt 2
+            fake_now["dt"] = base_now
+            state["mode"] = "expire_on_retry_preflight"
+            preflight_calls["expire_on"] = preflight_calls["n"] + 2
+            with pytest.raises(ValueError, match="expired"):
+                await mcp.approve_operation("op_a", "r1", authorize=lambda _: True)
+            assert state["approval_hits"] == 1  # Only attempt 1 reached transport, not retry
+
+    asyncio.run(run())

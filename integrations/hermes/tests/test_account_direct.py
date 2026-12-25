@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
+from poppy_hermes import account_direct, auth, continuation
 from poppy_hermes import account_direct as console
 
 
@@ -476,3 +477,50 @@ def test_bare_response_on_open_and_send_persists_checkpoint_and_requires_read(mo
     assert bare_rec.data['closed_observed'] is True
     assert bare_rec.data['direct'].get('parent_settled') is not True
     assert 'continue reading' in out and '--send-follow-up' not in out
+
+
+@pytest.mark.parametrize('condition', ['closed', 'expired'])
+@pytest.mark.parametrize('retry', [True, False])
+def test_route_only_allows_existing_opening_after_parent_closed_or_expired(monkeypatch, tmp_path, condition, retry):
+    data = {'checkpoint': {'account_key': 'grant'}, 'follow_up_ready': condition != 'closed'}
+    if condition == 'closed':
+        data['closed_observed'] = True
+    if retry:
+        data['direct'] = {'status': 'opening', 'intent': {'operation': 'open', 'id': 'original'}}
+    receipt = SimpleNamespace(data=data, expired=condition == 'expired')
+    @contextmanager
+    def claim(*args):
+        yield receipt
+    calls = []
+    async def run(domain, operation, claimed, root, path, lock_fd):
+        # A fresh expired opening reaches the console, which performs the TTL guard.
+        if claimed.expired and not retry:
+            raise continuation.DirectConsoleError('expired')
+        calls.append((operation, claimed))
+    monkeypatch.setattr(continuation, 'claim', claim)
+    monkeypatch.setattr(account_direct, 'run_account_direct', run)
+    async def invoke():
+        await auth._continue_locked(tmp_path, tmp_path / 'grant', 'example.com', 'ref', False, 1, direct='open')
+    if retry:
+        asyncio.run(invoke())
+        assert calls == [('open', receipt)]
+    else:
+        with pytest.raises(continuation.DirectConsoleError):
+            asyncio.run(invoke())
+        assert not calls
+
+
+@pytest.mark.parametrize('direct_state', [
+    {'status': 'closed_confirmed', 'parent_settled': 'truthy', 'intent': None},
+    {'status': 'closed_confirmed', 'parent_settled': True, 'intent': {'operation': 'send', 'id': 'x'}},
+])
+def test_account_direct_open_rejects_unsettled_or_nonbool_parent_settled(monkeypatch, tmp_path, direct_state):
+    monkeypatch.setenv('POPPY_TRUSTED_OPERATOR_TERMINAL', '1')
+    monkeypatch.setattr(account_direct.sys.stdin, 'isatty', lambda: True)
+    monkeypatch.setattr(account_direct.sys.stdout, 'isatty', lambda: True)
+    receipt = SimpleNamespace(
+        expired=False,
+        data={'checkpoint': {'account_key': 'grant'}, 'direct': direct_state},
+    )
+    with pytest.raises(continuation.DirectConsoleError, match='already exists'):
+        asyncio.run(account_direct.run_account_direct('example.com', 'open', receipt, tmp_path, tmp_path / 'oauth.json', 1))

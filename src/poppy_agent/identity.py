@@ -2,52 +2,60 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import errno
-import hashlib
-import ipaddress
 import json
 import os
 import re
 import secrets
+import sqlite3
 import stat
 import tempfile
 import threading
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any, Literal, TypedDict, cast
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import urlsplit
 
 import httpx
+from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 
 from . import (
     DiscoveryError,
     PoppyError,
-    _assert_identity_encoding,
     _assert_safe_url,
+    _fetch,
     _is_https_url,
     _parse_json_object,
     _read_identity_body,
+    _read_identity_body_sync,
     _safe_client,
 )
-from .conversation import Signer, _b64, _is_p256_key, _p256_jwk, _sign_p256
+from ._core import Signer, _b64, _is_p256_key, _jwk_thumbprint, _p256_jwk, _sign_p256
+from .oauth import _validate_redirect_uri, fetch_client_metadata
 
 __all__ = [
     "HostedIdentityClient",
     "IdentityError",
     "IdentityStatus",
+    "PairwiseUserStore",
     "StaticIdentityFiles",
+    "StaticIdentityVerification",
     "create_static_identity",
     "read_private_key_bytes",
+    "verify_static_identity",
 ]
 
 _MAX_RESPONSE_BYTES = 1024 * 1024
 _MAX_PRIVATE_KEY_BYTES = 65536
 _POST_TIMEOUT = 15.0
 _KEY_ID_RE = re.compile(r"^[\x21-\x7e]{1,256}$")
-_RESERVED_REDIRECT_PARAMS = frozenset({"state", "iss", "code", "error"})
+_PRIVATE_JWK_FIELDS = frozenset({"d", "p", "q", "dp", "dq", "qi", "oth", "k"})
+_B64U_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_ENCRYPTION_KEY_OPS = frozenset({"encrypt", "decrypt", "wrapKey", "unwrapKey", "deriveKey", "deriveBits"})
 
 
 class _StaticIdentityFilesRequired(TypedDict):
@@ -62,6 +70,17 @@ class _StaticIdentityFilesRequired(TypedDict):
 
 class StaticIdentityFiles(_StaticIdentityFilesRequired, total=False):
     cleanup_warnings: list[str]
+
+
+class StaticIdentityVerification(TypedDict):
+    verified: Literal[True]
+    client_id: str
+    jwks_uri: str
+    key_count: int
+    redirect_uris: list[str]
+    key_verified: bool
+    matched_kid: str | None
+    matched_alg: Literal["ES256", "PS384"] | None
 
 
 class _IdentityStatusRequired(TypedDict):
@@ -96,29 +115,20 @@ def _public_jwk_for_key(key: Any) -> tuple[dict[str, str], Literal["ES256", "PS3
     raise ValueError("Identity key must be P-256 or RSA (>= 2048 bits)")
 
 
-def _jwk_thumbprint(jwk: dict[str, str]) -> str:
-    canonical = json.dumps(jwk, sort_keys=True, separators=(",", ":")).encode("ascii")
-    return _b64(hashlib.sha256(canonical).digest())
+def _assert_private_stat(info: os.stat_result, *, is_dir: bool = False, max_size: int | None = None,
+    error: Exception) -> None:
+    mode_ok = stat.S_ISDIR(info.st_mode) if is_dir else stat.S_ISREG(info.st_mode)
+    if not mode_ok or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise error
+    if max_size is not None and info.st_size > max_size:
+        raise error
 
 
 def _validate_identity_url(value: Any, *, label: str) -> tuple[str, str]:
     """Validate an HTTPS Poppy identity metadata URL without query, fragment, backslashes, or dot segments."""
-    if (
-        not isinstance(value, str)
-        or not value
-        or not value.isascii()
-        or "?" in value
-        or "#" in value
-        or "\\" in value
-        or any(ord(c) < 0x21 or ord(c) >= 0x7f for c in value)
-        or not _is_https_url(value, allow_query=False)
-    ):
+    if not isinstance(value, str) or not value.isascii() or "?" in value or "#" in value or not _is_https_url(value, allow_query=False):
         raise ValueError(f"{label} must be an HTTPS URL without query, fragment, or backslashes")
     parts = urlsplit(value)
-    try:
-        _ = parts.port
-    except ValueError:
-        raise ValueError(f"{label} has an invalid port") from None
     if not parts.hostname:
         raise ValueError(f"{label} must include a hostname")
     if any(seg in (".", "..") for seg in parts.path.split("/")):
@@ -144,41 +154,232 @@ def _validate_identity_urls(client_id: Any, jwks_uri: Any) -> tuple[str, str, st
     return cid, juri, client_host
 
 
-def _validate_redirect_uri(uri: Any, client_host: str) -> str:
-    if (
-        not isinstance(uri, str)
-        or not uri
-        or not uri.isascii()
-        or "#" in uri
-        or "\\" in uri
-        or any(ord(c) < 0x21 or ord(c) >= 0x7f for c in uri)
-    ):
-        raise ValueError("Invalid redirect URI")
+def _b64u_decode_canonical(value: Any) -> bytes:
+    if not isinstance(value, str) or not value or not _B64U_RE.fullmatch(value):
+        raise ValueError("Invalid base64url JWK parameter")
     try:
-        parts = urlsplit(uri)
-        _ = parts.port
-        loopback = False
-        if parts.hostname:
-            try:
-                loopback = ipaddress.ip_address(parts.hostname).is_loopback
-            except ValueError:
-                pass
-        if (
-            not parts.hostname
-            or parts.username is not None
-            or parts.password is not None
-            or parts.fragment
-            or not (parts.scheme == "https" or (parts.scheme == "http" and loopback))
-        ):
-            raise ValueError
-        if parts.scheme == "https" and parts.hostname.lower() != client_host.lower():
-            raise ValueError("HTTPS redirect URI host must match client_id host")
-        pairs = parse_qsl(parts.query, keep_blank_values=True, max_num_fields=100)
-        if any(key in _RESERVED_REDIRECT_PARAMS for key, _ in pairs):
-            raise ValueError("Redirect URI must not include reserved OAuth parameters")
-    except ValueError as exc:
-        raise ValueError(str(exc) or "Invalid redirect URI") from None
-    return uri
+        decoded = base64.urlsafe_b64decode((value + "=" * (-len(value) % 4)).encode("ascii"))
+    except ValueError:
+        raise ValueError("Invalid base64url JWK parameter") from None
+    if _b64(decoded) != value:
+        raise ValueError("Non-canonical base64url JWK parameter")
+    return decoded
+
+
+def _parse_public_signing_jwk(entry: dict[str, Any]) -> tuple[str, Literal["ES256", "PS384"], dict[str, str]] | None:
+    """Validate an RFC 7517 public signing JWK for Poppy 1.0 (ES256 P-256 or PS384 RSA >= 2048)."""
+    use: str | None = None
+    if "use" in entry:
+        raw_use = entry["use"]
+        if not isinstance(raw_use, str) or raw_use not in ("sig", "enc"):
+            raise ValueError(f"Unsupported JWK 'use': {raw_use!r}")
+        use = raw_use
+
+    key_ops: list[str] | None = None
+    if "key_ops" in entry:
+        raw_ops = entry["key_ops"]
+        if not isinstance(raw_ops, list) or not raw_ops or any(not isinstance(op, str) for op in raw_ops):
+            raise ValueError("JWK 'key_ops' must be a non-empty list of strings")
+        if len(raw_ops) != len(set(raw_ops)):
+            raise ValueError("JWK 'key_ops' must not contain duplicates")
+        key_ops = raw_ops
+
+    if key_ops is not None:
+        has_enc_ops = bool(_ENCRYPTION_KEY_OPS.intersection(key_ops))
+        has_sig_ops = bool({"sign", "verify"}.intersection(key_ops))
+        if has_enc_ops and has_sig_ops:
+            raise ValueError("JWK 'key_ops' mixes signing and encryption operations")
+        if use == "sig" and has_enc_ops:
+            raise ValueError("JWK 'use=sig' conflicts with encryption 'key_ops'")
+        if use == "enc" and has_sig_ops:
+            raise ValueError("JWK 'use=enc' conflicts with signing 'key_ops'")
+
+    if use == "enc":
+        return None
+    if key_ops is not None and "verify" not in key_ops:
+        return None
+
+    kid = entry.get("kid")
+    if not isinstance(kid, str) or not _KEY_ID_RE.fullmatch(kid):
+        raise ValueError("Signing JWK must include a valid printable ASCII 'kid'")
+
+    kty = entry.get("kty")
+    alg: str | None = None
+    if "alg" in entry:
+        raw_alg = entry["alg"]
+        if not isinstance(raw_alg, str) or not raw_alg:
+            raise ValueError("JWK 'alg' must be a non-empty string")
+        alg = raw_alg
+
+    if kty == "EC":
+        if entry.get("crv") != "P-256":
+            raise ValueError("EC signing JWK must use curve P-256")
+        if alg not in (None, "ES256"):
+            raise ValueError("P-256 signing JWK 'alg' must be 'ES256'")
+        x_bytes = _b64u_decode_canonical(entry.get("x"))
+        y_bytes = _b64u_decode_canonical(entry.get("y"))
+        if len(x_bytes) != 32 or len(y_bytes) != 32:
+            raise ValueError("P-256 JWK coordinates must be 32 bytes each")
+        try:
+            ec.EllipticCurvePublicNumbers(int.from_bytes(x_bytes, "big"), int.from_bytes(y_bytes, "big"),
+                ec.SECP256R1()).public_key()
+        except ValueError:
+            raise ValueError("P-256 JWK public coordinates are not a valid curve point") from None
+        return kid, "ES256", {"crv": "P-256", "kty": "EC", "x": _b64(x_bytes), "y": _b64(y_bytes)}
+
+    if kty == "RSA":
+        if alg not in (None, "PS384"):
+            raise ValueError("RSA signing JWK 'alg' must be 'PS384'")
+        n_bytes = _b64u_decode_canonical(entry.get("n"))
+        e_bytes = _b64u_decode_canonical(entry.get("e"))
+        if not n_bytes or not e_bytes or n_bytes[0] == 0 or e_bytes[0] == 0:
+            raise ValueError("RSA JWK modulus/exponent must be minimal unsigned base64url integers")
+        n = int.from_bytes(n_bytes, "big")
+        e = int.from_bytes(e_bytes, "big")
+        if n.bit_length() < 2048 or e < 3 or e % 2 == 0:
+            raise ValueError("RSA signing JWK must be at least 2048 bits with a valid odd public exponent")
+        try:
+            rsa.RSAPublicNumbers(e, n).public_key()
+        except ValueError:
+            raise ValueError("RSA JWK parameters are invalid") from None
+        return kid, "PS384", {"e": _b64(e_bytes), "kty": "RSA", "n": _b64(n_bytes)}
+
+    raise ValueError(f"Unsupported signing JWK key type: {kty!r}")
+
+
+async def verify_static_identity(client_id: str, *, key_path: str | os.PathLike[str] | None = None,
+    key_id: str | None = None, authorize_url: Callable[[str], bool] | None = None) -> StaticIdentityVerification:
+    """Verify published Poppy 1.0 static client metadata, JWKS, and an optional local private key."""
+    validated_client_id, client_host = _validate_identity_url(client_id, label="client_id")
+    if key_id is not None and (not isinstance(key_id, str) or not _KEY_ID_RE.fullmatch(key_id)):
+        raise ValueError("key_id must be 1..256 printable ASCII characters without whitespace")
+
+    metadata = await fetch_client_metadata(validated_client_id, authorize_url=authorize_url)
+    if metadata.get("token_endpoint_auth_method") != "private_key_jwt":
+        raise ValueError("client metadata must set token_endpoint_auth_method='private_key_jwt'")
+    redirects = metadata.get("redirect_uris")
+    if not isinstance(redirects, list):
+        raise ValueError("client metadata redirect_uris must be a list")
+    validated_redirects: list[str] = []
+    for uri in redirects:
+        _validate_redirect_uri(uri, client_host)
+        validated_redirects.append(uri)
+
+    if "jwks" in metadata:
+        raise ValueError("client metadata must publish keys via jwks_uri rather than inline jwks (Poppy 1.0 §4.1)")
+    jwks_uri = metadata.get("jwks_uri")
+    if not isinstance(jwks_uri, str):
+        raise ValueError("client metadata must include a valid HTTPS jwks_uri")
+    _, validated_jwks_uri, _ = _validate_identity_urls(validated_client_id, jwks_uri)
+
+    async with _safe_client() as http:
+        jwks, _ = await _fetch(http, validated_jwks_uri, authorize_url)
+
+    keys = jwks.get("keys")
+    if not isinstance(keys, list) or not keys or any(not isinstance(entry, dict) for entry in keys):
+        raise ValueError("JWKS must contain a non-empty 'keys' list")
+
+    seen_kids: set[str] = set()
+    signing_keys: list[tuple[str, Literal["ES256", "PS384"], dict[str, str]]] = []
+    for entry in keys:
+        leaked = _PRIVATE_JWK_FIELDS.intersection(entry.keys())
+        if leaked:
+            raise ValueError(f"Public JWKS must not contain private key parameters ({', '.join(sorted(leaked))})")
+        entry_kid = entry.get("kid")
+        if isinstance(entry_kid, str):
+            if entry_kid in seen_kids:
+                raise ValueError(f"Published JWKS contains duplicate key ID: {entry_kid!r}")
+            seen_kids.add(entry_kid)
+        parsed = _parse_public_signing_jwk(entry)
+        if parsed is not None:
+            signing_keys.append(parsed)
+
+    if not signing_keys:
+        raise ValueError("Published JWKS contains no valid Poppy signing keys (ES256 P-256 or PS384 RSA >= 2048)")
+
+    matched_kid: str | None = None
+    matched_alg: Literal["ES256", "PS384"] | None = None
+    key_verified = False
+
+    if key_path is not None:
+        raw_pem = read_private_key_bytes(key_path)
+        try:
+            private_key = serialization.load_pem_private_key(raw_pem, password=None)
+        except (TypeError, ValueError, UnsupportedAlgorithm):
+            raise ValueError("Private key must be an unencrypted PEM P-256 or RSA key") from None
+        expected_jwk, expected_alg = _public_jwk_for_key(private_key)
+        expected_thumbprint = _jwk_thumbprint(expected_jwk)
+        matches = [(kid, alg) for kid, alg, pub_jwk in signing_keys
+            if pub_jwk == expected_jwk and alg == expected_alg and (key_id is None or kid == key_id)]
+        if len(matches) > 1:
+            raise ValueError("Local private key matched multiple published signing keys; pass --key-id to disambiguate")
+        if not matches:
+            if key_id is not None:
+                raise ValueError(f"Local private key (expected kid={key_id!r}, thumbprint={expected_thumbprint!r}) did not match any published signing JWK")
+            raise ValueError(f"Local private key (thumbprint={expected_thumbprint!r}) did not match any published signing JWK")
+        matched_kid, matched_alg = matches[0]
+        key_verified = True
+    elif key_id is not None:
+        id_matches = [(kid, alg) for kid, alg, _ in signing_keys if kid == key_id]
+        if not id_matches:
+            raise ValueError(f"Published JWKS does not contain a valid signing key with kid={key_id!r}")
+        matched_kid, matched_alg = id_matches[0]
+
+    return {"verified": True, "client_id": validated_client_id, "jwks_uri": validated_jwks_uri,
+        "key_count": len(signing_keys), "redirect_uris": validated_redirects, "key_verified": key_verified,
+        "matched_kid": matched_kid, "matched_alg": matched_alg}
+
+
+class PairwiseUserStore:
+    """Private SQLite store mapping ``(user_id, issuer)`` pairs to stable random pairwise IDs (Poppy 1.0 §5.1)."""
+
+    def __init__(self, path: str | os.PathLike[str], *, timeout: float = 10.0) -> None:
+        self.path = Path(os.fspath(path)).expanduser()
+        self.timeout = timeout
+
+    def ensure_private(self) -> Path:
+        if ".." in self.path.parts or not self.path.name or self.path.name in (".", ".."):
+            raise ValueError("Pairwise store path is invalid")
+        dir_fd, created_parent = _open_or_create_dir_fd(self.path.parent, mode=0o700, allow_create=True)
+        try:
+            parent_info = os.fstat(dir_fd)
+            if created_parent:
+                os.fchmod(dir_fd, 0o700)
+                parent_info = os.fstat(dir_fd)
+            _assert_private_stat(parent_info, is_dir=True, error=ValueError("Pairwise store directory is not private"))
+            flags = os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+            fd = os.open(self.path.name, flags, 0o600, dir_fd=dir_fd)
+        finally:
+            os.close(dir_fd)
+        try:
+            _assert_private_stat(os.fstat(fd), error=ValueError("Pairwise store file is not private"))
+        finally:
+            os.close(fd)
+        return self.path
+
+    def get_or_create(self, user_id: str, issuer: str) -> str:
+        self.ensure_private()
+        db = sqlite3.connect(self.path, timeout=self.timeout)
+        try:
+            with db:
+                db.execute("CREATE TABLE IF NOT EXISTS pairwise_ids "
+                    "(user_id TEXT NOT NULL, issuer TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (user_id, issuer))")
+                db.execute("INSERT OR IGNORE INTO pairwise_ids VALUES (?, ?, ?)", (user_id, issuer, secrets.token_urlsafe(32)))
+                row = db.execute("SELECT value FROM pairwise_ids WHERE user_id = ? AND issuer = ?", (user_id, issuer)).fetchone()
+                return str(row[0])
+        finally:
+            db.close()
+
+    async def get_or_create_async(self, user_id: str, issuer: str) -> str:
+        return await asyncio.to_thread(self.get_or_create, user_id, issuer)
+
+    def resolver(self, user_id: str) -> Callable[[str], Awaitable[str]]:
+        self.ensure_private()
+
+        async def resolve(issuer: str) -> str:
+            return await self.get_or_create_async(user_id, issuer)
+
+        return resolve
 
 
 def _open_or_create_dir_fd(path: Path, *, mode: int = 0o700, allow_create: bool = True) -> tuple[int, bool]:
@@ -276,22 +477,14 @@ def read_private_key_bytes(path_value: str | os.PathLike[str]) -> bytes:
         raise ValueError("Private key path is invalid")
     dir_fd, _ = _open_or_create_dir_fd(key_path.parent, allow_create=False)
     try:
-        parent_info = os.fstat(dir_fd)
-        if not stat.S_ISDIR(parent_info.st_mode) or parent_info.st_uid != os.getuid() or parent_info.st_mode & 0o077:
-            raise ValueError("Private key directory is not private")
+        _assert_private_stat(os.fstat(dir_fd), is_dir=True, error=ValueError("Private key directory is not private"))
         key_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
         fd = os.open(key_path.name, key_flags, dir_fd=dir_fd)
     finally:
         os.close(dir_fd)
     try:
-        info = os.fstat(fd)
-        if (
-            not stat.S_ISREG(info.st_mode)
-            or info.st_uid != os.getuid()
-            or info.st_mode & 0o077
-            or info.st_size > _MAX_PRIVATE_KEY_BYTES
-        ):
-            raise ValueError("Private key file is not private")
+        _assert_private_stat(os.fstat(fd), max_size=_MAX_PRIVATE_KEY_BYTES,
+            error=ValueError("Private key file is not private"))
         with os.fdopen(fd, "rb") as handle:
             fd = -1
             data = handle.read(_MAX_PRIVATE_KEY_BYTES + 1)
@@ -326,12 +519,8 @@ def _stage_file_in_dir(dir_fd: int, prefix: str, payload: bytes, *, mode: int) -
     return tmp_name
 
 
-def _install_staged_files(
-    staged: list[tuple[int, Path, str, str]],
-    *,
-    sync_fds: tuple[int, ...],
-    force: bool,
-) -> list[str]:
+def _install_staged_files(staged: list[tuple[int, Path, str, str]], *, sync_fds: tuple[int, ...],
+    force: bool) -> list[str]:
     """Install staged files via dir_fd with best-effort rollback on failure; return any post-install cleanup warnings."""
     backups: dict[tuple[int, str], tuple[Path, str]] = {}
     installed: list[tuple[int, Path, str]] = []
@@ -408,6 +597,50 @@ def _install_staged_files(
     return cleanup_warnings
 
 
+def _validate_static_identity_inputs(client_id: str, *, key_path: str | os.PathLike[str],
+    public_dir: str | os.PathLike[str], jwks_uri: str | None, client_name: str, key_id: str | None,
+    algorithm: Literal["ES256", "PS384"], redirect_uris: Sequence[str],
+    private_dirs: Sequence[str | os.PathLike[str]]) -> tuple[str, str, str, list[str], Path, Path]:
+    resolved_jwks_uri = jwks_uri
+    if resolved_jwks_uri is None:
+        if isinstance(client_id, str) and client_id.endswith("/client.json"):
+            resolved_jwks_uri = client_id[: -len("client.json")] + "jwks.json"
+        else:
+            raise ValueError("jwks_uri is required when client_id does not end with /client.json")
+    validated_client_id, validated_jwks_uri, client_host = _validate_identity_urls(client_id, resolved_jwks_uri)
+    if not isinstance(client_name, str):
+        raise ValueError("client_name must be a non-empty printable string (<= 200 chars)")
+    cleaned_name = client_name.strip()
+    if not cleaned_name or len(cleaned_name) > 200 or not cleaned_name.isprintable():
+        raise ValueError("client_name must be a non-empty printable string (<= 200 chars)")
+    if algorithm not in ("ES256", "PS384"):
+        raise ValueError("algorithm must be 'ES256' or 'PS384'")
+    if key_id is not None and (not isinstance(key_id, str) or not _KEY_ID_RE.fullmatch(key_id)):
+        raise ValueError("key_id must be 1..256 printable ASCII characters without whitespace")
+    if isinstance(redirect_uris, (str, bytes)):
+        raise ValueError("redirect_uris must be a sequence of URI strings")
+    if isinstance(private_dirs, (str, bytes, os.PathLike)):
+        raise ValueError("private_dirs must be a sequence of directory paths")
+    validated_redirects: list[str] = []
+    for uri in redirect_uris:
+        _validate_redirect_uri(uri, client_host)
+        validated_redirects.append(uri)
+
+    raw_key_str = os.fspath(key_path)
+    if not raw_key_str:
+        raise ValueError("Private key path is invalid")
+    raw_key_path = Path(raw_key_str).expanduser()
+    if ".." in raw_key_path.parts or not raw_key_path.name or raw_key_path.name in (".", ".."):
+        raise ValueError("Private key path is invalid")
+    raw_pub_str = os.fspath(public_dir)
+    if not raw_pub_str:
+        raise ValueError("public_dir path is invalid")
+    raw_pub_dir = Path(raw_pub_str).expanduser()
+    if ".." in raw_pub_dir.parts:
+        raise ValueError("public_dir path is invalid")
+    return validated_client_id, validated_jwks_uri, cleaned_name, validated_redirects, raw_key_path, raw_pub_dir
+
+
 def create_static_identity(
     client_id: str,
     *,
@@ -430,51 +663,22 @@ def create_static_identity(
     """
     import fcntl
 
-    resolved_jwks_uri = jwks_uri
-    if resolved_jwks_uri is None:
-        if isinstance(client_id, str) and client_id.endswith("/client.json"):
-            resolved_jwks_uri = client_id[: -len("client.json")] + "jwks.json"
-        else:
-            raise ValueError("jwks_uri is required when client_id does not end with /client.json")
-    validated_client_id, validated_jwks_uri, client_host = _validate_identity_urls(client_id, resolved_jwks_uri)
-    if not isinstance(client_name, str):
-        raise ValueError("client_name must be a non-empty printable string (<= 200 chars)")
-    cleaned_name = client_name.strip()
-    if not cleaned_name or len(cleaned_name) > 200 or not cleaned_name.isprintable():
-        raise ValueError("client_name must be a non-empty printable string (<= 200 chars)")
-    if algorithm not in ("ES256", "PS384"):
-        raise ValueError("algorithm must be 'ES256' or 'PS384'")
-    if key_id is not None and (not isinstance(key_id, str) or not _KEY_ID_RE.fullmatch(key_id)):
-        raise ValueError("key_id must be 1..256 printable ASCII characters without whitespace")
-    if isinstance(redirect_uris, (str, bytes)):
-        raise ValueError("redirect_uris must be a sequence of URI strings")
-    if isinstance(private_dirs, (str, bytes, os.PathLike)):
-        raise ValueError("private_dirs must be a sequence of directory paths")
-    validated_redirects = [_validate_redirect_uri(uri, client_host) for uri in redirect_uris]
+    validated_client_id, validated_jwks_uri, cleaned_name, validated_redirects, raw_key_path, raw_pub_dir = (
+        _validate_static_identity_inputs(client_id, key_path=key_path, public_dir=public_dir, jwks_uri=jwks_uri,
+            client_name=client_name, key_id=key_id, algorithm=algorithm, redirect_uris=redirect_uris,
+            private_dirs=private_dirs)
+    )
 
-    raw_key_str = os.fspath(key_path)
-    if not raw_key_str:
-        raise ValueError("Private key path is invalid")
-    raw_key_path = Path(raw_key_str).expanduser()
-    if ".." in raw_key_path.parts or not raw_key_path.name or raw_key_path.name in (".", ".."):
-        raise ValueError("Private key path is invalid")
-    raw_pub_str = os.fspath(public_dir)
-    if not raw_pub_str:
-        raise ValueError("public_dir path is invalid")
-    raw_pub_dir = Path(raw_pub_str).expanduser()
-    if ".." in raw_pub_dir.parts:
-        raise ValueError("public_dir path is invalid")
-
+    key_dir_err = ValueError("Private key directory must be owned by you with no group or other permissions (e.g. mode 0700)")
     key_dir_fd, created_key_parent = _open_or_create_dir_fd(raw_key_path.parent, mode=0o700)
     try:
         key_dir_info = os.fstat(key_dir_fd)
         if not stat.S_ISDIR(key_dir_info.st_mode) or key_dir_info.st_uid != os.getuid():
-            raise ValueError("Private key directory must be owned by you with no group or other permissions (e.g. mode 0700)")
+            raise key_dir_err
         if created_key_parent:
             os.fchmod(key_dir_fd, 0o700)
             key_dir_info = os.fstat(key_dir_fd)
-        if key_dir_info.st_mode & 0o077:
-            raise ValueError("Private key directory must be owned by you with no group or other permissions (e.g. mode 0700)")
+        _assert_private_stat(key_dir_info, is_dir=True, error=key_dir_err)
 
         pub_dir_fd, _ = _open_or_create_dir_fd(raw_pub_dir, mode=0o755)
         try:
@@ -499,10 +703,8 @@ def create_static_identity(
             pub_dir = Path(os.path.abspath(raw_pub_dir))
 
             lock_order = sorted(
-                [
-                    ((key_dir_info.st_dev, key_dir_info.st_ino), key_dir_fd),
-                    ((pub_dir_info.st_dev, pub_dir_info.st_ino), pub_dir_fd),
-                ],
+                [((key_dir_info.st_dev, key_dir_info.st_ino), key_dir_fd),
+                    ((pub_dir_info.st_dev, pub_dir_info.st_ino), pub_dir_fd)],
                 key=lambda item: item[0],
             )
             locked_fds: list[int] = []
@@ -511,11 +713,9 @@ def create_static_identity(
                     fcntl.flock(lock_fd, fcntl.LOCK_EX)
                     locked_fds.append(lock_fd)
 
-                targets: tuple[tuple[int, str, Path], ...] = (
-                    (key_dir_fd, key_file.name, key_file),
+                targets: tuple[tuple[int, str, Path], ...] = ((key_dir_fd, key_file.name, key_file),
                     (pub_dir_fd, "jwks.json", pub_dir / "jwks.json"),
-                    (pub_dir_fd, "client.json", pub_dir / "client.json"),
-                )
+                    (pub_dir_fd, "client.json", pub_dir / "client.json"))
                 for target_dir_fd, target_name, full_target in targets:
                     try:
                         existing = os.lstat(target_name, dir_fd=target_dir_fd)
@@ -537,13 +737,9 @@ def create_static_identity(
 
                 pem_bytes = _pem(key).encode("ascii")
                 jwks_doc = {"keys": [{**base_jwk, "kid": resolved_kid, "use": "sig", "alg": alg}]}
-                client_doc = {
-                    "client_id": validated_client_id,
-                    "client_name": cleaned_name,
-                    "jwks_uri": validated_jwks_uri,
-                    "redirect_uris": validated_redirects,
-                    "token_endpoint_auth_method": "private_key_jwt",
-                }
+                client_doc = {"client_id": validated_client_id, "client_name": cleaned_name,
+                    "jwks_uri": validated_jwks_uri, "redirect_uris": validated_redirects,
+                    "token_endpoint_auth_method": "private_key_jwt"}
                 jwks_bytes = (json.dumps(jwks_doc, indent=2, ensure_ascii=True) + "\n").encode("ascii")
                 client_bytes = (json.dumps(client_doc, indent=2, ensure_ascii=True) + "\n").encode("ascii")
 
@@ -567,15 +763,9 @@ def create_static_identity(
     finally:
         os.close(key_dir_fd)
 
-    result: StaticIdentityFiles = {
-        "client_id": validated_client_id,
-        "jwks_uri": validated_jwks_uri,
-        "key_id": resolved_kid,
-        "algorithm": alg,
-        "key_path": str(key_file),
-        "client_metadata_path": str(pub_dir / "client.json"),
-        "jwks_path": str(pub_dir / "jwks.json"),
-    }
+    result: StaticIdentityFiles = {"client_id": validated_client_id, "jwks_uri": validated_jwks_uri,
+        "key_id": resolved_kid, "algorithm": alg, "key_path": str(key_file),
+        "client_metadata_path": str(pub_dir / "client.json"), "jwks_path": str(pub_dir / "jwks.json")}
     if cleanup_warnings:
         result["cleanup_warnings"] = cleanup_warnings
     return result
@@ -590,10 +780,10 @@ def _key(pem):
 
 def _origin(value: Any) -> str:
     try:
-        if not isinstance(value, str) or any(ord(c) < 0x21 or ord(c) >= 0x7f for c in value):
+        if not isinstance(value, str) or not value.isascii() or not _is_https_url(value, allow_query=False):
             raise ValueError
         p = urlsplit(value)
-        if p.scheme != 'https' or not p.hostname or p.username is not None or p.password is not None or p.port not in (None, 443) or p.query or p.fragment or any(part in ('.', '..') for part in p.path.split('/')) or '%' in p.path or '//' in p.path:
+        if any(part in ('.', '..') for part in p.path.split('/')) or '%' in p.path or '//' in p.path:
             raise ValueError
         return 'https://' + p.netloc.lower() + p.path.rstrip('/')
     except (TypeError, ValueError):
@@ -679,11 +869,8 @@ class HostedIdentityClient:
         import fcntl
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         fd = os.open(str(self.path) + '.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-            os.close(fd)
-            raise IdentityError('insecure_identity_state')
         try:
+            _assert_private_stat(os.fstat(fd), error=IdentityError('insecure_identity_state'))
             fcntl.flock(fd, fcntl.LOCK_EX)
             yield
         finally:
@@ -697,9 +884,7 @@ class HostedIdentityClient:
         try:
             fd = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW)
             with os.fdopen(fd) as file:
-                info = os.fstat(file.fileno())
-                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-                    raise IdentityError('insecure_identity_state')
+                _assert_private_stat(os.fstat(file.fileno()), error=IdentityError('insecure_identity_state'))
                 state = json.load(file)
             provider = _origin(state['provider'])
             if self.provider is not None and provider != self.provider:
@@ -736,12 +921,7 @@ class HostedIdentityClient:
             with self.http.stream('POST', url, json=body, headers={'Accept-Encoding': 'identity'}, follow_redirects=False) as response:
                 if response.status_code != 200:
                     raise IdentityError('provider_error_' + str(response.status_code))
-                _assert_identity_encoding(response, ValueError('compressed response'))
-                raw = bytearray()
-                for chunk in response.iter_bytes():
-                    raw.extend(chunk)
-                    if len(raw) > _MAX_RESPONSE_BYTES:
-                        raise ValueError('response too large')
+                raw = _read_identity_body_sync(response, _MAX_RESPONSE_BYTES, ValueError('compressed response'), ValueError('response too large'))
                 return _parse_json_object(raw)
         except IdentityError:
             raise
@@ -762,8 +942,7 @@ class HostedIdentityClient:
             if state.get('status') != 'active' or state.get('pending'):
                 raise IdentityError('identity_unavailable')
             key = _key(state['key'])
-            canonical = json.dumps(_p256_jwk(key), sort_keys=True, separators=(',', ':')).encode()
-            return Signer(key, _b64(hashlib.sha256(canonical).digest()))
+            return Signer(key, _jwk_thumbprint(_p256_jwk(key)))
 
     def enroll(self, *, invitation: str | None = None, ask: bool = False) -> IdentityStatus:
         return self._operate('enroll', invitation=invitation, ask=ask)

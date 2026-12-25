@@ -50,8 +50,8 @@ select = ["E4", "E7", "E9", "F", "I", "B", "UP", "C4", "PIE", "RET", "RUF021", "
 ignore = ["E501"]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/**" = ["E402", "E701", "E702", "E731"]
-"integrations/hermes/tests/**" = ["E402", "E701", "E702", "E731"]
+"tests/**" = ["E701", "E702", "E731"]
+"integrations/hermes/tests/**" = ["E701", "E702", "E731"]
 
 [tool.mypy]
 python_version = "3.10"

@@ -15,15 +15,11 @@ from urllib.parse import urlsplit
 import httpx
 
 from . import PoppyError, _assert_safe_url, _authorize_cross_host
-from .conversation import ProtocolError
+from ._core import ProtocolError
+from .oauth import Tokens, _token_binding, _valid_session_tokens, parse_scopes
 from .session import SignedOutSession
 
-__all__ = [
-    "BrowserJoin",
-    "BrowserJoinError",
-    "BrowserJoinPage",
-    "join_browser",
-]
+__all__ = ["BrowserJoin", "BrowserJoinError", "BrowserJoinPage", "join_browser"]
 
 
 class BrowserJoinPage(Protocol):
@@ -61,6 +57,95 @@ def _browser_url(page):
         return page.url
     except Exception:
         raise BrowserJoinError('Browser operation failed') from None
+
+
+async def _resolve_browser_endpoint(session: SignedOutSession) -> tuple[dict[str, Any], str]:
+    web = session.company.document.get('web')
+    if not isinstance(web, dict) or web.get('disabled') is True:
+        raise BrowserJoinError('Browser join is not available')
+    endpoint = web.get('browser_session_endpoint')
+    if not isinstance(endpoint, str):
+        raise BrowserJoinError('Browser join is not advertised')
+    try:
+        endpoint = str(httpx.URL(endpoint))
+        parts = urlsplit(endpoint)
+        if not parts.path:
+            endpoint += '/'
+            parts = urlsplit(endpoint)
+        if parts.query or parts.fragment:
+            raise ValueError
+        await _assert_safe_url(endpoint)
+        await _authorize_cross_host(endpoint, session.company_host, session.authorize_destination,
+            ValueError('Browser join endpoint is not authorized'), target_host=parts.hostname,
+            strip_trailing_dot=True)
+    except (ValueError, TypeError, httpx.InvalidURL):
+        raise BrowserJoinError('Browser join endpoint is not authorized') from None
+    return web, endpoint
+
+
+async def _authorize_signed_in_join(session: SignedOutSession, web: dict[str, Any], authorize_url: str,
+    tokens: Tokens, authorize_account: Callable[[str, frozenset[str]], bool], *,
+    allow_unscoped: bool) -> Callable[[], None]:
+    if session.selected_version == '0.4':
+        raise ValueError('Signed-in browser join requires Poppy 1.x')
+    if web.get('unscoped') is True and allow_unscoped is not True:
+        raise ValueError('Unscoped browser sign-in requires explicit allow_unscoped=True')
+    if (not _valid_session_tokens(tokens, issuer=session.company.identifier,
+                                  client_id=session.client_id, user_id=session.user_id)
+            or not isinstance(tokens.scopes, (set, frozenset))
+            or not isinstance(tokens.grant_scopes, (set, frozenset))):
+        raise ValueError('Credentials or browser sign-in scope do not match this session')
+    token_scopes = parse_scopes(tokens.scopes)
+    grant_scopes = parse_scopes(tokens.grant_scopes)
+    if 'poppy:browser-sign-in' not in token_scopes or not token_scopes <= grant_scopes:
+        raise ValueError('Credentials or browser sign-in scope do not match this session')
+
+    def _binding() -> tuple[Any, ...] | None:
+        if not isinstance(tokens.scopes, (set, frozenset)) or not isinstance(tokens.grant_scopes, (set, frozenset)):
+            return None
+        return _token_binding(tokens, session)
+
+    expected_binding = _binding()
+
+    def validate_binding() -> None:
+        if _binding() != expected_binding:
+            raise ProtocolError('Account binding changed', code='account_preflight_failed')
+
+    if tokens.resource is not None:
+        raise ValueError('Account token is for a different resource')
+    approved = await asyncio.to_thread(authorize_account, authorize_url, token_scopes)
+    if approved is not True:
+        raise BrowserJoinError('Signed-in browser join was not authorized')
+    validate_binding()
+    return validate_binding
+
+
+async def _discard_browser_context(browser: BrowserJoin, exc: BaseException) -> asyncio.CancelledError | None:
+    def note_disposal_failure() -> None:
+        if hasattr(exc, 'add_note'):
+            exc.add_note('Browser context disposal failed; do not use it')
+
+    cleanup = asyncio.create_task(browser.discard())
+    cancelled: asyncio.CancelledError | None = None
+    while True:
+        try:
+            await asyncio.shield(cleanup)
+            break
+        except asyncio.CancelledError as cancellation:
+            if cleanup.cancelled():
+                note_disposal_failure()
+                break
+            cancelled = cancellation
+            if cleanup.done():
+                try:
+                    cleanup.result()
+                except BaseException:
+                    note_disposal_failure()
+                break
+        except BaseException:
+            note_disposal_failure()
+            break
+    return cancelled
 
 
 async def join_browser(
@@ -102,125 +187,47 @@ async def join_browser(
         raise ValueError('Sessions with enable_operations=True only support task coverage and MCP Operations')
     if tokens is None and authorize_account is not None:
         raise ValueError('authorize_account requires tokens')
+    signed_in_tokens: Tokens | None = None
+    signed_in_auth: Callable[[str, frozenset[str]], bool] | None = None
     if tokens is not None:
-        from .oauth import Tokens, _scopes, _token_binding, _valid_session_tokens
         if not isinstance(tokens, Tokens) or not callable(authorize_account):
             raise ValueError('Signed-in browser join requires valid tokens and host authorization')
+        signed_in_tokens = tokens
+        signed_in_auth = authorize_account
     async with contextlib.AsyncExitStack() as stack:
-        if tokens is not None:
-            await stack.enter_async_context(tokens._refresh_lock)
+        if signed_in_tokens is not None:
+            await stack.enter_async_context(signed_in_tokens._refresh_lock)
         await stack.enter_async_context(session._lock)
         if session._coverage_sid != session.sid:
             raise ProtocolError('Task coverage must be checked for this session', code='coverage_required')
-        web = session.company.document.get('web')
-        if not isinstance(web, dict) or web.get('disabled') is True:
-            raise BrowserJoinError('Browser join is not available')
-        endpoint = web.get('browser_session_endpoint')
-        if not isinstance(endpoint, str):
-            raise BrowserJoinError('Browser join is not advertised')
-        try:
-            endpoint = str(httpx.URL(endpoint))
-            parts = urlsplit(endpoint)
-            if not parts.path:
-                endpoint += '/'
-                parts = urlsplit(endpoint)
-            if parts.query or parts.fragment:
-                raise ValueError
-            await _assert_safe_url(endpoint)
-            await _authorize_cross_host(
-                endpoint, session.company_host, session.authorize_destination,
-                ValueError('Browser join endpoint is not authorized'), target_host=parts.hostname,
-                strip_trailing_dot=True,
-            )
-        except (ValueError, TypeError, httpx.InvalidURL):
-            raise BrowserJoinError('Browser join endpoint is not authorized') from None
+        web, endpoint = await _resolve_browser_endpoint(session)
         authorize_url = endpoint.rstrip('/') + '/authorize'
-        validate_binding = None
-        if tokens is not None:
-            if session.selected_version == '0.4':
-                raise ValueError('Signed-in browser join requires Poppy 1.x')
-            if web.get('unscoped') is True and allow_unscoped is not True:
-                raise ValueError('Unscoped browser sign-in requires explicit allow_unscoped=True')
-            if (not _valid_session_tokens(tokens, issuer=session.company.identifier,
-                                          client_id=session.client_id, user_id=session.user_id)
-                    or not isinstance(tokens.scopes, (set, frozenset))
-                    or not isinstance(tokens.grant_scopes, (set, frozenset))):
-                raise ValueError('Credentials or browser sign-in scope do not match this session')
-            token_scopes = _scopes(tokens.scopes)
-            grant_scopes = _scopes(tokens.grant_scopes)
-            if 'poppy:browser-sign-in' not in token_scopes or not token_scopes <= grant_scopes:
-                raise ValueError('Credentials or browser sign-in scope do not match this session')
-            def _binding():
-                if not isinstance(tokens.scopes, (set, frozenset)) or not isinstance(tokens.grant_scopes, (set, frozenset)):
-                    return None
-                return _token_binding(tokens, session)
-            expected_binding = _binding()
-            def validate_binding():
-                if _binding() != expected_binding:
-                    raise ProtocolError('Account binding changed', code='account_preflight_failed')
-            if tokens.resource is not None:
-                raise ValueError('Account token is for a different resource')
-            if authorize_account is None:
-                raise ValueError('Signed-in browser join requires valid tokens and host authorization')
-            approved = await asyncio.to_thread(authorize_account, authorize_url, token_scopes)
-            if approved is not True:
-                raise BrowserJoinError('Signed-in browser join was not authorized')
-            validate_binding()
-        page = None
+        validate_binding: Callable[[], None] | None = None
+        if signed_in_tokens is not None and signed_in_auth is not None:
+            validate_binding = await _authorize_signed_in_join(
+                session, web, authorize_url, signed_in_tokens, signed_in_auth, allow_unscoped=allow_unscoped,)
         try:
-            # Browser.open_join must use a top-level navigation to this exact endpoint,
-            # never a URL, code or page chosen by the model or another browser.
             page = await _browser_call(browser.open_join, endpoint)
             if _browser_url(page) != endpoint:
                 raise BrowserJoinError('Browser join navigation changed')
             code = await _browser_call(page.read_code)
             if not isinstance(code, str) or not 1 <= len(code) <= 1024 or _browser_url(page) != endpoint:
                 raise BrowserJoinError('Invalid browser join page')
-            # The backend authorizes only this endpoint; no Session JWT or access token reaches the browser.
-            result = await session._request_locked('POST', authorize_url,
-                                                   lambda url: url == authorize_url,
-                                                   True, tokens=tokens, body={'code': code},
-                                                   validate_binding=validate_binding)
-            if tokens is not None and result.status_code in (401, 403) and (
+            result = await session._request_locked('POST', authorize_url, lambda url: url == authorize_url, True,
+                tokens=signed_in_tokens, body={'code': code}, validate_binding=validate_binding)
+            if signed_in_tokens is not None and result.status_code in (401, 403) and (
                     result.auth_error or result.required_scope or result.resource_metadata):
-                raise ProtocolError(
-                    'Browser join requires account authorization',
-                    status_code=result.status_code,
+                raise ProtocolError('Browser join requires account authorization', status_code=result.status_code,
                     code=result.auth_error or ('insufficient_scope' if result.status_code == 403 else 'invalid_token'),
-                    required_scope=result.required_scope,
-                    resource_metadata=result.resource_metadata,
-                )
+                    required_scope=result.required_scope, resource_metadata=result.resource_metadata)
             if result.status_code != 204:
                 raise BrowserJoinError('Browser join authorization was rejected')
             if _browser_url(page) != endpoint:
                 raise BrowserJoinError('Browser join navigation changed')
-            # The trusted adapter submits the original form in the original browser context.
             await _browser_call(page.submit)
             await _browser_call(page.aclose)
         except BaseException as exc:
-            cleanup = asyncio.create_task(browser.discard())
-            cancelled = None
-            while True:
-                try:
-                    await asyncio.shield(cleanup)
-                    break
-                except asyncio.CancelledError as cancellation:
-                    if cleanup.cancelled():
-                        if hasattr(exc, 'add_note'):
-                            exc.add_note('Browser context disposal failed; do not use it')
-                        break
-                    cancelled = cancellation
-                    if cleanup.done():
-                        try:
-                            cleanup.result()
-                        except BaseException:
-                            if hasattr(exc, 'add_note'):
-                                exc.add_note('Browser context disposal failed; do not use it')
-                        break
-                except BaseException:
-                    if hasattr(exc, 'add_note'):
-                        exc.add_note('Browser context disposal failed; do not use it')
-                    break
+            cancelled = await _discard_browser_context(browser, exc)
             if isinstance(exc, asyncio.CancelledError):
                 raise
             if cancelled is not None:
