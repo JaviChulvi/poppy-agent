@@ -1,8 +1,8 @@
 import asyncio
 from types import SimpleNamespace
 
-import pytest
 import httpx
+import pytest
 
 from poppy_agent.openapi import OpenAPIError, ReadOnlyAPI
 
@@ -60,9 +60,10 @@ def test_no_external_or_encoded_operation_and_inherited_auth():
 
 def test_operation_uses_real_session_and_exact_query(monkeypatch):
     from cryptography.hazmat.primitives.asymmetric import ec
+
+    import poppy_agent.session as session_module
     from poppy_agent.conversation import Signer
     from poppy_agent.session import SignedOutSession
-    import poppy_agent.session as session_module
 
     company = SimpleNamespace(protocol_version='1.0', organization={'domain': 'example.com'},
         source_url='https://example.com/.well-known/poppy.json', identifier='https://example.com',
@@ -155,7 +156,7 @@ def test_static_inspection_public_cross_host_and_signed_load_policy(monkeypatch)
     with pytest.raises(poppy_agent.DiscoveryError, match='authorized'):
         asyncio.run(ReadOnlyAPI.inspect(company, authorize_destination=lambda url: False))
     company.protocol_version = '0.3'
-    with pytest.raises(OpenAPIError, match='Poppy 0.4 or 1.x'):
+    with pytest.raises(OpenAPIError, match=r'Poppy 0\.4 or 1\.x'):
         asyncio.run(ReadOnlyAPI.inspect(company))
     assert len(calls) == 1
 
@@ -234,15 +235,17 @@ def test_protocol_managed_security_and_version_header(monkeypatch):
     with pytest.raises(OpenAPIError): asyncio.run(api.get('job', {'id': 'a'}))
 
 
-def test_legacy_openapi_signed_transport_and_isolation(monkeypatch):
+def test_legacy_openapi_signed_transport_and_isolation(monkeypatch, rsa_identity_key):
     import base64
     import json
+
     from cryptography.hazmat.primitives import hashes
-    from cryptography.hazmat.primitives.asymmetric import ec, rsa
+    from cryptography.hazmat.primitives.asymmetric import ec
     from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
-    from poppy_agent.conversation import Signer, ProtocolError
-    from poppy_agent.session import SignedOutSession
+
     import poppy_agent.session as module
+    from poppy_agent.conversation import ProtocolError, Signer
+    from poppy_agent.session import SignedOutSession
 
     company = SimpleNamespace(protocol_version='0.4', organization={'domain': 'example.com'},
         source_url='https://example.com/.well-known/poppy.json', identifier='https://example.com',
@@ -258,7 +261,7 @@ def test_legacy_openapi_signed_transport_and_isolation(monkeypatch):
     monkeypatch.setattr(module, '_rate_limited', lambda *args: 0)
     monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handle)))
     identity = ec.generate_private_key(ec.SECP256R1())
-    options = dict(client_id='https://agent.example/client', pairwise_user_id='user', signer=Signer(identity, 'identity-key'))
+    options = {'client_id': 'https://agent.example/client', 'pairwise_user_id': 'user', 'signer': Signer(identity, 'identity-key')}
     def decode(part): return base64.urlsafe_b64decode(part + '=' * (-len(part) % 4))
     def verify(jwt, key):
         head, payload, signature = jwt.split('.')
@@ -271,7 +274,7 @@ def test_legacy_openapi_signed_transport_and_isolation(monkeypatch):
         with pytest.raises(ValueError, match='opt-in'):
             async with SignedOutSession('example.com', **options): pass
         with pytest.raises(ValueError, match='P-256'):
-            async with SignedOutSession('example.com', **{**options, 'signer': Signer(rsa.generate_private_key(public_exponent=65537, key_size=2048), 'rsa')}, allow_legacy_openapi=True): pass
+            async with SignedOutSession('example.com', **{**options, 'signer': Signer(rsa_identity_key, 'rsa')}, allow_legacy_openapi=True): pass
         async with SignedOutSession('example.com', **options, allow_legacy_openapi=True) as session:
             api = ReadOnlyAPI(session, example(), 'https://example.com/openapi.json')
             with pytest.raises(ProtocolError, match='coverage'):
@@ -597,6 +600,7 @@ def test_ref_edge_cases_depth_escapes_siblings_duplicates_and_paths():
 
 def test_ref_expansion_is_bounded_in_operations_and_inspect(monkeypatch):
     import json
+
     import poppy_agent
     import poppy_agent.openapi as module
 

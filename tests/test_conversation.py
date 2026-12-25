@@ -7,14 +7,20 @@ import httpx
 import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
 
-from poppy_agent.conversation import ProtocolError, Signer, SignedOutConversation, UnsupportedConversation
-from poppy_agent.oauth import Tokens
 import poppy_agent.oauth as openapi_module
+from poppy_agent.conversation import (
+    ProtocolError,
+    SignedOutConversation,
+    Signer,
+    UnsupportedConversation,
+)
+from poppy_agent.oauth import Tokens
 
 
 def _verify_es256(token, public_key):
     """Verify JOSE's raw ECDSA signature with cryptography, independently of the signer."""
     import base64
+
     from cryptography.hazmat.primitives import hashes
     from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 
@@ -30,8 +36,9 @@ def _verify_es256(token, public_key):
 
 
 def _install_company(monkeypatch, handler, *, endpoint='https://example.com/conversations'):
-    import poppy_agent
     from types import SimpleNamespace
+
+    import poppy_agent
 
     async def discover(domain):
         return SimpleNamespace(identifier='https://example.com', protocol_version='1.0', document={
@@ -90,7 +97,7 @@ def test_signed_requests_have_independently_verifiable_delegation_and_session(mo
     requests = []
 
     async def handler(request):
-        header, claims, _ = request.headers['poppy-session'].split('.')
+        header, _claims, _ = request.headers['poppy-session'].split('.')
         unverified = json.loads(base64.urlsafe_b64decode(header + '=' * (-len(header) % 4)))
         delegation_header, delegation = _verify_es256(unverified['poppy_dlg'], key.public_key())
         assert delegation_header['kid'] == 'identity-key'
@@ -162,7 +169,7 @@ def test_unknown_send_can_only_retry_identical_request_and_does_not_rewind_curso
 
 @pytest.mark.parametrize('status,unknown', [(401, True), (408, True), (429, False), (500, True)])
 def test_send_http_errors_preserve_outcome_semantics(monkeypatch, status, unknown):
-    from poppy_agent.conversation import ProtocolError, OutcomeUnknown, RetryLater
+    from poppy_agent.conversation import OutcomeUnknown, ProtocolError, RetryLater
     key = ec.generate_private_key(ec.SECP256R1())
     async def handler(request):
         return httpx.Response(status, json={'error': 'unauthorized'})
@@ -232,9 +239,10 @@ def test_external_endpoint_requires_host_authorization(monkeypatch, allowed):
 
 
 def test_redirected_company_requires_authorization(monkeypatch):
+    from types import SimpleNamespace
+
     import poppy_agent
     from poppy_agent import DiscoveryError
-    from types import SimpleNamespace
     from poppy_agent.conversation import Signer
 
     async def discover(_domain):
@@ -425,7 +433,11 @@ def test_events_returned_by_uncertain_retry_are_not_delivered_twice(monkeypatch)
 def test_retry_after_delays_next_request(monkeypatch, retry_after, malformed):
     from datetime import datetime, timedelta, timezone
     from email.utils import format_datetime
+
+    import poppy_agent
     from poppy_agent.conversation import ProtocolError
+    clock = [1000.0]
+    monkeypatch.setattr(poppy_agent.time, 'monotonic', lambda: clock[0])
     key = ec.generate_private_key(ec.SECP256R1())
     requests = []
     if retry_after == 'http-date':
@@ -448,7 +460,7 @@ def test_retry_after_delays_next_request(monkeypatch, retry_after, malformed):
                 await conversation.read_events(wait=0)
             assert error.value.retry_after >= 1
             assert requests == ['POST', 'GET']
-            await asyncio.sleep(error.value.retry_after)
+            clock[0] += error.value.retry_after + 0.1
             page = await conversation.read_events(wait=0)
             assert page.cursor == 'second'
             assert requests == ['POST', 'GET', 'GET']
@@ -756,6 +768,7 @@ def test_session_recovery_unknown_close_preserves_id(monkeypatch):
 @pytest.mark.parametrize('operation', ['create', 'send', 'read', 'close'])
 def test_version_recovery_rediscover_and_retry_once(monkeypatch, operation):
     import base64
+
     import poppy_agent
     requests = []
     async def handler(request):
@@ -938,7 +951,11 @@ def test_direct_start_unknown_retries_only_identical_user_request(monkeypatch):
 @pytest.mark.parametrize('kind', ['send', 'direct', 'handoff', 'cancel'])
 @pytest.mark.parametrize('rejection', [False, True])
 def test_replay_rejection_resolves_only_definitive_mutation(monkeypatch, kind, rejection):
-    from poppy_agent.conversation import OutcomeUnknown, HandoffOutcomeUnknown, ProtocolError
+    from poppy_agent.conversation import (
+        HandoffOutcomeUnknown,
+        OutcomeUnknown,
+        ProtocolError,
+    )
     requests = []
     async def handler(request):
         requests.append((str(request.url), request.content))
@@ -979,7 +996,11 @@ def test_replay_rejection_resolves_only_definitive_mutation(monkeypatch, kind, r
 
 @pytest.mark.parametrize('kind', ['send', 'handoff'])
 def test_replay_invalid_session_does_not_resolve_prior_uncertainty(monkeypatch, kind):
-    from poppy_agent.conversation import OutcomeUnknown, HandoffOutcomeUnknown, ProtocolError
+    from poppy_agent.conversation import (
+        HandoffOutcomeUnknown,
+        OutcomeUnknown,
+        ProtocolError,
+    )
     calls = []
     async def handler(request):
         calls.append(request.content)
@@ -1007,6 +1028,7 @@ def test_replay_invalid_session_does_not_resolve_prior_uncertainty(monkeypatch, 
 
 def test_conversation_coverage_same_session_and_renewal(monkeypatch):
     import base64
+
     import poppy_agent
     import poppy_agent.session as sessions
     from poppy_agent.conversation import ProtocolError
@@ -1056,6 +1078,7 @@ def test_conversation_coverage_same_session_and_renewal(monkeypatch):
 
 def test_coverage_itself_recovers_after_session_ends(monkeypatch):
     import base64
+
     import poppy_agent
     import poppy_agent.session as sessions
     seen = []
@@ -1219,8 +1242,9 @@ def test_wrong_user_scope_and_account_are_rejected(monkeypatch):
 
 
 def test_signed_in_only_requires_explicit_opt_in_and_credentials(monkeypatch):
-    import poppy_agent
     from types import SimpleNamespace
+
+    import poppy_agent
     key = ec.generate_private_key(ec.SECP256R1())
     requests = []
     async def discover(_):
@@ -1307,6 +1331,7 @@ def test_account_challenge_surfaces_safe_scope_and_resource(monkeypatch):
 
 def test_revoking_all_held_refresh_tokens_then_detach_preserves_open_conversation(monkeypatch):
     from types import SimpleNamespace
+
     from poppy_agent.oauth import DeviceSignIn
     key = ec.generate_private_key(ec.SECP256R1())
     revoked = []
@@ -1367,6 +1392,7 @@ def test_credentials_fail_closed_for_wrong_identity_or_status(monkeypatch, chang
 
 def test_revocation_waits_for_inflight_account_request(monkeypatch):
     from types import SimpleNamespace
+
     from poppy_agent.oauth import DeviceSignIn
     key = ec.generate_private_key(ec.SECP256R1())
     entered, release = asyncio.Event(), asyncio.Event()
@@ -1624,7 +1650,7 @@ def test_retry_message_uses_snapshot_and_refuses_identity_changes(monkeypatch, c
             if changed == 'path': c.conversation_id = 'different'
             if changed:
                 assert c.retryable_message() is None
-                with pytest.raises(ProtocolError, match='identity or endpoint|conversation path'): await c.retry_message()
+                with pytest.raises(ProtocolError, match=r'identity or endpoint|conversation path'): await c.retry_message()
                 assert c.uncertain_message_id == 'fixed'
             else:
                 await c.retry_message()
@@ -1813,7 +1839,6 @@ def test_resume_account_binding_resource_and_signed_read_without_replay(monkeypa
         return httpx.Response(200, json=_page(cursor='done'))
     async def resource(endpoint, host, issuer):
         assert (endpoint, host, issuer) == ('https://example.com/conversations', 'example.com', 'https://example.com')
-        return None
     _install_company(monkeypatch, handler)
     monkeypatch.setattr(openapi_module, '_resource_for_server', resource)
     key = ec.generate_private_key(ec.SECP256R1())
@@ -2218,6 +2243,7 @@ def test_send_data_context_and_context_only_with_retry(monkeypatch):
 
 def test_structured_data_cannot_bypass_task_approval(monkeypatch):
     from types import SimpleNamespace
+
     import poppy_agent
     import poppy_agent.session as sessions
 
@@ -2310,6 +2336,7 @@ def test_structured_conversation_error_fields(monkeypatch, status, payload, attr
 
 def test_protocol_index_selects_between_multiple_poppy_entries(monkeypatch):
     from types import SimpleNamespace
+
     import poppy_agent
     endpoints = []
 
@@ -2356,6 +2383,7 @@ def test_protocol_index_selects_between_multiple_poppy_entries(monkeypatch):
 @pytest.mark.parametrize('mode', ['reordered', 'removed', 'tasks_removed'])
 def test_protocol_index_preserves_endpoint_identity_on_version_recovery(monkeypatch, mode):
     from types import SimpleNamespace
+
     import poppy_agent
     import poppy_agent.session as sessions
 
@@ -2422,6 +2450,7 @@ def test_protocol_index_preserves_endpoint_identity_on_version_recovery(monkeypa
 
 def test_conversation_continue_without_task_coverage(monkeypatch):
     from types import SimpleNamespace
+
     import poppy_agent
     import poppy_agent.session as sessions
 
@@ -2487,6 +2516,7 @@ def test_conversation_continue_without_task_coverage(monkeypatch):
 
 def test_links_and_disclosures_extensions_negotiation_and_sanitization(monkeypatch):
     from types import SimpleNamespace
+
     import poppy_agent
     seen_ext = []
 
@@ -2549,7 +2579,6 @@ def test_links_and_disclosures_extensions_negotiation_and_sanitization(monkeypat
 
 
 def test_conversation_operator_signer_covers_session_and_auth(monkeypatch):
-    import poppy_agent
     import poppy_agent.oauth as oauth
     from poppy_agent.oauth import Tokens
 

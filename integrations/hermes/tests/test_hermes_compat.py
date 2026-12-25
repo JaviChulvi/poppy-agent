@@ -12,14 +12,14 @@ from contextvars import ContextVar
 from pathlib import Path
 from types import SimpleNamespace
 
-import pytest
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import ec
-
 import poppy_hermes
 import poppy_hermes.api as api_module
 import poppy_hermes.host as host_module
 import poppy_hermes.mcp as mcp_module
+import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+
 from poppy_agent.oauth import DirectSignIn, OAuthError
 
 
@@ -494,7 +494,7 @@ def test_private_key_path_hardening(tmp_path):
     huge_key = good_dir / 'huge.pem'
     huge_key.write_bytes(b'x' * (host_module._MAX_PRIVATE_KEY_BYTES + 1))
     huge_key.chmod(0o600)
-    with pytest.raises(ValueError, match='not private|too large'):
+    with pytest.raises(ValueError, match=r'not private|too large'):
         host_module._read_private_key_bytes(str(huge_key))
 
 

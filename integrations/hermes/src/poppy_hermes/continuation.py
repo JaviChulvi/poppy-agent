@@ -1,14 +1,31 @@
 """Identity-bound, private continuation receipts for the operator console."""
+from __future__ import annotations
+
 import contextlib
 import fcntl
 import hashlib
 import json
-import os
 import re
 import secrets
 import sqlite3
-import stat
 import time
+from collections.abc import Iterator
+from typing import Any
+
+from .host import _ensure_private_file, _private_lock_fd
+
+__all__ = [
+    "DirectConsoleError",
+    "cancel_expired_direct",
+    "claim",
+    "claim_direct",
+    "confirm_direct_closed",
+    "direct_terminal_lock",
+    "get_direct",
+    "retire_direct",
+    "save",
+    "save_direct",
+]
 
 _TTL = 24 * 60 * 60
 _UNOBSERVED_EXPIRY = 253402300799.0
@@ -30,17 +47,11 @@ def _binding(domain):
 
 
 @contextlib.contextmanager
-def _database(domain):
+def _database(domain: str) -> Iterator[sqlite3.Connection]:
     from .auth import _state
     root, _ = _state(domain)
     path = root / 'continuations.sqlite3'
-    fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-            raise ValueError('Invalid continuation database')
-    finally:
-        os.close(fd)
+    _ensure_private_file(path, error_message='Invalid continuation database')
     db = sqlite3.connect(path, timeout=10)
     try:
         db.execute('CREATE TABLE IF NOT EXISTS receipts (ref TEXT PRIMARY KEY, binding TEXT NOT NULL, expires REAL NOT NULL, data TEXT NOT NULL)')
@@ -109,7 +120,7 @@ def _insert(domain, value):
     return reference
 
 
-def save(domain, checkpoint, authorization):
+def save(domain: str, checkpoint: dict[str, Any], authorization: dict[str, Any]) -> str:
     return _insert(domain, {'checkpoint': checkpoint, 'authorization': authorization})
 
 
@@ -125,7 +136,7 @@ def _signed_out_checkpoint(domain, checkpoint, *, allow_read_only=False):
             and (checkpoint.get('cursor') is None or isinstance(checkpoint['cursor'], str)))
 
 
-def save_direct(domain, parent_checkpoint, invitation):
+def save_direct(domain: str, parent_checkpoint: dict[str, Any], invitation: dict[str, Any] | None) -> str:
     if not _signed_out_checkpoint(domain, parent_checkpoint):
         raise ValueError('A signed-out parent checkpoint is required')
     if invitation is not None and (not isinstance(invitation, dict) or set(invitation) != {'id', 'reason'}
@@ -171,7 +182,7 @@ class _Claim:
 
 
 @contextlib.contextmanager
-def claim(domain, ref):
+def claim(domain: str, ref: str) -> Iterator[_Claim]:
     """Caller must hold the operator console's OAuth lock until leaving the context."""
     binding = _binding(domain)
     if not isinstance(ref, str) or not _REF.fullmatch(ref):
@@ -219,7 +230,7 @@ def _direct_row(domain, ref, *, expired=False):
     return binding, row[0], row[1], data
 
 
-def get_direct(domain, ref):
+def get_direct(domain: str, ref: str) -> dict[str, Any]:
     return _direct_row(domain, ref)[3]
 
 
@@ -247,10 +258,10 @@ class _DirectClaim:
         parent = data['parent_checkpoint']
         if (not isinstance(data.get('parent_observed', False), bool)
                 or (old.get('parent_observed') is True and data.get('parent_observed') is not True)
-                or checkpoint is not None and (not _signed_out_checkpoint(self.domain, checkpoint, allow_read_only=status in ('closing', 'draining'))
+                or (checkpoint is not None and (not _signed_out_checkpoint(self.domain, checkpoint, allow_read_only=status in ('closing', 'draining'))
                     or checkpoint.get('conversation_id') != child
-                    or any(checkpoint.get(k) != parent.get(k) for k in ('issuer', 'endpoint', 'user_id', 'client_id', 'domain')))
-                or old.get('child_id') is not None and child != old['child_id']
+                    or any(checkpoint.get(k) != parent.get(k) for k in ('issuer', 'endpoint', 'user_id', 'client_id', 'domain'))))
+                or (old.get('child_id') is not None and child != old['child_id'])
                 or notification not in {'none': {'none', 'sending'}, 'sending': {'sending', 'sent'}, 'sent': {'sent'}}[old['parent_notification']]
                 or (intent is not None and (not isinstance(intent, dict) or set(intent) != {'operation', 'id'}
                     or intent.get('operation') not in ('open', 'send', 'close', 'decline')
@@ -276,12 +287,12 @@ class _DirectClaim:
 
 
 @contextlib.contextmanager
-def claim_direct(domain, ref):
+def claim_direct(domain: str, ref: str) -> Iterator[_DirectClaim]:
     binding, raw, _, data = _direct_row(domain, ref)
     yield _DirectClaim(domain, ref, binding, raw, data)
 
 
-def confirm_direct_closed(domain, ref, child_id):
+def confirm_direct_closed(domain: str, ref: str, child_id: str) -> dict[str, Any]:
     with claim_direct(domain, ref) as receipt:
         data = receipt.data
         if (not isinstance(child_id, str) or not child_id or data.get('child_id') != child_id
@@ -291,7 +302,7 @@ def confirm_direct_closed(domain, ref, child_id):
         return receipt.data
 
 
-def cancel_expired_direct(domain, ref):
+def cancel_expired_direct(domain: str, ref: str) -> dict[str, Any]:
     binding, raw, expires, data = _direct_row(domain, ref, expired=True)
     if (expires > time.time() or data.get('status') != 'pending' or data.get('intent') is not None
             or data.get('child_id') is not None or data.get('child_checkpoint') is not None
@@ -307,7 +318,7 @@ def cancel_expired_direct(domain, ref):
     return json.loads(updated)
 
 
-def retire_direct(domain, ref, parent_checkpoint):
+def retire_direct(domain: str, ref: str, parent_checkpoint: dict[str, Any]) -> None:
     for _ in range(4):
         binding, raw, _, data = _direct_row(domain, ref)
         status = data.get('status')
@@ -330,21 +341,15 @@ def retire_direct(domain, ref, parent_checkpoint):
 
 
 @contextlib.contextmanager
-def direct_terminal_lock(domain, ref):
+def direct_terminal_lock(domain: str, ref: str) -> Iterator[None]:
     """Hold a nonblocking per-reference terminal lock; gateway reads use CAS."""
     _direct_row(domain, ref)
     from .auth import _state
     root, _ = _state(domain)
-    fd = os.open(root / '.direct-terminal.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-            raise ValueError('Invalid direct terminal lock')
+    with _private_lock_fd(root / '.direct-terminal.lock', error_message='Invalid direct terminal lock') as fd:
         offset = int.from_bytes(hashlib.sha256(ref.encode()).digest()[:7], 'big')
         try:
             fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, offset)
         except BlockingIOError as exc:
             raise DirectConsoleError('This conversation is already open in another terminal') from exc
         yield
-    finally:
-        os.close(fd)

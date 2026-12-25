@@ -4,7 +4,6 @@ import io
 from types import SimpleNamespace
 
 import pytest
-
 from poppy_hermes import direct
 
 
@@ -87,6 +86,7 @@ def test_oversized_response_never_acknowledged():
 @pytest.mark.parametrize('retry,rejected', [(False, False), (True, False), (False, True), (True, True)])
 def test_invitation_opens_company_first_and_persists_before_send(monkeypatch, retry, rejected, working):
     import contextlib
+
     from poppy_hermes import continuation
 
     class TTY(io.StringIO):

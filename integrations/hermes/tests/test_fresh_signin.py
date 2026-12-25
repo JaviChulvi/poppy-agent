@@ -5,14 +5,16 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
-from poppy_agent.oauth import Tokens
 from poppy_hermes import auth
+
+from poppy_agent.oauth import Tokens
 
 
 @pytest.fixture
 def fresh_setup(monkeypatch, tmp_path):
-    import poppy_agent.conversation as sdk
     import poppy_hermes.continuation as receipts
+
+    import poppy_agent.conversation as sdk
     monkeypatch.setenv('POPPY_STATE_DIR', str(tmp_path))
     monkeypatch.setenv('POPPY_USER_ID', 'user')
     monkeypatch.setenv('POPPY_CLIENT_ID', 'client')

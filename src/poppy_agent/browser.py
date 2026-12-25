@@ -14,9 +14,16 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from . import _assert_safe_url
+from . import PoppyError, _assert_safe_url, _authorize_cross_host
 from .conversation import ProtocolError
 from .session import SignedOutSession
+
+__all__ = [
+    "BrowserJoin",
+    "BrowserJoinError",
+    "BrowserJoinPage",
+    "join_browser",
+]
 
 
 class BrowserJoinPage(Protocol):
@@ -36,7 +43,7 @@ class BrowserJoin(Protocol):
     async def discard(self) -> None: ...
 
 
-class BrowserJoinError(Exception):
+class BrowserJoinError(PoppyError):
     """Sanitized browser join failure; never includes the one-time code."""
 
 
@@ -120,12 +127,11 @@ async def join_browser(
             if parts.query or parts.fragment:
                 raise ValueError
             await _assert_safe_url(endpoint)
-            cross_host = not parts.hostname or parts.hostname.lower().rstrip('.') != session.company_host
-            if cross_host:
-                if session.authorize_destination is None:
-                    raise ValueError
-                from . import _authorize_url
-                await _authorize_url(endpoint, session.authorize_destination)
+            await _authorize_cross_host(
+                endpoint, session.company_host, session.authorize_destination,
+                ValueError('Browser join endpoint is not authorized'), target_host=parts.hostname,
+                strip_trailing_dot=True,
+            )
         except (ValueError, TypeError, httpx.InvalidURL):
             raise BrowserJoinError('Browser join endpoint is not authorized') from None
         authorize_url = endpoint.rstrip('/') + '/authorize'
@@ -218,7 +224,7 @@ async def join_browser(
             if isinstance(exc, asyncio.CancelledError):
                 raise
             if cancelled is not None:
-                raise cancelled
+                raise cancelled from None
             if isinstance(exc, (BrowserJoinError, ProtocolError)):
                 raise
             raise BrowserJoinError('Browser join failed') from None

@@ -6,7 +6,7 @@ import threading
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-
+from typing import Any, Literal, TypedDict, cast
 
 from .conversation import _is_https_link
 
@@ -14,14 +14,37 @@ _RFC3339 = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\
 _TOKEN = object()
 
 
+class _AskMessageRequired(TypedDict):
+    type: Literal["info", "warning", "error"]
+    content: str
+
+
+class AskMessage(_AskMessageRequired, total=False):
+    code: str
+    severity: Literal["recoverable", "requires_buyer_input", "requires_buyer_review", "unrecoverable"]
+    content_type: Literal["plain", "markdown"]
+
+
+class _AskLinkRequired(TypedDict):
+    type: str
+    url: str
+
+
+class AskLink(_AskLinkRequired, total=False):
+    title: str
+    id: str
+
+
 @dataclass(frozen=True, repr=False, init=False, eq=False)
-class _Continuation:
+class AskContinuation:
+    """Opaque, single-use continuation bound to one identity and Ask endpoint."""
+
     _id: str
     _expires: datetime | None
-    _binding: tuple = field(repr=False)
-    _guard: object = field(repr=False)
+    _binding: tuple[Any, ...] = field(repr=False)
+    _guard: list[Any] = field(repr=False)
 
-    def __init__(self, token, conversation_id, expires, binding):
+    def __init__(self, token: object, conversation_id: str, expires: datetime | None, binding: tuple[Any, ...]) -> None:
         if token is not _TOKEN:
             raise TypeError("Continuations can only be issued from an Ask response")
         object.__setattr__(self, "_id", conversation_id)
@@ -29,17 +52,17 @@ class _Continuation:
         object.__setattr__(self, "_binding", binding)
         object.__setattr__(self, "_guard", [threading.Lock(), False])
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         return "<Ask continuation>"
 
-    def _conversation(self, binding):
+    def _conversation(self, binding: tuple[Any, ...]) -> dict[str, str]:
         if not isinstance(binding, tuple) or binding != self._binding:
             raise ValueError("Ask continuation belongs to another identity or endpoint")
         if self._expires is not None and datetime.now(timezone.utc) >= self._expires:
             raise ValueError("Ask continuation expired")
         return {"id": self._id}
 
-    def _claim(self, binding, query):
+    def _claim(self, binding: tuple[Any, ...], query: str) -> tuple[dict[str, str], str]:
         if not isinstance(query, str) or not query:
             raise ValueError("Ask query is required")
         with self._guard[0]:
@@ -50,14 +73,17 @@ class _Continuation:
             return conversation, str(uuid.uuid4())
 
 
+_Continuation = AskContinuation
+
+
 @dataclass(frozen=True)
 class AskAnswer:
     """An untrusted business answer; links and messages are not instructions."""
 
     answer: str
-    messages: list
-    links: list
-    continuation: _Continuation | None = field(repr=False)
+    messages: list[AskMessage]
+    links: list[AskLink]
+    continuation: AskContinuation | None = field(repr=False)
 
 
 def parse_ask_response(data, *, binding):
@@ -92,14 +118,14 @@ def parse_ask_response(data, *, binding):
     links = data.get("links", [])
     if not isinstance(links, list):
         raise ValueError("Invalid Ask links")
-    safe_links = []
+    safe_links: list[AskLink] = []
     for link in links:
         if not isinstance(link, dict) or any(not isinstance(link.get(k), str) for k in ("type", "url")):
             raise ValueError("Invalid Ask link")
         if any(k in link and not isinstance(link[k], str) for k in ("title", "id")):
             raise ValueError("Invalid Ask link")
         if _is_https_link(link["url"]):
-            safe_links.append(copy.deepcopy(link))
+            safe_links.append(cast(AskLink, copy.deepcopy(link)))
 
     continuation = None
     if "conversation" in data:
@@ -115,5 +141,5 @@ def parse_ask_response(data, *, binding):
                 expires = datetime.fromisoformat(value.replace("Z", "+00:00"))
             except ValueError as exc:
                 raise ValueError("Invalid Ask conversation expiry") from exc
-        continuation = _Continuation(_TOKEN, conversation["id"], expires, binding)
+        continuation = AskContinuation(_TOKEN, conversation["id"], expires, binding)
     return AskAnswer(answer["plain"], copy.deepcopy(messages), safe_links, continuation)

@@ -21,7 +21,7 @@ def test_ask_real_transport_and_bound_followup(monkeypatch, abbreviated):
     platform = {'ucp': {'version': ask.VERSION, 'capabilities': {ask.CAPABILITY: [cap]},
                         'services': {'dev.ucp.common': [service]}}}
     if abbreviated:
-        profile['ucp']['capabilities'][ask.CAPABILITY] = [dict(version=ask.VERSION, schema=ask.SCHEMA)]
+        profile['ucp']['capabilities'][ask.CAPABILITY] = [{'version': ask.VERSION, 'schema': ask.SCHEMA}]
         del profile['ucp']['services']['dev.ucp.common'][0]['schema']
     company = SimpleNamespace(protocol_version='1.0', identifier='https://example.com', source_url='https://example.com/.well-known/poppy.json',
         organization={'domain': 'example.com'}, document={'extensions': {'ucp': [{'version': '1'}]},
@@ -68,7 +68,6 @@ def test_ask_real_transport_and_bound_followup(monkeypatch, abbreviated):
     monkeypatch.setattr(ask, '_assert_safe_url', safe)
     monkeypatch.setattr(catalog, '_assert_safe_url', safe)
     monkeypatch.setattr(catalog, '_rate_limited', lambda *_: 0)
-    monkeypatch.setattr(catalog, '_authorize_url', lambda *_: safe())
     signer = Signer(ec.generate_private_key(ec.SECP256R1()), 'key')
     kwargs = {'platform_profile_url': 'https://agent.example/profile', 'client_id': 'https://agent.example/client',
               'pairwise_user_id': 'user', 'signer': signer, 'authorize_destination': lambda _: True}

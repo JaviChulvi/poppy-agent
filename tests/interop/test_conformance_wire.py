@@ -9,12 +9,11 @@ from urllib.parse import parse_qsl, urlsplit
 
 import httpx
 import pytest
-from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519
 
 import poppy_agent
 import poppy_agent.ask as ask_module
 import poppy_agent.catalog as catalog_module
-import poppy_agent.mcp as mcp_module
 import poppy_agent.oauth as oauth_module
 import poppy_agent.openapi as openapi_module
 import poppy_agent.session as session_module
@@ -22,18 +21,24 @@ from poppy_agent import DiscoveryError, discover_async
 from poppy_agent._ask_result import parse_ask_response
 from poppy_agent._page_content import extract_page_content
 from poppy_agent.browser import join_browser
-from poppy_agent.conversation import OutcomeUnknown, ProtocolError, RetryLater, SignedOutConversation, Signer
+from poppy_agent.conversation import (
+    OutcomeUnknown,
+    ProtocolError,
+    SignedOutConversation,
+    Signer,
+)
 from poppy_agent.mcp import MCPClient
-from poppy_agent.oauth import DeviceSignIn, DirectSignIn, OAuthError, Tokens, company_scopes
+from poppy_agent.oauth import (
+    DeviceSignIn,
+    DirectSignIn,
+    OAuthError,
+    Tokens,
+    company_scopes,
+)
 from poppy_agent.openapi import OpenAPIError, ReadOnlyAPI
 from poppy_agent.session import SignedOutSession
 
 from ._conformance_company import ConformanceTLSServer, make_ed25519_operator_signer
-
-
-@pytest.fixture(scope="module")
-def rsa_identity_key():
-    return rsa.generate_private_key(public_exponent=65537, key_size=2048)
 
 
 class _BrowserPage:

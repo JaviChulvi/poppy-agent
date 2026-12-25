@@ -1,24 +1,64 @@
 """Bounded signed-out GET calls described by a company's advertised OpenAPI document."""
 from __future__ import annotations
 
-from collections.abc import Callable
 import datetime
 import json
 import math
 import re
 import struct
+from collections.abc import Callable
 from fractions import Fraction
-from typing import TYPE_CHECKING, Any
-import httpx
-import jsonschema
+from typing import TYPE_CHECKING, Any, TypedDict, cast
 from urllib.parse import quote, urljoin, urlsplit
 
-from . import _authorize_url, _fetch, _safe_client
-from .oauth import Tokens, OAuthError, _resource_for_server
+import httpx
+import jsonschema
+
+from . import PoppyError, _authorize_cross_host, _authorize_url, _fetch, _safe_client
+from .oauth import _SCOPE_LIST, OAuthError, Tokens, _resource_for_server
 
 if TYPE_CHECKING:
     from . import DiscoveryResult
     from .session import SessionResponse, SignedOutSession
+
+__all__ = [
+    "OpenAPIAccountOperationSummary",
+    "OpenAPIError",
+    "OpenAPIInspectionResult",
+    "OpenAPIOperationSummary",
+    "ReadOnlyAPI",
+]
+
+
+class _OpenAPIOperationSummaryRequired(TypedDict):
+    operation_id: str
+    summary: str
+    description: str
+    parameters: list[dict[str, Any]]
+    challenge_account_read_supported: bool
+
+
+class OpenAPIOperationSummary(_OpenAPIOperationSummaryRequired, total=False):
+    other_auth_options_present: bool
+
+
+class _OpenAPIAccountOperationSummaryRequired(TypedDict):
+    operation_id: str
+    summary: str
+    description: str
+    parameters: list[dict[str, Any]]
+    scope_options: list[list[str]]
+    account_read_supported: bool
+
+
+class OpenAPIAccountOperationSummary(_OpenAPIAccountOperationSummaryRequired, total=False):
+    other_auth_options_present: bool
+
+
+class OpenAPIInspectionResult(TypedDict):
+    anonymous_operations: list[OpenAPIOperationSummary]
+    account_operations: list[OpenAPIAccountOperationSummary]
+    truncated: bool
 
 _PRIMITIVE_TYPES = ("string", "integer", "number", "boolean")
 _MAX_PARAM_BYTES = 4096
@@ -42,7 +82,7 @@ _SUPPORTED_FORMATS = {
 }
 
 
-class OpenAPIError(ValueError):
+class OpenAPIError(PoppyError, ValueError):
     """The advertised operation is unavailable or outside the supported subset."""
 
 
@@ -65,7 +105,7 @@ def _security_options(document, security):
     for option in security:
         if not isinstance(option, dict):
             continue
-        oauth = []
+        oauth: list[list[str]] = []
         for name, scopes in option.items():
             scheme = schemes.get(name)
             if not isinstance(name, str) or not isinstance(scopes, list) or not all(isinstance(scope, str) for scope in scopes) or not isinstance(scheme, dict):
@@ -192,7 +232,14 @@ def _check_format(kind, fmt, value):
         if match is None:
             return False
         try:
-            datetime.datetime(*(int(match.group(i)) for i in range(1, 7)))
+            datetime.datetime(
+                int(match.group(1)),
+                int(match.group(2)),
+                int(match.group(3)),
+                int(match.group(4)),
+                int(match.group(5)),
+                int(match.group(6)),
+            )
         except ValueError:
             return False
         if match.group(7) is not None and (int(match.group(8)) > 23 or int(match.group(9)) > 59):
@@ -326,7 +373,7 @@ def _parameters_with_size(document, path, operation, version="1.0"):
                     raise OpenAPIError("Parameters too large")
                 non_header_count += 1
             merged[key] = _validate_parameter(document, item, is_30=is_30, allowed=allowed)
-    params = []
+    params: list[dict[str, Any]] = []
     op_bytes = 0
     for entry in merged.values():
         if entry[0] == "ignored-header":
@@ -392,11 +439,13 @@ class ReadOnlyAPI:
         authorize_destination: Callable[[str], bool] | None = None,
     ) -> ReadOnlyAPI:
         url = cls._description_url(session.company, api_index)
-        host = urlsplit(session.company.source_url).hostname
-        if urlsplit(url).hostname != host:
-            if authorize_destination is None:
-                raise OpenAPIError("Description destination requires operator authorization")
-            await _authorize_url(url, authorize_destination)
+        host = urlsplit(session.company.source_url).hostname or ""
+        await _authorize_cross_host(
+            url,
+            host,
+            authorize_destination,
+            OpenAPIError("Description destination requires operator authorization"),
+        )
         async with _safe_client() as client:
             document, _ = await _fetch(client, url, None)
         return cls(session, document, url)
@@ -409,7 +458,7 @@ class ReadOnlyAPI:
         api_index: int = 0,
         operation_id: str | None = None,
         authorize_destination: Callable[[str], bool] | None = None,
-    ) -> dict[str, Any]:
+    ) -> OpenAPIInspectionResult:
         """Inspect a public advertised description, without a Session or operation request."""
         if not isinstance(company.protocol_version, str) or not (company.protocol_version == "0.4" or re.fullmatch(r"1\.(0|[1-9][0-9]*)", company.protocol_version)):
             raise OpenAPIError("OpenAPI inspection requires Poppy 0.4 or 1.x")
@@ -437,10 +486,10 @@ class ReadOnlyAPI:
                 if count > 100 or len(json.dumps(result, ensure_ascii=True)) > 24000:
                     result[key].pop()
                     result["truncated"] = True
-                    return result
+                    return cast(OpenAPIInspectionResult, result)
         if truncated[0]:
             result["truncated"] = True
-        return result
+        return cast(OpenAPIInspectionResult, result)
 
     def _operations(self):
         operations = {}
@@ -506,12 +555,12 @@ class ReadOnlyAPI:
             except OpenAPIError:
                 continue
 
-    def operations(self) -> list[dict[str, Any]]:
-        return list(self._iter_operations(account=False))
+    def operations(self) -> list[OpenAPIOperationSummary]:
+        return cast(list[OpenAPIOperationSummary], list(self._iter_operations(account=False)))
 
-    def account_operations(self) -> list[dict[str, Any]]:
+    def account_operations(self) -> list[OpenAPIAccountOperationSummary]:
         """List interpretable OAuth GETs, their scope alternatives and runtime support."""
-        return list(self._iter_operations(account=True))
+        return cast(list[OpenAPIAccountOperationSummary], list(self._iter_operations(account=True)))
 
     async def get(
         self,
@@ -566,13 +615,18 @@ class ReadOnlyAPI:
             raise OpenAPIError('Unknown GET operation')
         _, entry, spec = operation
         server = self._server(entry, spec)
-        if urlsplit(server).hostname != urlsplit(self.session.company.source_url).hostname:
-            if authorize_destination is None:
-                raise OpenAPIError('API destination requires operator authorization')
-            await _authorize_url(server, authorize_destination)
+        expected_host = urlsplit(self.session.company.source_url).hostname or ""
+        await _authorize_cross_host(
+            server,
+            expected_host,
+            authorize_destination,
+            OpenAPIError('API destination requires operator authorization'),
+        )
         return await self._resource_for_server(server)
 
     async def _resource_for_server(self, server):
+        if self.session is None:
+            raise OpenAPIError('OpenAPI session is required')
         try:
             return await _resource_for_server(server, self.session.company_host, self.session.company.identifier)
         except OAuthError as exc:
@@ -657,10 +711,13 @@ class ReadOnlyAPI:
         if "{" in path or "}" in path or any(part in (".", "..") for part in path.split("/")) or "\\" in path or "//" in path:
             raise OpenAPIError("Invalid operation path")
         url = server.rstrip("/") + path
-        if urlsplit(url).hostname != urlsplit(self.session.company.source_url).hostname:
-            if authorize_destination is None:
-                raise OpenAPIError("API destination requires operator authorization")
-            await _authorize_url(url, authorize_destination)
+        expected_host = urlsplit(self.session.company.source_url).hostname or ""
+        await _authorize_cross_host(
+            url,
+            expected_host,
+            authorize_destination,
+            OpenAPIError("API destination requires operator authorization"),
+        )
         target = str(httpx.URL(url).copy_merge_params(query))
         if tokens is not None:
             if challenge:
@@ -678,8 +735,7 @@ class ReadOnlyAPI:
                     if len(matching) == 1:
                         _, cparams, dups = matching[0]
                         raw_scope = cparams.get('scope') if 'scope' not in dups else None
-                        if (isinstance(raw_scope, str)
-                                and re.fullmatch(r'[\x21\x23-\x5b\x5d-\x7e]+(?: [\x21\x23-\x5b\x5d-\x7e]+)*', raw_scope)):
+                        if isinstance(raw_scope, str) and _SCOPE_LIST.fullmatch(raw_scope):
                             scopes = raw_scope.split(' ')
                 if not scopes or len(scopes) != len(set(scopes)) or set(scopes) != tokens.scopes:
                     raise OpenAPIError('Bearer challenge or token scope is unsupported')

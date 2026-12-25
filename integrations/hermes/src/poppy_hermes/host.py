@@ -1,8 +1,9 @@
 """Single-user Hermes host for signed-out Poppy conversations."""
+from __future__ import annotations
+
 import asyncio
-from contextvars import ContextVar
+import contextlib
 import copy
-from dataclasses import dataclass
 import hashlib
 import importlib.util
 import json
@@ -13,17 +14,50 @@ import shlex
 import sqlite3
 import stat
 import sys
+import tempfile
 import threading
 import time
+from collections.abc import Iterator
+from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat, load_pem_private_key
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
+from cryptography.hazmat.primitives.serialization import (
+    Encoding,
+    PublicFormat,
+    load_pem_private_key,
+)
 
 from poppy_agent import DiscoveryError
 from poppy_agent.catalog import search_catalog
-from poppy_agent.conversation import CloseOutcomeUnknown, HandoffOutcomeUnknown, OutcomeUnknown, ProtocolError, RetryLater, Signer, SignedOutConversation, UnsupportedConversation
+from poppy_agent.conversation import (
+    CloseOutcomeUnknown,
+    HandoffOutcomeUnknown,
+    OutcomeUnknown,
+    ProtocolError,
+    RetryLater,
+    SignedOutConversation,
+    Signer,
+    UnsupportedConversation,
+)
+from poppy_agent.oauth import is_valid_scope
+
+__all__ = [
+    "Host",
+    "HostClosedError",
+    "ask",
+    "catalog",
+    "close_host",
+    "converse",
+    "identity_configured",
+    "identity_error",
+    "local_operation_review",
+    "local_review",
+    "operation_review_json",
+]
 
 
 class HostClosedError(RuntimeError):
@@ -224,7 +258,7 @@ def _identity_ids():
     return user, client
 
 
-def identity_configured():
+def identity_configured() -> bool:
     if _get_config("POPPY_SINGLE_USER") != "1":
         return False
     if _is_multiplexed() and not _get_config("POPPY_STATE_DIR"):
@@ -248,7 +282,7 @@ def _ask_profile():
     return None
 
 
-def identity_error(*, catalog=False):
+def identity_error(*, catalog: bool = False) -> dict[str, Any]:
     missing = [] if identity_configured() else [name for name in _IDENTITY_VARIABLES if not _get_config(name)]
     if _get_config("POPPY_SINGLE_USER") != "1":
         missing.insert(0, "POPPY_SINGLE_USER=1")
@@ -322,6 +356,53 @@ def _private_state_dir():
     return root
 
 
+def _is_private_regular(info: os.stat_result) -> bool:
+    return stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and not (info.st_mode & 0o077)
+
+
+def _ensure_private_file(path: Path, *, error_message: str, nonblock: bool = False) -> None:
+    flags = os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | (getattr(os, "O_NONBLOCK", 0) if nonblock else 0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        if not _is_private_regular(os.fstat(fd)):
+            raise ValueError(error_message)
+    finally:
+        os.close(fd)
+
+
+def _fsync_dir(root: Path) -> None:
+    directory = os.open(root, os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def _atomic_write_json(root: Path, path: Path, data: Any, *, prefix: str = ".tmp-") -> None:
+    fd, temporary = tempfile.mkstemp(prefix=prefix, dir=root)
+    try:
+        with os.fdopen(fd, "w") as out:
+            json.dump(data, out)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(temporary, path)
+        _fsync_dir(root)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+@contextlib.contextmanager
+def _private_lock_fd(path: Path, *, error_message: str) -> Iterator[int]:
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        if not _is_private_regular(os.fstat(fd)):
+            raise ValueError(error_message)
+        yield fd
+    finally:
+        os.close(fd)
+
+
 def _read_private_key_bytes(path_value: str) -> bytes:
     """Open the immediate parent directory and key file with O_NOFOLLOW + O_NONBLOCK and verify
     owner/0o077/S_ISREG/size via fstat (does not reject OS ancestor symlinks like /var -> /private/var)."""
@@ -340,7 +421,7 @@ def _read_private_key_bytes(path_value: str) -> bytes:
         os.close(dir_fd)
     try:
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_size > _MAX_PRIVATE_KEY_BYTES:
+        if not _is_private_regular(info) or info.st_size > _MAX_PRIVATE_KEY_BYTES:
             raise ValueError("Private key file is not private")
         with os.fdopen(fd, "rb") as handle:
             fd = -1
@@ -362,21 +443,20 @@ def _identity(domain, *, destinations_env="POPPY_CONVERSATION_DESTINATIONS"):
         key_id = _get_config("POPPY_KEY_ID")
         if not key_path or not key_id:
             raise ValueError("Identity not configured")
-        signer = Signer(load_pem_private_key(_read_private_key_bytes(key_path), password=None), key_id)
+        loaded_key = load_pem_private_key(_read_private_key_bytes(key_path), password=None)
+        if not (
+            isinstance(loaded_key, rsa.RSAPrivateKey)
+            or (isinstance(loaded_key, ec.EllipticCurvePrivateKey) and isinstance(loaded_key.curve, ec.SECP256R1))
+        ):
+            raise ValueError("Identity key must be P-256 or RSA")
+        signer = Signer(loaded_key, key_id)
     else:
         hosted = _hosted_identity()
         user_id, client_id = _identity_ids()
         signer = hosted.signer()
     root = _private_state_dir()
     db = root / "pairwise.sqlite3"
-    db_flags = os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
-    descriptor = os.open(db, db_flags, 0o600)
-    try:
-        info = os.fstat(descriptor)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-            raise ValueError("State database is not private")
-    finally:
-        os.close(descriptor)
+    _ensure_private_file(db, error_message="State database is not private", nonblock=True)
     async def pairwise(issuer):
         return await asyncio.to_thread(_pairwise_user_id, db, user_id, issuer)
     allowed_hosts = set()
@@ -385,11 +465,11 @@ def _identity(domain, *, destinations_env="POPPY_CONVERSATION_DESTINATIONS"):
         if separator and company.rstrip(".") == domain.lower().rstrip(".") and destination:
             allowed_hosts.add(destination.rstrip("."))
     def authorize_destination(url):
-        return urlsplit(url).hostname.lower().rstrip(".") in allowed_hosts
+        return (urlsplit(url).hostname or "").lower().rstrip(".") in allowed_hosts
     return client_id, signer, pairwise, authorize_destination if allowed_hosts else None
 
 
-def operation_review_json(payload):
+def operation_review_json(payload: dict[str, Any]) -> str:
     """Keep untrusted review text inert in the local command's Markdown renderer."""
     if not isinstance(payload.get('review'), dict):
         return json.dumps(payload, ensure_ascii=True)
@@ -403,7 +483,7 @@ def operation_review_json(payload):
             elif not char.isprintable():
                 chars.append(json.dumps(char, ensure_ascii=True)[1:-1])
             elif char in '[]<>`*_!#~|&':
-                chars.append('\\u%04x' % ord(char))
+                chars.append(f'\\u{ord(char):04x}')
             else:
                 chars.append(char)
         escaped = ''.join(chars).replace('://', r'\u003a//')
@@ -525,7 +605,7 @@ class _LoopHost:
     async def _close_sessions(self):
         sessions = getattr(self, 'sessions', None)
         if not sessions:
-            return None
+            return
         entries = list(sessions.values())
         sessions.clear()
         for entry in entries:
@@ -739,11 +819,15 @@ class Host(_LoopHost):
                     return {'success': False, 'error': 'operation_review_stale'}
                 if code is None:
                     challenge = secrets.token_urlsafe(12)
-                    payload = {'success': True, 'review': {'company_domain': review['company_domain'], 'proposal': snapshot}, 'confirmation_code': challenge,
-                               'message': 'Review the exact company and terms. Confirm only if you approve this operation; confirmation sends your approval.',
-                               'confirm_command': '/poppy-operation ' + session + ' ' + challenge}
+                    payload: dict[str, Any] = {
+                        'success': True,
+                        'review': {'company_domain': review['company_domain'], 'proposal': snapshot},
+                        'confirmation_code': challenge,
+                        'message': 'Review the exact company and terms. Confirm only if you approve this operation; confirmation sends your approval.',
+                        'confirm_command': '/poppy-operation ' + session + ' ' + challenge,
+                    }
                     if 'coverage' in snapshot:
-                        payload['message'] += ' Compare the proposed terms with the original task and listed exclusions. Confirm only if the operation is covered.'
+                        payload['message'] = str(payload['message']) + ' Compare the proposed terms with the original task and listed exclusions. Confirm only if the operation is covered.'
                     if len(operation_review_json(payload).encode('utf-8')) > 16000:
                         state.operation_review = None
                         return {'success': False, 'error': 'operation_review_too_large'}
@@ -860,19 +944,20 @@ class Host(_LoopHost):
             client_id, signer, pairwise, authorize = _identity(domain, destinations_env="POPPY_CATALOG_DESTINATIONS")
             result = await search_catalog(domain, query, platform_profile_url=profile_url, client_id=client_id,
                                           pairwise_user_id=pairwise, signer=signer, authorize_destination=authorize)
-            payload = {"success": True, "result": result}
+            payload: dict[str, Any] = {"success": True, "result": result}
             if len(json.dumps(payload, ensure_ascii=True, allow_nan=False)) > 16000:
                 products = result.get("products")
                 if not isinstance(products, list) or not products:
                     return {"success": False, "error": "response_too_large"}
-                payload = {"success": True, "result": {**result, "products": []}, "products_truncated": True,
+                kept_products: list[Any] = []
+                payload = {"success": True, "result": {**result, "products": kept_products}, "products_truncated": True,
                            "message": "Some products were omitted and cannot be retrieved through this tool; an upstream cursor does not retrieve them."}
                 for product in products:
-                    payload["result"]["products"].append(product)
+                    kept_products.append(product)
                     if len(json.dumps(payload, ensure_ascii=True, allow_nan=False)) > 16000:
-                        payload["result"]["products"].pop()
+                        kept_products.pop()
                         break
-                if not payload["result"]["products"]:
+                if not kept_products:
                     return {"success": False, "error": "response_too_large"}
             return payload
         except RetryLater as exc:
@@ -1090,7 +1175,7 @@ class Host(_LoopHost):
         error = event.get("error") if event else None
         event_id = event.get("id") if event else None
         task = state.coverage_task
-        if (isinstance(scope, str) and 0 < len(scope) <= 512 and all(re.fullmatch(r'[\x21\x23-\x5b\x5d-\x7e]+', part) for part in scope.split(' '))
+        if (isinstance(scope, str) and 0 < len(scope) <= 512 and all(is_valid_scope(part) for part in scope.split(' '))
                 and isinstance(error, str) and 0 < len(error) <= 128 and isinstance(event_id, str) and event_id
                 and isinstance(task, str) and task):
             from . import _normalize_scope_hints
@@ -1158,7 +1243,7 @@ class Host(_LoopHost):
                     return identity_error()
                 client_id, signer, pairwise, authorize_destination = _identity(domain)
                 conversation = SignedOutConversation(domain, client_id=client_id, pairwise_user_id=pairwise,
-                                                     signer=signer, tenant_id="hermes",
+                                                     signer=signer,
                                                      authorize_destination=authorize_destination, enable_operations=enable_operations)
                 try:
                     await conversation.__aenter__()
@@ -1375,7 +1460,7 @@ class Host(_LoopHost):
                 message = "The request was rejected for account authorization. Do not automatically resend the message; this is not a delivered authorization event."
             return {"success": False, "error": code, "message": message, "session": handle}
         except Exception:
-            if reply_received and state is not None:
+            if reply_received and state is not None and conversation is not None:
                 conversation.cursor = previous_cursor
                 if hasattr(conversation, "discard_pending_events"):
                     conversation.discard_pending_events()
@@ -1386,11 +1471,11 @@ class Host(_LoopHost):
                     "message": "Could not complete the signed-out conversation."}
 
 
-_host = None
+_host: Host | None = None
 _lock = threading.Lock()
 
 
-def close_host(*, timeout=5.0):
+def close_host(*, timeout: float = 5.0) -> None:
     global _host
     with _lock:
         host, _host = _host, None
@@ -1398,7 +1483,7 @@ def close_host(*, timeout=5.0):
         host.close(timeout=timeout)
 
 
-def local_review(session, code, *, origin):
+def local_review(session: str, code: str | None, *, origin: Any) -> dict[str, Any]:
     with _lock:
         host = _host
     if host is None:
@@ -1406,7 +1491,7 @@ def local_review(session, code, *, origin):
     return host.review(session, code, origin=origin)
 
 
-def local_operation_review(session, code, *, origin):
+def local_operation_review(session: str, code: str | None, *, origin: Any) -> dict[str, Any]:
     with _lock:
         host = _host
     if host is None:
@@ -1414,7 +1499,7 @@ def local_operation_review(session, code, *, origin):
     return host.operation_review(session, code, origin=origin)
 
 
-def converse(action, **params):
+def converse(action: str, **params: Any) -> dict[str, Any]:
     global _host
     with _lock:
         if _host is None:
@@ -1423,7 +1508,7 @@ def converse(action, **params):
     return host.call(action, **params)
 
 
-def catalog(domain, query):
+def catalog(domain: str, query: str) -> dict[str, Any]:
     global _host
     with _lock:
         if _host is None:
@@ -1432,7 +1517,7 @@ def catalog(domain, query):
     return host.catalog(domain, query)
 
 
-def ask(domain, question, *, followup, origin):
+def ask(domain: str, question: str, *, followup: bool, origin: Any) -> dict[str, Any]:
     global _host
     with _lock:
         if _host is None:

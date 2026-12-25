@@ -5,7 +5,8 @@ import httpcore
 import httpx
 import pytest
 
-from poppy_agent import DiscoveryError, discover, discover_async, discover_ucp_async, _resolve_addresses as _real_resolver
+from poppy_agent import DiscoveryError, discover, discover_async, discover_ucp_async
+from poppy_agent import _resolve_addresses as _real_resolver
 
 
 async def public_resolver(host):
@@ -127,6 +128,7 @@ def test_429_http_date_and_expired_entry(monkeypatch):
     import time
     from datetime import datetime, timedelta, timezone
     from email.utils import format_datetime
+
     import poppy_agent
     monkeypatch.setattr('poppy_agent._rate_limits', {})
     date = format_datetime(datetime.now(timezone.utc) + timedelta(seconds=120), usegmt=True)
@@ -357,7 +359,8 @@ def test_missing_descriptions_are_preserved(monkeypatch):
 ])
 def test_transport_pins_public_dns_at_connection(monkeypatch, connection_addresses, expected_dials):
     import socket
-    from poppy_agent import _safe_client, _fetch
+
+    from poppy_agent import _fetch, _safe_client
 
     monkeypatch.setattr("poppy_agent._resolve_addresses", _real_resolver)
     dials = []
@@ -506,6 +509,7 @@ def test_discovery_total_timeout(monkeypatch):
 
 def test_authorization_delay_is_outside_network_timeout(monkeypatch):
     import time
+
     import poppy_agent
     original_wait_for = asyncio.wait_for
     async def short_wait(awaitable, timeout):
@@ -522,6 +526,7 @@ def test_authorization_delay_is_outside_network_timeout(monkeypatch):
 
 def test_transport_tries_next_address_within_timeout(monkeypatch):
     import httpcore
+
     from poppy_agent import _PublicBackend
 
     async def run():
@@ -543,6 +548,7 @@ def test_transport_tries_next_address_within_timeout(monkeypatch):
 
 def test_transport_all_fail_and_cancellation(monkeypatch):
     import httpcore
+
     from poppy_agent import _PublicBackend
 
     async def run():
@@ -593,6 +599,7 @@ def test_rate_limit_url_after_redirect(monkeypatch):
 
 def test_many_addresses_allow_realistic_first_connection(monkeypatch):
     import httpcore
+
     from poppy_agent import _PublicBackend
 
     async def run():
@@ -609,6 +616,7 @@ def test_many_addresses_allow_realistic_first_connection(monkeypatch):
 
 def test_transport_keeps_slow_viable_address_and_cleans_up(monkeypatch):
     import httpcore
+
     from poppy_agent import _PublicBackend
 
     async def run():
@@ -853,6 +861,7 @@ def test_interleave_addresses_happy_eyeballs_order():
 
 def test_public_backend_connect_tcp_interleaves_address_families(monkeypatch):
     import httpcore
+
     from poppy_agent import _PublicBackend
 
     async def run():

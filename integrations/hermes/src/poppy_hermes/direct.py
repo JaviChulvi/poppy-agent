@@ -1,13 +1,19 @@
 """Private, operator-authored Poppy direct conversations."""
+from __future__ import annotations
+
 import copy
 import json
 import secrets
 import sys
+from typing import Any
 
 from poppy_agent.conversation import ProtocolError, SignedOutConversation
+
 from .auth import _identity
 from .continuation import DirectConsoleError
 from .host import _get_config
+
+__all__ = ["run_direct"]
 
 
 def _show(label, value):
@@ -89,7 +95,7 @@ async def _read(conversation, receipt):
     return True
 
 
-async def run_direct(domain, reference):
+async def run_direct(domain: str, reference: str | None) -> None:
     from .continuation import claim_direct, direct_terminal_lock
     if _get_config('POPPY_TRUSTED_OPERATOR_TERMINAL') != '1' or not sys.stdin.isatty() or not sys.stdout.isatty():
         raise DirectConsoleError('A trusted private operator terminal is required. Check POPPY_TRUSTED_OPERATOR_TERMINAL in this profile.')
@@ -111,7 +117,12 @@ async def run_direct(domain, reference):
             print('A prior request has an unknown outcome. Do not repeat it automatically.')
             return
         client, signer, pairwise, authorize = _identity(domain)
-        kwargs = dict(client_id=client, pairwise_user_id=pairwise, signer=signer, authorize_destination=authorize)
+        kwargs: dict[str, Any] = {
+            "client_id": client,
+            "pairwise_user_id": pairwise,
+            "signer": signer,
+            "authorize_destination": authorize,
+        }
         # Fresh discovery checks every owner/endpoint field in the saved parent.
         async with SignedOutConversation(domain, **kwargs) as parent:
             parent.resume_checkpoint(data['parent_checkpoint'])

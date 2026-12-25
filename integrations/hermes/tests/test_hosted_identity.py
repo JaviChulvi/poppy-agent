@@ -7,10 +7,8 @@ import sys
 from types import ModuleType, SimpleNamespace
 
 import pytest
-
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
-
 from poppy_hermes import auth, continuation, host
 
 
@@ -78,7 +76,7 @@ def test_hosted_identity_persists_and_environment_takes_precedence(tmp_path, mon
         assert auth._read(auth._state('example.com')[1]) == {'grant': 'saved'}
         assert continuation.get_direct('example.com', direct)['status'] == 'pending'
     finally:
-        gateway.loop.call_soon_threadsafe(gateway.loop.stop)
+        assert gateway.close() is True
     monkeypatch.setenv('POPPY_CLIENT_ID', 'https://other.example/client')
     assert not host.identity_configured()
     assert host._ask_profile() is None

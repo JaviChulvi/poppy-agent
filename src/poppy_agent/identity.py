@@ -12,23 +12,46 @@ import tempfile
 import threading
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict, cast
 from urllib.parse import urlsplit
 
 import httpx
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec, utils
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 
-from . import DiscoveryError, _assert_identity_encoding, _assert_safe_url, _parse_json_object, _read_identity_body, _safe_client
-from .conversation import Signer, _b64
+from . import (
+    DiscoveryError,
+    PoppyError,
+    _assert_identity_encoding,
+    _assert_safe_url,
+    _parse_json_object,
+    _read_identity_body,
+    _safe_client,
+)
+from .conversation import Signer, _b64, _is_p256_key, _p256_jwk, _sign_p256
+
+__all__ = [
+    "HostedIdentityClient",
+    "IdentityError",
+    "IdentityStatus",
+]
 
 _MAX_RESPONSE_BYTES = 1024 * 1024
 _POST_TIMEOUT = 15.0
 
 
-def _jwk(key):
-    point = key.public_key().public_numbers()
-    return {'kty': 'EC', 'crv': 'P-256', 'x': _b64(point.x.to_bytes(32, 'big')), 'y': _b64(point.y.to_bytes(32, 'big'))}
+class _IdentityStatusRequired(TypedDict):
+    provider: str | None
+    identity_id: str | None
+    client_id: str | None
+    jwks_uri: str | None
+    ask_url: str | None
+    user_id: str | None
+    status: str | None
+
+
+class IdentityStatus(_IdentityStatusRequired, total=False):
+    pending: str | None
 
 
 def _pem(key):
@@ -37,7 +60,7 @@ def _pem(key):
 
 def _key(pem):
     key = serialization.load_pem_private_key(pem.encode('ascii'), password=None)
-    if not isinstance(key, ec.EllipticCurvePrivateKey) or not isinstance(key.curve, ec.SECP256R1):
+    if not _is_p256_key(key):
         raise ValueError('Invalid identity key')
     return key
 
@@ -117,7 +140,7 @@ def _run_public_post(url: str, body: dict[str, Any], *, timeout: float) -> dict[
     return value
 
 
-class IdentityError(Exception):
+class IdentityError(PoppyError):
     """A sanitized provider or local identity error."""
 
 
@@ -202,12 +225,13 @@ class HostedIdentityClient:
         except (httpx.HTTPError, DiscoveryError, asyncio.TimeoutError, UnicodeDecodeError, ValueError):
             raise IdentityError('provider_request_failed') from None
 
-    def status(self) -> dict[str, Any]:
+    def status(self) -> IdentityStatus:
         if not self.path.exists():
             raise IdentityError('identity_not_found')
         with self._locked():
             state = self._load()
-            return {key: state.get(key) for key in ('provider', 'identity_id', 'client_id', 'jwks_uri', 'ask_url', 'user_id', 'status')} | {'pending': state.get('pending', {}).get('action')}
+            result = {key: state.get(key) for key in ('provider', 'identity_id', 'client_id', 'jwks_uri', 'ask_url', 'user_id', 'status')} | {'pending': state.get('pending', {}).get('action')}
+            return cast(IdentityStatus, result)
 
     def signer(self) -> Signer:
         with self._locked():
@@ -215,21 +239,24 @@ class HostedIdentityClient:
             if state.get('status') != 'active' or state.get('pending'):
                 raise IdentityError('identity_unavailable')
             key = _key(state['key'])
-            canonical = json.dumps(_jwk(key), sort_keys=True, separators=(',', ':')).encode()
+            canonical = json.dumps(_p256_jwk(key), sort_keys=True, separators=(',', ':')).encode()
             return Signer(key, _b64(hashlib.sha256(canonical).digest()))
 
-    def enroll(self, *, invitation: str | None = None, ask: bool = False) -> dict[str, Any]:
+    def enroll(self, *, invitation: str | None = None, ask: bool = False) -> IdentityStatus:
         return self._operate('enroll', invitation=invitation, ask=ask)
 
-    def rotate(self) -> dict[str, Any]:
+    def rotate(self) -> IdentityStatus:
         return self._operate('rotate')
 
-    def retire(self) -> dict[str, Any]:
+    def retire(self) -> IdentityStatus:
         return self._operate('retire')
 
-    def _operate(self, action, *, invitation=None, ask=False):
+    def _operate(self, action: str, *, invitation: str | None = None, ask: bool = False) -> IdentityStatus:
         with self._locked():
             state = self._load()
+            provider = self.provider
+            if provider is None:
+                raise IdentityError('identity_not_found')
             pending = state.get('pending')
             if pending and pending['action'] != action:
                 raise IdentityError('operation_pending')
@@ -246,11 +273,11 @@ class HostedIdentityClient:
                 state['pending'] = pending
                 self._save(state)
             if 'complete' not in pending:
-                request = {'action': action}
+                request: dict[str, Any] = {'action': action}
                 if action != 'enroll':
                     request['identity_id'] = state['identity_id']
                 if action in ('enroll', 'rotate'):
-                    request['public_jwk'] = _jwk(_key(pending['new_key']))
+                    request['public_jwk'] = _p256_jwk(_key(pending['new_key']))
                 if action == 'enroll':
                     request['ask'] = pending['ask']
                     if invitation is not None:
@@ -260,7 +287,7 @@ class HostedIdentityClient:
                     challenge_id = challenge['challenge_id']
                     if not isinstance(challenge_id, str) or not challenge_id:
                         raise ValueError
-                    binding = {'base_url': self.provider, 'challenge_id': challenge_id, 'action': action,
+                    binding = {'base_url': provider, 'challenge_id': challenge_id, 'action': action,
                                'identity_id': state.get('identity_id') if action != 'enroll' else None,
                                'public_jwk': request.get('public_jwk'),
                                'ask': pending['ask'] if action == 'enroll' else bool(state.get('ask_url'))}
@@ -268,14 +295,10 @@ class HostedIdentityClient:
                     if challenge['signing_input'] != expected:
                         raise ValueError
                     message = expected.encode('ascii')
-                    def sign(key):
-                        der = key.sign(message, ec.ECDSA(hashes.SHA256()))
-                        r, s = utils.decode_dss_signature(der)
-                        return _b64(r.to_bytes(32, 'big') + s.to_bytes(32, 'big'))
                     signer = _key(pending['new_key'] if action == 'enroll' else state['key'])
-                    complete = {'challenge_id': challenge_id, 'signature': sign(signer)}
+                    complete = {'challenge_id': challenge_id, 'signature': _b64(_sign_p256(signer, message))}
                     if action == 'rotate':
-                        complete['new_signature'] = sign(_key(pending['new_key']))
+                        complete['new_signature'] = _b64(_sign_p256(_key(pending['new_key']), message))
                 except (KeyError, TypeError, ValueError, AttributeError):
                     raise IdentityError('invalid_provider_response') from None
                 pending['complete'] = complete
@@ -293,7 +316,7 @@ class HostedIdentityClient:
                     raise ValueError
                 if action != 'enroll' and identity_id != state['identity_id']:
                     raise ValueError
-                base = self.provider + '/identity/' + identity_id
+                base = provider + '/identity/' + identity_id
                 if (result['client_id'] != base + '/client.json'
                         or result['jwks_uri'] != base + '/jwks.json'
                         or result.get('ask_url') not in (None, base + '/ask.json')):
@@ -314,4 +337,4 @@ class HostedIdentityClient:
             state['status'] = 'retired' if action == 'retire' else 'active'
             del state['pending']
             self._save(state)
-            return {key: state.get(key) for key in ('provider', 'identity_id', 'client_id', 'jwks_uri', 'ask_url', 'user_id', 'status')}
+            return cast(IdentityStatus, {key: state.get(key) for key in ('provider', 'identity_id', 'client_id', 'jwks_uri', 'ask_url', 'user_id', 'status')})

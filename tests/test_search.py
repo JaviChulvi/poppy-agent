@@ -68,6 +68,7 @@ def test_query_limits_before_request():
 def test_total_timeout_stops_waiting_for_trickling_response(monkeypatch):
     import threading
     import time
+
     import poppy_agent.search as search_module
 
     release = threading.Event()
@@ -95,6 +96,7 @@ def test_total_timeout_stops_waiting_for_trickling_response(monkeypatch):
 def test_real_worker_is_terminated_on_trickle(monkeypatch):
     import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
     import poppy_agent.search as search_module
     entered = threading.Event()
     trickled = threading.Event()
@@ -106,16 +108,16 @@ def test_real_worker_is_terminated_on_trickle(monkeypatch):
             pass
         def do_GET(self):
             entered.set()
-            writes = 0
             try:
                 self.send_response(200)
                 self.end_headers()
+                for _ in range(2):
+                    self.wfile.write(b" ")
+                    self.wfile.flush()
+                trickled.set()
                 while not stop.is_set():
                     self.wfile.write(b" ")
                     self.wfile.flush()
-                    writes += 1
-                    if writes >= 2:
-                        trickled.set()
                     stop.wait(0.05)
             except ConnectionError:
                 closed.set()
@@ -125,7 +127,7 @@ def test_real_worker_is_terminated_on_trickle(monkeypatch):
     server.daemon_threads = True
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    monkeypatch.setattr(search_module, "_TOTAL_TIMEOUT", 2.0)
+    monkeypatch.setattr(search_module, "_TOTAL_TIMEOUT", 1.5)
     try:
         with pytest.raises(SearchError, match="timed out"):
             search("coffee", base_url=f"http://127.0.0.1:{server.server_port}")
@@ -176,7 +178,7 @@ def test_agent_protocol_filter_requires_service_acknowledgement():
     assert result['applied_filters'] == {'agent_protocol': 'ucp'}
     for payload in ({'results': []}, {'results': [], 'applied_filters': {'agent_protocol': 'poppy'}}):
         with pytest.raises(SearchError):
-            search('coffee', base_url='http://localhost', agent_protocol='ucp', transport=httpx.MockTransport(lambda _: httpx.Response(200, json=payload)))
+            search('coffee', base_url='http://localhost', agent_protocol='ucp', transport=httpx.MockTransport(lambda _, payload=payload: httpx.Response(200, json=payload)))
 
 
 def test_filter_only_requires_acknowledgement_and_preserves_pagination():

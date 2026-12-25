@@ -1,4 +1,6 @@
 """Hermes adapter for signed-out MCP discovery and explicitly bound reads."""
+from __future__ import annotations
+
 import asyncio
 import json
 import secrets
@@ -8,8 +10,21 @@ from typing import Any
 from poppy_agent.conversation import ProtocolError, RetryLater
 from poppy_agent.mcp import MCPClient
 from poppy_agent.session import SignedOutSession
-from .host import (_LoopHost, _current_scope_key, _domain_policy_lookup, _get_config, _identity,
-                   _no_duplicate_keys, _remote_policy_key, _scope_matches, identity_configured, identity_error)
+
+from .host import (
+    _current_scope_key,
+    _domain_policy_lookup,
+    _get_config,
+    _identity,
+    _LoopHost,
+    _no_duplicate_keys,
+    _remote_policy_key,
+    _scope_matches,
+    identity_configured,
+    identity_error,
+)
+
+__all__ = ["MCPHost", "call_mcp", "close_host"]
 
 
 class _ToolNotBound(Exception):
@@ -69,14 +84,15 @@ class MCPHost(_LoopHost):
                     if api_index >= len(apis):
                         raise ValueError('MCP API not advertised')
                     endpoint = apis[api_index]['url']
-                    def approve(url, tool, args):
-                        host = getattr(current, 'company_host', current.domain)
+                    active_session = current
+                    def approve(url: str, tool: str, args: dict[str, Any]) -> bool:
+                        host = getattr(active_session, 'company_host', active_session.domain)
                         if tool not in _bound_tools(host, url):
                             raise _ToolNotBound()
                         return True
                     client = MCPClient(current, endpoint, authorize_tool=approve)
                     handle = secrets.token_urlsafe(24)
-                    payload = {'success': True, 'session': handle, 'coverage_state': state, 'task_coverage': coverage, 'task': task,
+                    payload: dict[str, Any] = {'success': True, 'session': handle, 'coverage_state': state, 'task_coverage': coverage, 'task': task,
                                'message': 'Judge whether the user task matches an excluded task before invoking a tool; report an exclusion and its alternative. Only operator-bound tools may be invoked. If a tool list has no operator_bound_indices, binding status is unknown.'}
                     if isinstance(coverage, dict) and isinstance(coverage.get('skill_index'), dict):
                         payload['skill_guidance'] = "Use poppy_api prepare_skills, then read_skill with a name from its new session's skill index; coverage can differ between sessions."
@@ -116,10 +132,11 @@ class MCPHost(_LoopHost):
                 if action == 'list':
                     if client.version is None:
                         await client.connect()
-                    payload = {'success': True, **await client.list_tools(cursor=cursor), 'protocol_version': client.version}
+                    page = await client.list_tools(cursor=cursor)
+                    payload = {'success': True, **page, 'protocol_version': client.version}
                     host = getattr(current, 'company_host', current.domain)
                     allowed = _bound_tools(host, client.endpoint)
-                    bound = [i for i, tool in enumerate(payload['tools']) if tool['name'] in allowed]
+                    bound = [i for i, tool in enumerate(page['tools']) if tool['name'] in allowed]
                     annotated = {**payload, 'operator_bound_indices': bound,
                                  'operator_binding_note': 'Zero-based indices of locally bound tools on this page; other listed tools are unbound. Bindings are rechecked on every call.'}
                     if len(json.dumps(annotated, ensure_ascii=True)) <= 30000:
@@ -149,11 +166,11 @@ class MCPHost(_LoopHost):
                         pass
 
 
-_host = None
+_host: MCPHost | None = None
 _guard = threading.Lock()
 
 
-def close_host(*, timeout=5.0):
+def close_host(*, timeout: float = 5.0) -> None:
     global _host
     with _guard:
         host, _host = _host, None
@@ -161,7 +178,7 @@ def close_host(*, timeout=5.0):
         host.close(timeout=timeout)
 
 
-def call_mcp(action, **params):
+def call_mcp(action: str, **params: Any) -> dict[str, Any]:
     global _host
     with _guard:
         if _host is None:

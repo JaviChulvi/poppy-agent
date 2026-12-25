@@ -1,9 +1,12 @@
 import json
 from types import SimpleNamespace
 
+import pytest
+
 
 def test_host_exposes_coverage_and_requires_operator_binding(monkeypatch):
     import poppy_hermes.mcp as module
+
     from poppy_agent.mcp import MCPClient as ActualClient
     monkeypatch.setattr(module, 'identity_configured', lambda: True)
     monkeypatch.setattr(module, '_identity', lambda *a, **kw: ('client', 'signer', 'pairwise', None))
@@ -85,6 +88,7 @@ def test_near_limit_tool_page_preserves_original_payload(monkeypatch):
 
 def test_discard_keeps_session_after_failed_remote_close(monkeypatch):
     import poppy_hermes.mcp as module
+
     from poppy_agent.conversation import ProtocolError
     monkeypatch.setattr(module, 'identity_configured', lambda: True)
     host = module.MCPHost()
@@ -106,6 +110,7 @@ def test_discard_keeps_session_after_failed_remote_close(monkeypatch):
 
 def test_failed_discard_allows_local_release_without_remote_retry(monkeypatch):
     import poppy_hermes.mcp as module
+
     from poppy_agent.conversation import ProtocolError
     monkeypatch.setattr(module, 'identity_configured', lambda: True)
     host = module.MCPHost()
@@ -154,9 +159,11 @@ def test_unrelated_value_error_is_not_reported_as_local_denial(monkeypatch):
 def test_private_account_mcp_requires_binding_and_separate_approvals(monkeypatch, tmp_path, capsys):
     import asyncio
     from types import SimpleNamespace
-    from poppy_agent.oauth import Tokens
+
     from poppy_hermes import auth
+
     import poppy_agent.mcp
+    from poppy_agent.oauth import Tokens
 
     endpoint = 'https://example.com/mcp'
     for key, value in {'POPPY_STATE_DIR': str(tmp_path), 'POPPY_USER_ID': 'user', 'POPPY_CLIENT_ID': 'client',
@@ -224,6 +231,7 @@ def test_private_account_mcp_requires_binding_and_separate_approvals(monkeypatch
 
 def test_mcp_policy_uses_normalized_company_host_and_rejects_conflicting_keys(monkeypatch):
     import poppy_hermes.mcp as module
+
     from poppy_agent.mcp import MCPClient as ActualClient
     monkeypatch.setattr(module, 'identity_configured', lambda: True)
     monkeypatch.setattr(module, '_identity', lambda *a, **kw: ('client', 'signer', 'pairwise', None))
@@ -270,8 +278,10 @@ def test_mcp_policy_uses_normalized_company_host_and_rejects_conflicting_keys(mo
 
 def test_private_mcp_read_denies_pre_redirect_domain_before_refresh(monkeypatch, tmp_path, capsys):
     import asyncio
-    from poppy_agent.oauth import Tokens
+
     from poppy_hermes import auth
+
+    from poppy_agent.oauth import Tokens
 
     endpoint = 'https://www.example.com/mcp'
     monkeypatch.setenv('POPPY_STATE_DIR', str(tmp_path))

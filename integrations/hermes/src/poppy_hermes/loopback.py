@@ -1,9 +1,16 @@
 """Single-use loopback browser binding for an operator's Direct Sign-In."""
+from __future__ import annotations
+
 import asyncio
 import re
 import secrets
+from collections.abc import Awaitable, Callable
+from typing import Any
 from urllib.parse import urlsplit
+
 from poppy_agent.oauth import OAuthError
+
+__all__ = ["DirectLoopback"]
 
 _HEADER_NAME = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 
@@ -24,31 +31,31 @@ def _cookie_value(header: str, name: str) -> str | None:
 
 
 class DirectLoopback:
-    def __init__(self):
+    def __init__(self) -> None:
         self.ticket = secrets.token_urlsafe(32)
         self.cookie_name = 'poppy_' + secrets.token_hex(12)
         self.cookie = secrets.token_urlsafe(32)
-        self.authorization_url = None
-        self.start = None
+        self.authorization_url: str | None = None
+        self.start: Callable[[], Awaitable[str]] | None = None
         self.opened = False
         self.claimed = False
-        self.complete = None
-        self.handlers = set()
+        self.complete: Callable[[str], Awaitable[Any]] | None = None
+        self.handlers: set[asyncio.Task[None]] = set()
         loop = asyncio.get_running_loop()
-        self.launched = loop.create_future()
-        self.callback = loop.create_future()
+        self.launched: asyncio.Future[None] = loop.create_future()
+        self.callback: asyncio.Future[Any] = loop.create_future()
 
-    async def open(self, port):
+    async def open(self, port: int) -> DirectLoopback:
         self.server = await asyncio.start_server(self._accept, '127.0.0.1', port, limit=16384)
         self.port = self.server.sockets[0].getsockname()[1]
         self.redirect_uri = f'http://127.0.0.1:{self.port}/callback'
         return self
 
     @property
-    def launch_url(self):
+    def launch_url(self) -> str:
         return f'http://127.0.0.1:{self.port}/start/{self.ticket}'
 
-    async def close(self):
+    async def close(self) -> None:
         self.server.close()
         handlers = list(self.handlers)
         for handler in handlers:
@@ -111,8 +118,11 @@ class DirectLoopback:
                     and not path.query and not self.opened and (self.authorization_url or self.start)):
                 self.opened = launch_consumed = True
                 if self.authorization_url is None:
+                    start_fn = self.start
+                    if start_fn is None:
+                        raise ValueError('start unavailable')
                     try:
-                        location = await self.start()
+                        location = await start_fn()
                     except Exception as exc:
                         completion = (False, exc)
                         raise ValueError('start failed') from None

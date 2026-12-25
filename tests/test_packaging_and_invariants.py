@@ -2,9 +2,10 @@
 import ast
 from importlib.metadata import PackageNotFoundError, requires
 from pathlib import Path
+
+import pytest
 from packaging.requirements import Requirement
 from packaging.specifiers import SpecifierSet
-import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -117,3 +118,43 @@ def test_hermes_uses_only_public_sdk_and_hermes_apis():
                             )
     conv_src = (REPO_ROOT / "src" / "poppy_agent" / "conversation.py").read_text(encoding="utf-8")
     assert "output_pending" not in conv_src
+
+
+def test_public_modules_export_all_and_py_typed():
+    """Every public SDK and Hermes module defines a valid __all__ and ships py.typed."""
+    import importlib
+
+    assert (REPO_ROOT / "src" / "poppy_agent" / "py.typed").is_file()
+    assert (REPO_ROOT / "integrations" / "hermes" / "src" / "poppy_hermes" / "py.typed").is_file()
+
+    # Runtime check for installed poppy_agent modules
+    sdk_dir = REPO_ROOT / "src" / "poppy_agent"
+    for py_file in sorted(sdk_dir.glob("*.py")):
+        stem = py_file.stem
+        if stem.startswith("_") and stem != "__init__":
+            continue
+        mod_name = "poppy_agent" if stem == "__init__" else f"poppy_agent.{stem}"
+        mod = importlib.import_module(mod_name)
+        exported = getattr(mod, "__all__", None)
+        assert isinstance(exported, list) and exported, f"{mod_name} must define a non-empty __all__"
+        assert len(exported) == len(set(exported)), f"{mod_name}.__all__ has duplicate names"
+        for name in exported:
+            assert hasattr(mod, name), f"{mod_name}.__all__ lists missing attribute {name}"
+
+    # AST check for poppy_hermes (works in SDK-only wheel environments too)
+    hermes_dir = REPO_ROOT / "integrations" / "hermes" / "src" / "poppy_hermes"
+    for py_file in sorted(hermes_dir.glob("*.py")):
+        stem = py_file.stem
+        if stem.startswith("_") and stem != "__init__":
+            continue
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        all_nodes = [
+            node.value
+            for node in tree.body
+            if isinstance(node, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == "__all__" for t in node.targets)
+        ]
+        assert len(all_nodes) == 1, f"{py_file.name} must define __all__"
+        exported = ast.literal_eval(all_nodes[0])
+        assert isinstance(exported, list) and exported and all(isinstance(n, str) for n in exported)
+        assert len(exported) == len(set(exported)), f"{py_file.name}.__all__ has duplicate names"

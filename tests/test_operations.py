@@ -7,8 +7,8 @@ import httpx
 import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
 
-from poppy_agent.conversation import OutcomeUnknown, Signer, SignedOutConversation
 import poppy_agent
+from poppy_agent.conversation import OutcomeUnknown, SignedOutConversation, Signer
 
 
 def test_conversation_operation_user_consent_and_retry(monkeypatch):
@@ -190,7 +190,7 @@ def test_operations_require_opt_in_and_are_not_declared_for_direct(monkeypatch):
     monkeypatch.setattr(poppy_agent, '_safe_client', lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
     async def run():
         signer = Signer(ec.generate_private_key(ec.SECP256R1()), 'key')
-        args = dict(client_id='https://agent.example/id', pairwise_user_id='user', signer=signer)
+        args = {'client_id': 'https://agent.example/id', 'pairwise_user_id': 'user', 'signer': signer}
         async with SignedOutConversation('example.com', **args) as conv:
             await conv.send('Hello', wait=0)
         async with SignedOutConversation('example.com', enable_operations=True, **args) as conv:
@@ -415,6 +415,7 @@ def test_operation_approval_binds_original_task_and_coverage(monkeypatch):
 
 def test_operations_poppy_extensions_constant_across_tasks_and_rotates_sid_on_mode_change(monkeypatch):
     import base64
+
     import poppy_agent.oauth as oauth
     import poppy_agent.session as sessions
     from poppy_agent.oauth import Tokens
@@ -448,7 +449,7 @@ def test_operations_poppy_extensions_constant_across_tasks_and_rotates_sid_on_mo
 
     async def run():
         signer = Signer(ec.generate_private_key(ec.SECP256R1()), 'key')
-        args = dict(client_id='https://agent.example/id', pairwise_user_id='user', signer=signer)
+        args = {'client_id': 'https://agent.example/id', 'pairwise_user_id': 'user', 'signer': signer}
         # 1. tasks + send share sid and both declare operations v3; attach_account keeps sid and extension.
         async with SignedOutConversation('example.com', enable_operations=True, **args) as conv:
             with pytest.raises(AttributeError):
@@ -478,7 +479,7 @@ def test_operations_poppy_extensions_constant_across_tasks_and_rotates_sid_on_mo
     asyncio.run(run())
 
     by_sid = {}
-    for path, sid, ext in seen:
+    for _path, sid, ext in seen:
         by_sid.setdefault(sid, set()).add(ext)
     assert all(len(exts) == 1 for exts in by_sid.values())
     assert seen[0][0] == '/tasks' and seen[0][2] == '"operations";v="3"'

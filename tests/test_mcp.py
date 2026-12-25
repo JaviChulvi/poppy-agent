@@ -6,10 +6,10 @@ import httpx
 import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
 
+import poppy_agent.session as module
 from poppy_agent.conversation import ProtocolError, Signer
 from poppy_agent.mcp import MCPClient
 from poppy_agent.session import SignedOutSession
-import poppy_agent.session as module
 
 
 def test_lifecycle_pagination_and_authorized_read(monkeypatch):
@@ -453,8 +453,8 @@ def test_probe_rejects_method_not_found_with_wrong_id(status):
 
 
 def test_account_mcp_binding_lifecycle_and_no_tool_nonce_retry(monkeypatch):
-    from poppy_agent.oauth import Tokens
     import poppy_agent.oauth as oauth
+    from poppy_agent.oauth import Tokens
     endpoint = 'https://example.com/mcp'
     company = SimpleNamespace(protocol_version='1.0', organization={'domain': 'example.com'},
         source_url='https://example.com/.well-known/poppy.json', identifier='https://example.com',
@@ -535,8 +535,8 @@ def test_account_resource_rejects_mismatched_metadata(monkeypatch, resource, iss
 
 
 def test_mcp_resource_uses_service_metadata_and_approves_cross_host_before_fetch(monkeypatch):
-    from poppy_agent import DiscoveryError
     import poppy_agent.oauth as oauth
+    from poppy_agent import DiscoveryError
     endpoint = 'https://service.example/mcp'
     metadata_url = 'https://service.example/.well-known/oauth-protected-resource/mcp'
     company = SimpleNamespace(identifier='https://example.com',
@@ -582,6 +582,7 @@ def test_tool_call_owns_argument_snapshot_during_async_approval():
 
 def test_dpop_nonce_is_reused_across_mcp_requests_without_replaying_tools(monkeypatch):
     import base64
+
     import poppy_agent.oauth as oauth
     from poppy_agent.oauth import Tokens
     endpoint = 'https://example.com/mcp'
@@ -602,7 +603,7 @@ def test_dpop_nonce_is_reused_across_mcp_requests_without_replaying_tools(monkey
         body = json.loads(req.content) if req.method == 'POST' else {}
         method = body.get('method', 'close')
         state['seen'].append(method)
-        if claims.get('nonce') != state['nonce'] or method == 'tools/call' and state['tools'] == 0:
+        if claims.get('nonce') != state['nonce'] or (method == 'tools/call' and state['tools'] == 0):
             if method == 'tools/call': state['tools'] += 1
             state['nonce'] += 'x'
             return httpx.Response(401, headers={'www-authenticate': 'DPoP error="use_dpop_nonce"', 'dpop-nonce': state['nonce']})

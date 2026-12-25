@@ -121,7 +121,7 @@ def test_identity_normalizes_deep_json_and_recursion_error(tmp_path, monkeypatch
     def deep_handler(request):
         return httpx.Response(200, content=b'{"a":' + b'[' * 50000 + b']' * 50000 + b'}')
     client = HostedIdentityClient('https://identity.example', tmp_path / 'deep', http=httpx.Client(transport=httpx.MockTransport(deep_handler)))
-    with pytest.raises(IdentityError, match='provider_request_failed|invalid_provider_response'):
+    with pytest.raises(IdentityError, match=r'provider_request_failed|invalid_provider_response'):
         client.enroll()
 
     def raise_recursion(*args, **kwargs):
@@ -189,6 +189,7 @@ def test_identity_public_post_deadline_bounds_slow_dns(tmp_path, monkeypatch):
 
 def test_identity_default_transport_blocks_private_hosts_and_works_in_running_loop(tmp_path, monkeypatch):
     import asyncio
+
     from poppy_agent import DiscoveryError
 
     # Private/loopback literal IP is blocked before any network connection.

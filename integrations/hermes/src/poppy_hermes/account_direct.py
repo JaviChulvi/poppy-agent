@@ -1,4 +1,6 @@
 """Private, account-bound direct conversation operations."""
+from __future__ import annotations
+
 import copy
 import fcntl
 import hashlib
@@ -6,14 +8,19 @@ import json
 import secrets
 import sys
 import time
-from urllib.parse import urlencode, urlsplit, parse_qsl
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from poppy_agent.conversation import ProtocolError, RetryLater, SignedOutConversation
 from poppy_agent.oauth import DeviceSignIn, parse_scopes
-from .auth import _identity, _read, _unpack, _refresh_and_save
+
+from .auth import _identity, _read, _refresh_and_save, _unpack
 from .continuation import DirectConsoleError, claim
-from .direct import _words, _show, _delivered
+from .direct import _delivered, _show, _words
 from .host import _get_config
+
+__all__ = ["run_account_direct"]
 
 
 def _build_direct_request(child, operation, parent, parent_id, state, retry_open, text):
@@ -89,7 +96,14 @@ def _record_direct_page(page, child, operation, state, data, receipt):
     receipt.update(data)
 
 
-async def run_account_direct(domain, operation, receipt, root, path, lock_fd):
+async def run_account_direct(
+    domain: str,
+    operation: str,
+    receipt: Any,
+    root: Path,
+    path: Path,
+    lock_fd: int,
+) -> None:
     """Perform one reviewed operation under the parent continuation's OAuth lock."""
     if _get_config('POPPY_TRUSTED_OPERATOR_TERMINAL') != '1' or not sys.stdin.isatty() or not sys.stdout.isatty():
         raise DirectConsoleError('A trusted private operator terminal is required.')
@@ -209,13 +223,16 @@ async def run_account_direct(domain, operation, receipt, root, path, lock_fd):
             elif operation in ('send', 'close'):
                 state['intent'] = {'operation': operation, 'id': request_id}
                 state['ready'] = False
-                if operation == 'close': state['status'] = 'closing'
+                if operation == 'close':
+                    state['status'] = 'closing'
             data['direct'] = state
             receipt.update(data)
             try:
                 if operation == 'open':
                     page = await child.start_direct(parent_id, text=text, request_id=request_id)
                 elif operation == 'send':
+                    if text is None:
+                        raise ValueError('Message text is required')
                     page = await child.send_user(text, message_id=request_id)
                 elif operation == 'close':
                     await child.close(request_id=request_id)

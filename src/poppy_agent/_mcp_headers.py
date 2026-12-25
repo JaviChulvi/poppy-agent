@@ -1,6 +1,7 @@
 """MCP 2026 Streamable HTTP header validation and encoding."""
 import base64
 import re
+from typing import Any
 
 _TOKEN = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
 
@@ -9,8 +10,8 @@ def encode_value(value):
     """Encode a string so it is unambiguous and safe as an HTTP field value."""
     if not isinstance(value, str):
         raise ValueError('Header value must be a string')
-    if (value != value.strip(' \t') or any(ord(c) < 32 and c != '\t' or ord(c) > 126 for c in value)
-            or value.startswith('=?base64?') and value.endswith('?=')):
+    if (value != value.strip(' \t') or any((ord(c) < 32 and c != '\t') or ord(c) > 126 for c in value)
+            or (value.startswith('=?base64?') and value.endswith('?='))):
         return '=?base64?' + base64.b64encode(value.encode('utf-8')).decode('ascii') + '?='
     return value
 
@@ -19,7 +20,10 @@ def header_paths(schema):
     """Return validated (argument path, field name, type) annotations."""
     if not isinstance(schema, dict):
         raise ValueError('Invalid tool schema')
-    entries, names, stack, count = [], set(), [(schema, (), True, False)], 0
+    entries: list[tuple[tuple[str, ...], str, str]] = []
+    names: set[str] = set()
+    stack: list[tuple[Any, tuple[str, ...], bool, bool]] = [(schema, (), True, False)]
+    count = 0
     while stack:
         node, path, reachable, is_property = stack.pop()
         count += 1

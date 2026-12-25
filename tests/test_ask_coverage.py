@@ -1,6 +1,7 @@
 import asyncio
-import pytest
 from types import SimpleNamespace
+
+import pytest
 
 from poppy_agent._ask_coverage import check_ask_coverage
 from poppy_agent.conversation import ProtocolError
@@ -61,11 +62,13 @@ def test_session_replacement_is_rejected():
 def test_real_session_fetches_coverage_with_same_sid(monkeypatch, version, excluded):
     import base64
     import json
+
     import httpx
     from cryptography.hazmat.primitives.asymmetric import ec
+
+    import poppy_agent.session as module
     from poppy_agent.conversation import Signer
     from poppy_agent.session import SignedOutSession
-    import poppy_agent.session as module
 
     company = SimpleNamespace(protocol_version=version, organization={'domain': 'example.com'},
                               source_url='https://example.com/.well-known/poppy.json',

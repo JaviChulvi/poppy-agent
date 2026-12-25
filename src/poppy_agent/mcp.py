@@ -2,21 +2,45 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
 import copy
 import json
-import re
 import secrets
-from typing import TYPE_CHECKING, Any
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any, TypedDict
 
+import httpx
+
+from . import __version__, _authorize_cross_host, _well_known_url
 from . import conversation as _conversation_module
-from .conversation import ProtocolError, RetryLater, _canonical_json
 from ._mcp_headers import argument_headers, encode_value, header_paths
-from .session import _OperationState, _build_user_approval, _validate_user_approval_inputs
+from .conversation import ProtocolError, RetryLater, _canonical_json
+from .oauth import _MCP_SESSION_ID
+from .session import (
+    _build_user_approval,
+    _OperationState,
+    _validate_user_approval_inputs,
+)
 
 if TYPE_CHECKING:
     from .oauth import ScopeInput, Tokens
     from .session import SignedOutSession
+
+__all__ = [
+    "MCPClient",
+    "MCPConnectResult",
+    "MCPToolPage",
+]
+
+
+class MCPConnectResult(TypedDict):
+    protocol_version: str
+    server_info: Any
+
+
+class MCPToolPage(TypedDict):
+    tools: list[dict[str, Any]]
+    next_cursor: str | None
+    rejected_count: int
 
 
 class MCPClient:
@@ -53,7 +77,6 @@ class MCPClient:
     async def account_resource(self) -> str:
         """Resolve the exact advertised MCP resource, requiring issuer agreement."""
         from .oauth import _resource_for_server, _url
-        import httpx
         identity = (self.endpoint, self.session.company.identifier)
         if self._verified_resource is not None:
             if self._verified_resource != identity:
@@ -62,12 +85,14 @@ class MCPClient:
         parts = _url(self.endpoint)
         if parts.query or str(httpx.URL(self.endpoint)) != self.endpoint:
             raise ValueError('MCP endpoint must be canonical and have no query')
-        if parts.hostname.lower().rstrip('.') != self.session.company_host:
-            from . import _authorize_url, _well_known_url
-            if self.session.authorize_destination is None:
-                raise ValueError('MCP metadata destination is not authorized')
-            metadata_url = _well_known_url(self.endpoint, 'oauth-protected-resource')
-            await _authorize_url(metadata_url, self.session.authorize_destination)
+        await _authorize_cross_host(
+            lambda: _well_known_url(self.endpoint, 'oauth-protected-resource'),
+            self.session.company_host,
+            getattr(self.session, 'authorize_destination', None),
+            ValueError('MCP metadata destination is not authorized'),
+            target_host=parts.hostname,
+            strip_trailing_dot=True,
+        )
         resource = await _resource_for_server(self.endpoint, self.session.company_host, self.session.company.identifier, require_issuer=True)
         if resource != self.endpoint:
             raise ValueError('MCP resource is not verified by the issuer')
@@ -143,7 +168,7 @@ class MCPClient:
             existing_meta = dict(params['_meta']) if isinstance(params.get('_meta'), dict) else {}
             existing_meta.update({
                 'io.modelcontextprotocol/protocolVersion': self.version,
-                'io.modelcontextprotocol/clientInfo': {'name': 'poppy-agent', 'version': '0.1'},
+                'io.modelcontextprotocol/clientInfo': {'name': 'poppy-agent', 'version': __version__},
                 'io.modelcontextprotocol/clientCapabilities': {},
             })
             params['_meta'] = existing_meta
@@ -166,11 +191,12 @@ class MCPClient:
                                              mcp_on_headers=self._capture_session if method == 'initialize' else None,
                                              on_dispatch=on_dispatch)
         def raise_http_error(message):
-            error = result.data.get('error') if isinstance(result.data, dict) else None
+            err_data = result.data if isinstance(result.data, dict) else None
+            error = err_data.get('error') if err_data is not None else None
             if result.status_code == 400 and isinstance(error, str) and error in ('invalid_session', 'session_ended', 'version_unsupported'):
                 raise ProtocolError(message, status_code=400, code=error)
-            if result.status_code == 403 and error == 'extension_required':
-                ext = result.data.get('extension')
+            if result.status_code == 403 and error == 'extension_required' and err_data is not None:
+                ext = err_data.get('extension')
                 raise ProtocolError('MCP request requires an extension', status_code=403, code='extension_required',
                                     extension=ext if isinstance(ext, str) and ext else None)
             auth_error = getattr(result, 'auth_error', None)
@@ -193,12 +219,13 @@ class MCPClient:
                 raise ProtocolError('MCP request failed', status_code=400, code=error)
             code = error.get('code') if isinstance(error, dict) else None
             if code in (-32601, -32020, -32021, -32022):
-                if result.data.get('jsonrpc') != '2.0' or result.data.get('id') != body['id']:
+                if not isinstance(result.data, dict) or result.data.get('jsonrpc') != '2.0' or result.data.get('id') != body['id']:
                     raise ProtocolError('Invalid MCP response')
                 if code == -32601 and result.status_code in (400, 404):
                     return None, None
             if code == -32022:
-                supported = error.get('data', {}).get('supported', []) if isinstance(error.get('data'), dict) else []
+                err_data = error.get('data') if isinstance(error, dict) else None
+                supported = err_data.get('supported', []) if isinstance(err_data, dict) else []
                 if not isinstance(supported, list) or not any(v in ('2025-11-25', '2025-06-18') for v in supported):
                     raise ProtocolError('Unsupported MCP version', code='unsupported_mcp_version')
             elif code in (-32020, -32021, -32601):
@@ -219,12 +246,12 @@ class MCPClient:
 
     def _capture_session(self, headers):
         session_id = headers.get('mcp-session-id')
-        if session_id is not None and (not isinstance(session_id, str) or len(session_id) > 256 or not re.fullmatch(r'[\x21-\x7e]+', session_id)):
+        if session_id is not None and (not isinstance(session_id, str) or not _MCP_SESSION_ID.fullmatch(session_id)):
             raise ProtocolError('Invalid MCP session ID')
         if session_id is not None:
             self.version, self.mcp_session = '2025-11-25', session_id
 
-    async def connect(self) -> dict[str, Any]:
+    async def connect(self) -> MCPConnectResult:
         """Negotiate MCP 2026-07-28 or a supported 2025 handshake version."""
         async with self._lock:
             if self.version is not None:
@@ -243,7 +270,7 @@ class MCPClient:
                 self.version = None
                 result, headers = await self._exchange('initialize', {
                     'protocolVersion': '2025-11-25', 'capabilities': {},
-                    'clientInfo': {'name': 'poppy-agent', 'version': '0.1'}})
+                    'clientInfo': {'name': 'poppy-agent', 'version': __version__}})
                 if headers is not None:
                     self._capture_session(headers)
                 version = result.get('protocolVersion')
@@ -285,7 +312,7 @@ class MCPClient:
             self.version = self.mcp_session = None
             self.tools.clear()
 
-    async def list_tools(self, *, cursor: str | None = None) -> dict[str, Any]:
+    async def list_tools(self, *, cursor: str | None = None) -> MCPToolPage:
         """Return one bounded page; caller uses nextCursor to request another."""
         async with self._lock:
             if not self._ready:

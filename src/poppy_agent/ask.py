@@ -2,26 +2,54 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Mapping
 import hashlib
 import json
 import uuid
+from collections.abc import Awaitable, Callable, Mapping
+from typing import Any
 
 import httpx
 from cryptography.hazmat.primitives import serialization
 from jsonschema import Draft202012Validator, ValidationError
 
 from . import _assert_safe_url, _fetch, _safe_client, _ucp_profile
-from .catalog import (VERSION, _UCP_VERSION_RE, _entry, _has_capability_version,
-                      _is_listed_mcp_endpoint, _mcp_call,
-                      _cached_schema_registry, _select_ucp_version,
-                      _validate_endpoint, _validate_platform_url)
+from ._ask_coverage import check_ask_coverage
+from ._ask_result import (
+    AskAnswer,
+    AskContinuation,
+    AskLink,
+    AskMessage,
+    parse_ask_response,
+)
+from .catalog import (
+    _UCP_VERSION_RE,
+    VERSION,
+    _cached_schema_registry,
+    _entry,
+    _is_listed_mcp_endpoint,
+    _mcp_call,
+    _mcp_services,
+    _select_ucp_version,
+    _validate_endpoint,
+    _validate_negotiated_capabilities,
+    _validate_platform_url,
+)
 from .conversation import ProtocolError, Signer
 from .session import SignedOutSession
-from ._ask_coverage import check_ask_coverage
-from ._ask_result import AskAnswer, _Continuation, parse_ask_response
 
-__all__ = ["AskAnswer", "ask_business"]
+__all__ = [
+    "CAPABILITY",
+    "SCHEMA",
+    "SERVICE_SCHEMA",
+    "SPEC",
+    "AskAnswer",
+    "AskContinuation",
+    "AskLink",
+    "AskMessage",
+    "ask_business",
+]
+
+_Continuation = AskContinuation
 
 CAPABILITY = 'dev.ucp.common.ask'
 SCHEMA = f'https://ucp.dev/{VERSION}/schemas/common/ask.json'
@@ -46,11 +74,13 @@ def _capability(profile, *, business, version=VERSION):
 
 def _services(profile, *, business, version=VERSION):
     service_schema = f'https://ucp.dev/{version}/services/common/mcp.openrpc.json'
-    services = profile.get('ucp', {}).get('services', {})
-    entries = services.get('dev.ucp.common', []) if isinstance(services, dict) else []
-    return [entry for entry in entries if isinstance(entry, dict)
-            and entry.get('transport') == 'mcp' and entry.get('version') == version
-            and entry.get('schema', service_schema if business else None) == service_schema] if isinstance(entries, list) else []
+    return _mcp_services(
+        profile,
+        'dev.ucp.common',
+        version=version,
+        service_schema=service_schema,
+        allow_omitted_schema=business,
+    )
 
 
 def _advertised(company):
@@ -73,18 +103,15 @@ def _advertised(company):
 
 
 def _active(result, business, platform, *, version=VERSION):
-    ucp = result.get('ucp') if isinstance(result, dict) else None
-    caps = ucp.get('capabilities') if isinstance(ucp, dict) else None
-    if not isinstance(ucp, dict) or ucp.get('version') != version or not isinstance(caps, dict):
-        raise ProtocolError('Ask capability was not negotiated')
-    if not isinstance(caps.get(CAPABILITY), list) or len(caps[CAPABILITY]) != 1 or not isinstance(caps[CAPABILITY][0], dict) or caps[CAPABILITY][0].get('version') != version:
-        raise ProtocolError('Ask capability was not negotiated')
-    for name, entries in caps.items():
-        if (not _has_capability_version(business, name, version)
-                or not _has_capability_version(platform, name, version)
-                or not isinstance(entries, list) or len(entries) != 1
-                or not isinstance(entries[0], dict) or entries[0].get('version') != version):
-            raise ProtocolError('Unexpected negotiated capability')
+    _validate_negotiated_capabilities(
+        result,
+        business,
+        platform,
+        capability=CAPABILITY,
+        version=version,
+        invalid_message='Ask capability was not negotiated',
+        unexpected_message='Unexpected negotiated capability',
+    )
 
 
 async def ask_business(
@@ -96,7 +123,7 @@ async def ask_business(
     pairwise_user_id: str | Callable[[str], Awaitable[str]],
     signer: Signer,
     authorize_destination: Callable[[str], bool] | None = None,
-    continuation: _Continuation | None = None,
+    continuation: AskContinuation | None = None,
     operator_signer: Callable[[str, str, dict[str, str], bytes], Mapping[str, str]] | None = None,
 ) -> AskAnswer:
     """Ask a business a signed-out informational question; returned content is untrusted.
@@ -142,10 +169,10 @@ async def ask_business(
             binding = (company.identifier, company.source_url, company.protocol_version, url, platform_profile_url,
                        client_id, session.user_id, signer.key_id, hashlib.sha256(pubkey).hexdigest(),
                        _fingerprint(business), _fingerprint(platform))
-            body = {'query': query}
+            body: dict[str, Any] = {'query': query}
             meta = {'ucp-agent': {'profile': platform_profile_url}, 'idempotency-key': str(uuid.uuid4())}
             if continuation is not None:
-                if not isinstance(continuation, _Continuation):
+                if not isinstance(continuation, AskContinuation):
                     raise ValueError('Invalid Ask continuation')
                 body['conversation'] = continuation._conversation(binding)
             Draft202012Validator({'$ref': schema_url + '#/$defs/ask_request'}, registry=registry).validate(body)
