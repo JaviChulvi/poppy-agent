@@ -29,7 +29,7 @@ poppy discover vtc.com --json
 ```
 
 ```python
-from poppy_agent import PoppyError, discover
+from poppy_agent import DiscoveryError, discover
 
 try:
     company = discover("vtc.com")
@@ -37,7 +37,7 @@ try:
     print(ascii(company.organization.get("name", "")))
     print(list(company.interfaces))
     print(company.source_url)
-except PoppyError as exc:
+except DiscoveryError as exc:
     print("Discovery failed:", ascii(str(exc)))
 ```
 
@@ -66,7 +66,7 @@ python examples/local_conversation_demo.py
 
 ## 3. Enable the Hermes plugin
 
-Install `poppy-hermes` into the Python environment used by `hermes`, then enable it explicitly (Hermes 1.0.6+ disables third-party plugins until enabled):
+Install `poppy-hermes` into the Python environment used by `hermes`, then enable it explicitly. `poppy-hermes` targets Hermes Agent's Manifest v2 / `PluginContext` v2 runtime (`NousResearch/hermes-agent` `main`, post-`v1.0.6`, which disables third-party plugins until enabled and exposes `ctx.sessions`, `ctx.process_role()`, `ctx.sdk_profiles()`, and `ctx.declared_secret()`; older Hermes releases without those APIs fail closed):
 
 ```bash
 hermes plugins enable poppy
@@ -111,7 +111,7 @@ Interactive tools (`poppy_conversation`, `poppy_ask`, `poppy_catalog`, and prepa
 
 ### Policies and destination allowlists
 
-For conversations, APIs, Ask, Catalog, and Feedback, same-company endpoints work without destination allowlists; cross-host endpoints require explicit per-capability `company=destination` pairs (comma-separated; entries without `=` are ignored):
+For conversations, APIs (OpenAPI, MCP, skills), Ask, Catalog, and Feedback, same-company endpoints work without destination allowlists; cross-host endpoints require explicit per-capability `company=destination` pairs (comma-separated; entries without `=` are ignored):
 
 ```bash
 export POPPY_CONVERSATION_DESTINATIONS="company.example=chat.company.example"
@@ -166,7 +166,7 @@ All 20 variables match `integrations/hermes-plugin/plugin.yaml` and `poppy_herme
 | `POPPY_UCP_ASK_PROFILE_URL` | Optional Ask-only UCP profile HTTPS URL (overrides `POPPY_UCP_PROFILE_URL` for `poppy_ask`, does not enable `poppy_catalog`). |
 | `POPPY_HANDOFF_DOMAINS` | Comma-separated company domains permitted to initiate human handoff. |
 | `POPPY_CONVERSATION_DESTINATIONS` | Comma-separated `company=destination` allowlist for cross-host conversation endpoints. |
-| `POPPY_API_DESTINATIONS` | Comma-separated `company=destination` allowlist for cross-host OpenAPI/skill endpoints (initial website pages must stay on the company domain; redirect targets are authorized via `POPPY_READ_ONLY_PAGES`). |
+| `POPPY_API_DESTINATIONS` | Comma-separated `company=destination` allowlist for cross-host OpenAPI, MCP, and skill endpoints (initial website pages must stay on the company domain; redirect targets are authorized via `POPPY_READ_ONLY_PAGES`). |
 | `POPPY_AUTH_DESTINATIONS` | Optional restrictive `company=destination` allowlist for OAuth endpoints (when set, applies to all OAuth hosts for that company, including same-host endpoints). |
 | `POPPY_ASK_DESTINATIONS` | Comma-separated `company=destination` allowlist for cross-host UCP Ask endpoints. |
 | `POPPY_CATALOG_DESTINATIONS` | Comma-separated `company=destination` allowlist for cross-host UCP Catalog endpoints. |
@@ -182,7 +182,7 @@ All 20 variables match `integrations/hermes-plugin/plugin.yaml` and `poppy_herme
 - **`Private key directory is not private` or `Private key file is not private`:** ensure the key's parent directory is owned by your user with no group/other permissions (`chmod 700 ~/.local/state/poppy-agent`) and the key file has no group/other permissions (`chmod 600 ~/.local/state/poppy-agent/identity.pem`). Never store the private key inside a public web directory or `/tmp`.
 - **`POPPY_STATE_DIR is required in multi-profile mode`:** when Hermes serves routed/multiplexed profiles, assign a distinct owner-only (`0700`) `POPPY_STATE_DIR` per profile so pairwise IDs and OAuth tokens stay isolated.
 - **`verify-identity` fails with redirect, JWKS domain, or metadata errors:** ensure `client.json` and `jwks.json` return HTTP 200 directly over public HTTPS on the same domain (no `301`/`302` redirects), `client_id` matches the fetched URL exactly, `token_endpoint_auth_method` is `"private_key_jwt"`, and `jwks.json` publishes valid public signing keys without private fields.
-- **Cross-host destination refused:** add `company.example=target-host.example` to the matching `POPPY_*_DESTINATIONS` variable for that capability (`CONVERSATION`, `API`, `AUTH`, `ASK`, `CATALOG`, or `FEEDBACK`).
+- **Cross-host destination refused:** add `company.example=target-host.example` to the matching `POPPY_*_DESTINATIONS` variable for that capability (`CONVERSATION`, `API` for OpenAPI/MCP/skills, `AUTH`, `ASK`, `CATALOG`, or `FEEDBACK`).
 
 ## Security model
 

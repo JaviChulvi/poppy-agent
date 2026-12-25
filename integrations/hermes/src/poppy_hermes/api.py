@@ -41,8 +41,18 @@ def _bounded(value, *, items=4, chars=600, depth=0):
 
 
 class APIHost(_LoopHost):
-    def __init__(self, *, profile_name: str | None = None):
-        super().__init__(profile_name=profile_name)
+    def __init__(
+        self,
+        *,
+        profile_name: str | None = None,
+        config_reader: Any = None,
+        multi_profile_check: Any = None,
+    ):
+        super().__init__(
+            profile_name=profile_name,
+            config_reader=config_reader,
+            multi_profile_check=multi_profile_check,
+        )
         self.sessions: dict[str, Any] = {}
         self.lock = asyncio.Lock()
 

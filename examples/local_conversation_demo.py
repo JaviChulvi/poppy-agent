@@ -30,7 +30,7 @@ from cryptography.x509.oid import NameOID
 import poppy_agent
 import poppy_agent.session as session_module
 from poppy_agent import discover_async
-from poppy_agent.conversation import SignedOutConversation, Signer
+from poppy_agent.conversation import EventPage, SignedOutConversation, Signer
 
 DEMO_DOMAIN = "demo-shop.example"
 CLIENT_ID = "https://agent.example/client.json"
@@ -259,6 +259,7 @@ async def run_demo() -> None:
                     enable_operations=True,
                 ) as conv:
                     page = await conv.send("Please exchange order #42 to size Medium.", wait=0)
+                    assert isinstance(page, EventPage)
                     reply = page.events[0]["message"]["text"]
                     print(f"2. Company replied: {reply}")
                     conv.acknowledge_events()

@@ -15,7 +15,7 @@ import time
 from collections.abc import AsyncIterator, Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, TypedDict
 from urllib.parse import unquote, urljoin, urlsplit
@@ -104,6 +104,32 @@ _rate_lock = threading.Lock()
 _rate_checks = 0
 _MAX_RETRY_AFTER = 86400
 _MAX_JSON_DEPTH = 64
+_RFC3339_RE = re.compile(
+    r"^([0-9]{4})-([0-9]{2})-([0-9]{2})[Tt]([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.([0-9]+))?([Zz]|[+-][0-9]{2}:[0-9]{2})$",
+    re.ASCII,
+)
+
+
+def _parse_rfc3339(value: Any) -> datetime:
+    """Parse a strict RFC 3339 timestamp with explicit timezone across Python 3.10–3.14."""
+    if not isinstance(value, str):
+        raise ValueError("Invalid RFC 3339 timestamp")
+    match = _RFC3339_RE.fullmatch(value)
+    if match is None:
+        raise ValueError("Invalid RFC 3339 timestamp")
+    year, month, day, hour, minute, second = (int(match.group(i)) for i in range(1, 7))
+    frac = match.group(7)
+    microsecond = int(frac[:6].ljust(6, "0")) if frac else 0
+    tz_raw = match.group(8)
+    if tz_raw in ("Z", "z"):
+        tz = timezone.utc
+    else:
+        sign = 1 if tz_raw[0] == "+" else -1
+        tz_h, tz_m = int(tz_raw[1:3]), int(tz_raw[4:6])
+        if tz_h > 23 or tz_m > 59:
+            raise ValueError("Invalid RFC 3339 timezone offset")
+        tz = timezone(timedelta(hours=sign * tz_h, minutes=sign * tz_m))
+    return datetime(year, month, day, hour, minute, second, microsecond, tzinfo=tz)
 
 
 def _rate_limited(url, retry_after=None):

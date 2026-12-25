@@ -490,6 +490,7 @@ class SessionResponse:
     auth_error: str | None = None
     required_scope: str | None = None
     resource_metadata: str | None = None
+    retry_after: int | float | None = None
 
 
 def _validate_task_coverage(data, company):
@@ -552,10 +553,9 @@ def _normalize_task_key(text: str) -> str:
 
 
 def _parse_operation_expiry(value: str) -> datetime:
-    expiry = datetime.fromisoformat(value.replace('Z', '+00:00'))
-    if expiry.tzinfo is None:
-        raise ValueError('Operation expiry must include timezone')
-    return expiry
+    from . import _parse_rfc3339
+
+    return _parse_rfc3339(value)
 
 
 def _validate_operation_object(operation: Any) -> tuple[dict[str, Any], datetime]:
@@ -696,8 +696,18 @@ class _OperationState:
             return None, None
         return copy.deepcopy(self.current), copy.deepcopy(self.payload)
 
-    def is_current(self, preview: dict[str, Any], *, owner: tuple[Any, ...], expected_payload: Any = None, check_payload: bool = False) -> bool:
+    def is_current(
+        self,
+        preview: dict[str, Any],
+        *,
+        owner: tuple[Any, ...],
+        expected_payload: Any = None,
+        check_payload: bool = False,
+        block_if_any_uncertain: bool = False,
+    ) -> bool:
         if self.current != preview or self.binding != owner:
+            return False
+        if block_if_any_uncertain and self.uncertain:
             return False
         if check_payload and self.payload != expected_payload:
             return False
@@ -882,6 +892,11 @@ async def _signed_request(
                 mcp_on_headers(response.headers)
             if response.status_code == 429:
                 _raise_rate_limit(origin, response)
+            if mcp_body is not None and response.status_code == 503:
+                raw_retry = response.headers.get('retry-after', '')
+                delay = _retry_delay(raw_retry) if isinstance(raw_retry, str) else None
+                retry_after = _rate_limited(origin, delay) if delay is not None and delay > 0 else None
+                return SessionResponse(response.status_code, None, None if tokens else dict(response.headers), retry_after=retry_after)
             _assert_identity_encoding(response, ProtocolError('Compressed response is not supported', status_code=response.status_code))
             if (mcp_body is not None and response.status_code == 200
                     and response.headers.get('content-type', '').lower().split(';')[0].strip() == 'text/event-stream'):

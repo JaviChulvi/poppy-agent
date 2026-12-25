@@ -28,7 +28,7 @@ import poppy_agent.session as session_module
 from poppy_agent import DiscoveryError, DiscoveryResult, __version__
 from poppy_agent._ask_result import _TOKEN as _ASK_TOKEN
 from poppy_agent.ask import AskAnswer, AskContinuation
-from poppy_agent.conversation import OutcomeUnknown, Signer
+from poppy_agent.conversation import EventPage, OutcomeUnknown, Signer
 from poppy_agent.identity import create_static_identity, read_private_key_bytes
 from poppy_agent.oauth import DirectSignIn, OAuthError, Tokens
 
@@ -1070,7 +1070,16 @@ def test_runnable_examples_coverage(monkeypatch, tmp_path: Path, capsys):
 
             class _FakeConv:
                 async def send(self, _text: str):
-                    return SimpleNamespace(events=[{"id": "e1"}])
+                    return EventPage({
+                        "conversation_id": "cnv-1",
+                        "events": [{"id": "e1"}],
+                        "cursor": "c1",
+                        "has_more": False,
+                        "working": False,
+                        "closed": False,
+                        "handoff": "none",
+                        "responder": "agent",
+                    })
 
                 def acknowledge_events(self) -> None:
                     order.append("ack")

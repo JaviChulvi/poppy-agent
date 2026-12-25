@@ -519,10 +519,22 @@ def _valid_review_code(code, review):
             and secrets.compare_digest(code, review['code']))
 
 
+def _is_non_default_profile(profile_name: str | None) -> bool:
+    return isinstance(profile_name, str) and bool(profile_name) and profile_name != "default"
+
+
 class _LoopHost:
     """Own one background asyncio event loop with clean idempotent shutdown."""
-    def __init__(self, *, profile_name: str | None = None):
+    def __init__(
+        self,
+        *,
+        profile_name: str | None = None,
+        config_reader: Any = None,
+        multi_profile_check: Any = None,
+    ):
         self.profile_name = profile_name if isinstance(profile_name, str) and profile_name else None
+        self._config_reader = config_reader
+        self._multi_profile_check = multi_profile_check
         self.loop = asyncio.new_event_loop()
         self._close_lock = threading.Lock()
         self._closing = False
@@ -585,8 +597,13 @@ class _LoopHost:
 
     def _run(self, coro):
         try:
-            snapshot = {name: _get_config(name) for name in _CONFIG_VARS}
-            multiplexed = _is_multiplexed()
+            reader = self._config_reader if callable(self._config_reader) else _get_config
+            snapshot = {name: reader(name) for name in _CONFIG_VARS}
+            multiplexed = (
+                _is_multiplexed()
+                or _is_non_default_profile(self.profile_name)
+                or (bool(self._multi_profile_check()) if callable(self._multi_profile_check) else False)
+            )
             hermes_home = _hermes_home()
             scope_key = _build_scope_key(snapshot, multiplexed, hermes_home, self.profile_name)
         except BaseException:
@@ -678,8 +695,19 @@ class _LoopHost:
 
 class Host(_LoopHost):
     """Own live sessions on one loop; opaque handles expire when Hermes restarts."""
-    def __init__(self, *, authorize_coverage=None, profile_name: str | None = None):
-        super().__init__(profile_name=profile_name)
+    def __init__(
+        self,
+        *,
+        authorize_coverage=None,
+        profile_name: str | None = None,
+        config_reader: Any = None,
+        multi_profile_check: Any = None,
+    ):
+        super().__init__(
+            profile_name=profile_name,
+            config_reader=config_reader,
+            multi_profile_check=multi_profile_check,
+        )
         self.authorize_coverage = authorize_coverage
         self.sessions: dict[str, Any] = {}
         self.session_locks: dict[str, asyncio.Lock] = {}

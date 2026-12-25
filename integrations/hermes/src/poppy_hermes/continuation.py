@@ -264,7 +264,8 @@ class _DirectClaim:
                 or (old.get('child_id') is not None and child != old['child_id'])
                 or notification not in {'none': {'none', 'sending'}, 'sending': {'sending', 'sent'}, 'sent': {'sent'}}[old['parent_notification']]
                 or (intent is not None and (not isinstance(intent, dict) or set(intent) != {'operation', 'id'}
-                    or intent.get('operation') not in ('open', 'send', 'close', 'decline')
+                    or intent.get('operation') not in ('open', 'send', 'read', 'close', 'decline')
+                    or (intent.get('operation') == 'read' and status not in ('open', 'draining'))
                     or not isinstance(intent.get('id'), str) or not intent['id']))
                 or (status == 'opening' and (not isinstance(intent, dict) or intent.get('operation') != 'open'))
                 or (previous == 'opening' and status == 'opening' and intent != old.get('intent'))

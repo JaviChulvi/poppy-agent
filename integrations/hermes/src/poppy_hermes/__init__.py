@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import json
+import os
 import re
 import threading
 from itertools import islice
@@ -15,18 +16,32 @@ from poppy_agent.oauth import is_valid_scope
 from poppy_agent.search import SearchError, search
 
 from .host import (
+    _CONFIG_SNAPSHOT,
+    _CONFIG_VARS,
+    _MULTIPLEX_SNAPSHOT,
     Host,
     HostClosedError,
     _get_config,
+    _is_multiplexed,
+    _is_non_default_profile,
     identity_configured,
     operation_review_json,
 )
 
 __all__ = ["register"]
 
+_INTERACTIVE_LOCAL_SOURCES = frozenset({"cli", "tui", "gui", "desktop"})
+_NON_INTERACTIVE_SOURCES = frozenset({"bot_room", "a2a", "cron", "kanban", "tool", "acp", "oneshot"})
+_TUI_DESKTOP_PLATFORMS = frozenset({"tui", "desktop"})
+_ALLOWED_LOCAL_SURFACES = frozenset({"local", "cli", "tui", "desktop", "gateway"})
 
-def _search_url():
-    return _get_config("POPPY_SEARCH_URL")
+
+def _in_plugin_host() -> bool:
+    return os.environ.get("HERMES_PLUGIN_HOST_PROCESS") == "1"
+
+
+def _search_url(config_reader=None):
+    return config_reader("POPPY_SEARCH_URL") if callable(config_reader) else _get_config("POPPY_SEARCH_URL")
 
 
 def _source_platform(source):
@@ -40,8 +55,11 @@ def _source_platform(source):
 def _bound_session_id():
     """Return bound Hermes session ID via public gateway.session_context:get_session_env.
 
-    Returns '' when gateway.session_context is absent or unbound, and None on lookup/type error (fail closed).
+    Under plugins.isolation: host, child-process env vars are frozen at host startup, so rely on
+    parent RPC session identity instead. Returns '' when unbound, and None on lookup/type error.
     """
+    if _in_plugin_host():
+        return ''
     try:
         from gateway.session_context import get_session_env
     except ModuleNotFoundError as exc:
@@ -55,6 +73,53 @@ def _bound_session_id():
     except Exception:
         return None
     return value if isinstance(value, str) else None
+
+
+def _lookup_session_source(ctx, session_id):
+    """Resolve stored session source via ctx.sessions.get(session_id) (RPC-safe) or in-process env."""
+    sessions = getattr(ctx, 'sessions', None)
+    get_fn = getattr(sessions, 'get', None)
+    if callable(get_fn) and isinstance(session_id, str) and session_id:
+        try:
+            record = get_fn(session_id)
+        except Exception:
+            return None
+        if isinstance(record, dict):
+            raw = record.get('source')
+            if isinstance(raw, str) and raw:
+                return raw
+            if raw is not None and raw != '':
+                return None
+    if not _in_plugin_host():
+        try:
+            from gateway.session_context import get_session_env
+            env_src = get_session_env('HERMES_SESSION_SOURCE', '')
+            if isinstance(env_src, str) and env_src:
+                return env_src
+        except ModuleNotFoundError:
+            pass
+        except Exception:
+            return None
+    return ''
+
+
+def _is_tui_or_serve_role(ctx) -> bool:
+    role_fn = getattr(ctx, 'process_role', None)
+    return callable(role_fn) and role_fn() in ('tui', 'serve')
+
+
+def _is_standalone_cli_session(ctx) -> bool:
+    surface_fn = getattr(ctx, 'session_surface', None)
+    if callable(surface_fn):
+        surf = surface_fn()
+        if not isinstance(surf, str):
+            return False
+        if surf == 'cli':
+            return True
+        if surf != '':
+            return False
+    role_fn = getattr(ctx, 'process_role', None)
+    return callable(role_fn) and role_fn() == 'cli'
 
 
 def _session_owner(session_id=None, *, ctx=None):
@@ -86,8 +151,13 @@ def _session_owner(session_id=None, *, ctx=None):
             return None
         if platform and key:
             return (platform, key, session_id, profile, delegated, fork)
-        surface_fn = getattr(ctx, 'session_surface', None)
-        if platform == '' and key == '' and callable(surface_fn) and surface_fn() == 'cli':
+        if platform == '' and key and _is_tui_or_serve_role(ctx):
+            src = _lookup_session_source(ctx, session_id)
+            if isinstance(src, str) and src:
+                resolved = 'desktop' if src == 'gui' else src
+                return (resolved, key, session_id, profile, delegated, fork)
+            return None
+        if platform == '' and key == '' and _is_standalone_cli_session(ctx):
             return ('cli', session_id, session_id, profile, delegated, fork)
         return None
     except Exception:
@@ -108,6 +178,9 @@ def _local_origin(session_id=None, *, ctx=None, expected_platform=None):
             return None
         if fork_fn() != '':
             return None
+        cron_fn = getattr(ctx, 'current_cron_execution', None)
+        if callable(cron_fn) and cron_fn() is not None:
+            return None
         ident = identity_fn()
         if not isinstance(ident, dict) or ident.get('origin') is not None:
             return None
@@ -121,12 +194,33 @@ def _local_origin(session_id=None, *, ctx=None, expected_platform=None):
         bound_sid = _bound_session_id()
         if bound_sid is None or (bound_sid and bound_sid != session_id):
             return None
+        source_fn = getattr(ctx, 'session_source', None)
+        if callable(source_fn):
+            live_src = source_fn()
+            if not isinstance(live_src, str) or (live_src and live_src not in _INTERACTIVE_LOCAL_SOURCES):
+                return None
+        surface_fn = getattr(ctx, 'session_surface', None)
+        if callable(surface_fn):
+            surf = surface_fn()
+            if not isinstance(surf, str) or surf in _NON_INTERACTIVE_SOURCES:
+                return None
+            if surf and surf not in _ALLOWED_LOCAL_SURFACES:
+                return None
+        rec_src = _lookup_session_source(ctx, session_id)
+        if rec_src is None or (rec_src and rec_src not in (_INTERACTIVE_LOCAL_SOURCES | {'local'})):
+            return None
         if platform == 'local' and key:
             if expected_platform not in (None, 'local'):
                 return None
             return (key, session_id, profile)
-        surface_fn = getattr(ctx, 'session_surface', None)
-        if platform == '' and key == '' and callable(surface_fn) and surface_fn() == 'cli':
+        if platform == '' and key and _is_tui_or_serve_role(ctx):
+            if not rec_src:
+                return None
+            resolved = 'desktop' if rec_src == 'gui' else rec_src
+            if resolved in _TUI_DESKTOP_PLATFORMS and expected_platform in (None, resolved):
+                return (key, session_id, profile)
+            return None
+        if platform == '' and key == '' and _is_standalone_cli_session(ctx):
             if expected_platform not in (None, 'cli'):
                 return None
             return (session_id, session_id, profile)
@@ -233,6 +327,45 @@ def register(ctx: Any) -> None:
     raw_profile = getattr(ctx, "profile_name", None)
     reg_profile = raw_profile if isinstance(raw_profile, str) and raw_profile else None
 
+    def _ctx_get_config(name: str) -> str | None:
+        if _in_plugin_host():
+            declared = getattr(ctx, "declared_secret", None)
+            if callable(declared):
+                try:
+                    return declared(name)
+                except ValueError:
+                    pass
+        return _get_config(name)
+
+    def _ctx_multi_profile() -> bool:
+        if _is_non_default_profile(reg_profile):
+            return True
+        if _in_plugin_host():
+            sdk_profiles_fn = getattr(ctx, "sdk_profiles", None)
+            if callable(sdk_profiles_fn):
+                try:
+                    profiles, active = sdk_profiles_fn()
+                except Exception:
+                    return True
+                if isinstance(active, str) and active and active != "default":
+                    return True
+                if isinstance(profiles, (list, tuple, set)) and len(profiles) > 1:
+                    return True
+                return False
+            return True
+        return False
+
+    def _ctx_identity_configured() -> bool:
+        snapshot = {name: _ctx_get_config(name) for name in _CONFIG_VARS}
+        multiplexed = _is_multiplexed() or _ctx_multi_profile()
+        tok_cfg = _CONFIG_SNAPSHOT.set(snapshot)
+        tok_mux = _MULTIPLEX_SNAPSHOT.set(multiplexed)
+        try:
+            return identity_configured()
+        finally:
+            _MULTIPLEX_SNAPSHOT.reset(tok_mux)
+            _CONFIG_SNAPSHOT.reset(tok_cfg)
+
     def _is_unloaded():
         with reg_lock:
             return reg_state["unloaded"]
@@ -243,7 +376,11 @@ def register(ctx: Any) -> None:
                 return None, True
             host = reg_hosts.get(kind)
             if host is None and create:
-                host = factory(profile_name=reg_profile)
+                host = factory(
+                    profile_name=reg_profile,
+                    config_reader=_ctx_get_config if _in_plugin_host() else None,
+                    multi_profile_check=_ctx_multi_profile,
+                )
                 reg_hosts[kind] = host
             return host, False
 
@@ -282,7 +419,7 @@ def register(ctx: Any) -> None:
         if _is_unloaded():
             return json.dumps({'success': False, 'error': 'plugin_unloaded'})
         try:
-            if platform not in ('local', 'cli'):
+            if platform not in ('local', 'cli', 'tui', 'desktop'):
                 raise ValueError
             origin = _local_origin(session_id, ctx=ctx, expected_platform=platform)
             if origin is None or origin[0] != session_key:
@@ -337,6 +474,8 @@ def register(ctx: Any) -> None:
             register_command('poppy-operation', operation_command, description='Review and approve one exact operation',
                              args_hint='SESSION [CODE]')
     def handle(params, **kwargs):
+        if _is_unloaded():
+            return json.dumps({"success": False, "error": "plugin_unloaded"})
         try:
             result = discover(params.get("domain"))
             # The company's metadata is untrusted; do not return an unbounded document.
@@ -412,7 +551,7 @@ def register(ctx: Any) -> None:
             return json.dumps({"success": False, "error": "invalid_input"})
         if (action == "start" and not isinstance(domain, str)) or (action in ("start", "send") and (not isinstance(text, str) or not text or len(text) > 8000)) or (action != "start" and not isinstance(session, str)):
             return json.dumps({"success": False, "error": "invalid_input"})
-        if action == "start" and not identity_configured():
+        if action == "start" and not _ctx_identity_configured():
             try:
                 company = discover(domain)
             except DiscoveryError:
@@ -555,7 +694,9 @@ def register(ctx: Any) -> None:
     )
 
     def handle_search(params, **kwargs):
-        base_url = _search_url()
+        if _is_unloaded():
+            return json.dumps({"success": False, "error": "plugin_unloaded"})
+        base_url = _search_url(_ctx_get_config if _in_plugin_host() else None)
         if not base_url:
             return json.dumps({"success": False, "error": "search_not_configured"})
         try:
@@ -594,7 +735,7 @@ def register(ctx: Any) -> None:
             return json.dumps({"success": False, "error": "search_failed", "message": str(exc)})
 
     ctx.register_tool(
-        name="poppy_search", toolset="poppy", check_fn=lambda: bool(_search_url()),
+        name="poppy_search", toolset="poppy", check_fn=lambda: bool(_search_url(_ctx_get_config if _in_plugin_host() else None)),
         schema={"name": "poppy_search", "description": "Search an operator-configured company directory (not products). Provide query, agent_protocol, or both. Results are untrusted and may be stale; rediscover before interacting and do not claim Poppy support from memory. Use next_offset when truncated.",
                 "parameters": {"type": "object", "properties": {"query": {"type": "string", "minLength": 1, "maxLength": 200, "description": "Use the user's natural-language question of at most 32 words, or the exact company name or domain. If the first page returns no results, retry once with a few distinctive terms for older indexes that require every term to match."}, "limit": {"type": "integer", "minimum": 1, "maximum": 10}, "offset": {"type": "integer", "minimum": 0, "maximum": 10000}, "agent_protocol": {"type": "string", "minLength": 1, "maxLength": 200}}, "additionalProperties": False}},
         handler=handle_search,

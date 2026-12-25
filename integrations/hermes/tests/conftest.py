@@ -57,3 +57,37 @@ def wrap_state():
 @pytest.fixture
 def session_ctx():
     return _session_ctx
+
+
+@pytest.fixture(autouse=True)
+def _cleanup_loop_hosts(monkeypatch):
+    """Close every _LoopHost created during a test so background threads and FDs never leak."""
+    from poppy_hermes import api as api_module
+    from poppy_hermes import host as host_module
+    from poppy_hermes import mcp as mcp_module
+
+    created: list[host_module._LoopHost] = []
+    orig_init = host_module._LoopHost.__init__
+
+    def _tracking_init(self, *args, **kwargs):
+        orig_init(self, *args, **kwargs)
+        created.append(self)
+
+    monkeypatch.setattr(host_module._LoopHost, "__init__", _tracking_init)
+    yield
+    failures: list[str] = []
+    for instance in reversed(created):
+        try:
+            closed = instance.close()
+            if closed is False:
+                failures.append(f"{type(instance).__name__}.close() timed out")
+        except Exception as exc:
+            failures.append(f"{type(instance).__name__}.close() raised {exc!r}")
+    for mod in (host_module, api_module, mcp_module):
+        close_fn = getattr(mod, "close_host", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception as exc:
+                failures.append(f"{mod.__name__}.close_host() raised {exc!r}")
+    assert not failures, "LoopHost cleanup failures: " + "; ".join(failures)

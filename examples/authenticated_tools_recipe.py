@@ -21,6 +21,7 @@ from poppy_agent.catalog import search_catalog
 from poppy_agent.conversation import (
     EventPage,
     OutcomeUnknown,
+    Response,
     SignedOutConversation,
     Signer,
 )
@@ -291,7 +292,7 @@ async def send_with_outcome_guard(
     conv: SignedOutConversation,
     text: str,
     *,
-    deliver_events: Callable[[EventPage], None],
+    deliver_events: Callable[[Response], None],
 ) -> str:
     """Send a conversation message, acknowledge only after host delivery, and guard OutcomeUnknown."""
     try:
@@ -307,7 +308,8 @@ async def send_with_outcome_guard(
         return "error"
     deliver_events(page)
     conv.acknowledge_events()
-    return f"delivered:{len(page.events)}"
+    count = len(page.events) if isinstance(page, EventPage) else 0
+    return f"delivered:{count}"
 
 
 def main() -> int:
