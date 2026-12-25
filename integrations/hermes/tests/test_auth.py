@@ -661,13 +661,13 @@ def test_feedback_real_sdk_denied_destination_then_approved(monkeypatch, tmp_pat
     from poppy_agent.conversation import Signer
     monkeypatch.setenv('POPPY_STATE_DIR', str(tmp_path))
     monkeypatch.setenv('POPPY_USER_ID', 'operator')
-    monkeypatch.setenv('POPPY_CLIENT_ID', 'client')
+    monkeypatch.setenv('POPPY_CLIENT_ID', 'https://agent.example/client')
     key = ec.generate_private_key(ec.SECP256R1())
     permitted = [False]
     async def pairwise(_): return 'user'
     def identity(*args, **kwargs):
         assert kwargs['destinations_env'] == 'POPPY_FEEDBACK_DESTINATIONS'
-        return 'client', Signer(key, 'key'), pairwise, lambda url: permitted[0]
+        return 'https://agent.example/client', Signer(key, 'key'), pairwise, lambda url: permitted[0]
     monkeypatch.setattr(auth, '_identity', identity)
     company = SimpleNamespace(protocol_version='1.0', organization={'domain': 'example.com'},
         source_url='https://example.com/.well-known/poppy.json', identifier='https://example.com',
@@ -702,10 +702,10 @@ def test_feedback_rejected_session_allows_same_reference(monkeypatch, tmp_path, 
     from poppy_agent.conversation import ProtocolError, Signer
     monkeypatch.setenv('POPPY_STATE_DIR', str(tmp_path))
     monkeypatch.setenv('POPPY_USER_ID', 'operator')
-    monkeypatch.setenv('POPPY_CLIENT_ID', 'client')
+    monkeypatch.setenv('POPPY_CLIENT_ID', 'https://agent.example/client')
     key = ec.generate_private_key(ec.SECP256R1())
     async def pairwise(_): return 'user'
-    monkeypatch.setattr(auth, '_identity', lambda *a, **kw: ('client', Signer(key, 'key'), pairwise, None))
+    monkeypatch.setattr(auth, '_identity', lambda *a, **kw: ('https://agent.example/client', Signer(key, 'key'), pairwise, None))
     company = SimpleNamespace(protocol_version='1.0', organization={'domain': 'example.com'},
         source_url='https://example.com/.well-known/poppy.json', identifier='https://example.com',
         document={'tasks': {'endpoint': 'https://example.com/tasks'}, 'apis': []})

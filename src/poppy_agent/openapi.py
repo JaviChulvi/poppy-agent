@@ -81,15 +81,17 @@ def _security_options(document, security):
     return options
 
 
-def _challenge_supported(document, security):
+def _challenge_supported(document, security, *, token_type=None):
     components = document.get('components', {})
     schemes = components.get('securitySchemes', {}) if isinstance(components, dict) else {}
     if not isinstance(security, list) or not isinstance(schemes, dict):
         return False
+    allowed = ({token_type.lower()} if isinstance(token_type, str) and token_type.lower() in ('bearer', 'dpop')
+               else {'bearer', 'dpop'})
     sessions = {name for name, scheme in schemes.items() if _session_scheme(scheme)}
     bearers = {name for name, scheme in schemes.items() if isinstance(scheme, dict)
                and scheme.get('type') == 'http' and isinstance(scheme.get('scheme'), str)
-               and scheme['scheme'].lower() == 'bearer'}
+               and scheme['scheme'].lower() in allowed}
     session_branch = any(isinstance(option, dict) and len(option) == 1
                          and next(iter(option), None) in sessions and next(iter(option.values())) == []
                          for option in security)
@@ -245,18 +247,22 @@ def _within_size(value, limit):
 
 
 def _validate_parameter(document, item, *, is_30, allowed):
-    if item.get("in") == "header" and item["name"].lower() == "poppy-version":
-        schema = _resolve_local_ref(document, item.get("schema"), "schemas", is_30=is_30)
-        if (not isinstance(schema, dict) or schema.get("type") != "string"
-                or set(schema) - {"type", "pattern", "enum", "minLength", "maxLength", "description", "default", "example"}):
-            raise OpenAPIError("Unsupported Poppy-Version constraint")
-        if not _within_size(schema, _MAX_PARAM_BYTES) or len(json.dumps(schema, ensure_ascii=True)) > _MAX_PARAM_BYTES:
-            raise OpenAPIError("Parameter definition too large")
-        try:
-            jsonschema.Draft202012Validator.check_schema(schema)
-        except (jsonschema.exceptions.SchemaError, re.error, OverflowError, RecursionError) as exc:
-            raise OpenAPIError("Unsupported Poppy-Version constraint") from exc
-        return ("poppy-version", schema)
+    if item.get("in") == "header":
+        if item["name"].lower() == "poppy-version":
+            schema = _resolve_local_ref(document, item.get("schema"), "schemas", is_30=is_30)
+            if (not isinstance(schema, dict) or schema.get("type") != "string"
+                    or set(schema) - {"type", "pattern", "enum", "minLength", "maxLength", "description", "default", "example"}):
+                raise OpenAPIError("Unsupported Poppy-Version constraint")
+            if not _within_size(schema, _MAX_PARAM_BYTES) or len(json.dumps(schema, ensure_ascii=True)) > _MAX_PARAM_BYTES:
+                raise OpenAPIError("Parameter definition too large")
+            try:
+                jsonschema.Draft202012Validator.check_schema(schema)
+            except (jsonschema.exceptions.SchemaError, re.error, OverflowError, RecursionError) as exc:
+                raise OpenAPIError("Unsupported Poppy-Version constraint") from exc
+            return ("poppy-version", schema)
+        if item.get("required") is True or not re.fullmatch(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,100}", item["name"]):
+            raise OpenAPIError("Unsupported parameter")
+        return ("ignored-header",)
     if item.get("in") not in ("path", "query"):
         raise OpenAPIError("Unsupported parameter")
     name = item["name"]
@@ -323,6 +329,8 @@ def _parameters_with_size(document, path, operation, version="1.0"):
     params = []
     op_bytes = 0
     for entry in merged.values():
+        if entry[0] == "ignored-header":
+            continue
         if entry[0] == "poppy-version":
             try:
                 if not jsonschema.Draft202012Validator(entry[1]).is_valid(version):
@@ -590,7 +598,10 @@ class ReadOnlyAPI:
             if not challenge and (not options or not any(option <= tokens.scopes for option in options)):
                 raise OpenAPIError('Account scope is insufficient or unsupported')
             if challenge:
-                if not _challenge_supported(self.document, security) or tokens.token_type.lower() != 'bearer':
+                token_scheme = tokens.token_type.lower() if isinstance(tokens.token_type, str) else ''
+                if (token_scheme not in ('bearer', 'dpop')
+                        or (token_scheme == 'dpop' and tokens.dpop_key is None)
+                        or not _challenge_supported(self.document, security, token_type=token_scheme)):
                     raise OpenAPIError('Unsupported Bearer alternative')
                 if not tokens.scopes <= tokens.grant_scopes:
                     raise OpenAPIError('Token exceeds its grant')
@@ -653,11 +664,23 @@ class ReadOnlyAPI:
         target = str(httpx.URL(url).copy_merge_params(query))
         if tokens is not None:
             if challenge:
+                from .session import _parse_auth_challenges
                 response = await self.session._request('GET', url, params=query,
                     authorize_url=lambda candidate: candidate == target, capture_challenge=True)
                 header = response.headers.get('www-authenticate', '') if response.headers else ''
-                match = len(header) <= 1024 and re.fullmatch(r'Bearer[ \t]+scope="([\x21\x23-\x5b\x5d-\x7e]+(?: [\x21\x23-\x5b\x5d-\x7e]+)*)"', header, re.IGNORECASE)
-                scopes = match.group(1).split(' ') if response.status_code == 401 and match else []
+                parsed = _parse_auth_challenges(header, detect_duplicates=True) if (
+                    response.status_code == 401 and isinstance(header, str) and 0 < len(header) <= 2048
+                ) else []
+                scopes: list[str] = []
+                if parsed:
+                    preferred = tokens.token_type.lower()
+                    matching = [(scheme, cparams, dups) for scheme, cparams, dups in parsed if scheme == preferred]
+                    if len(matching) == 1:
+                        _, cparams, dups = matching[0]
+                        raw_scope = cparams.get('scope') if 'scope' not in dups else None
+                        if (isinstance(raw_scope, str)
+                                and re.fullmatch(r'[\x21\x23-\x5b\x5d-\x7e]+(?: [\x21\x23-\x5b\x5d-\x7e]+)*', raw_scope)):
+                            scopes = raw_scope.split(' ')
                 if not scopes or len(scopes) != len(set(scopes)) or set(scopes) != tokens.scopes:
                     raise OpenAPIError('Bearer challenge or token scope is unsupported')
                 await _authorize_url(target, lambda candidate: authorize_account(candidate, frozenset(scopes)))

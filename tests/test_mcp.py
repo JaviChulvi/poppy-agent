@@ -178,7 +178,7 @@ def test_sse_chunks_are_processed_once_and_bounded(monkeypatch):
         final = ('data: '+json.dumps({'jsonrpc': '2.0', 'id': body['id'], 'result': {}})+'\r\n\r\n').encode()
         return httpx.Response(200, stream=Chunks(event * 300 + final), headers={'content-type': 'text/event-stream'})
     monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
-    monkeypatch.setattr(module.json, 'loads', loads)
+    monkeypatch.setattr(json, 'loads', loads)
     async def run():
         async with SignedOutSession('example.com', client_id='https://agent.example/client', pairwise_user_id='user', signer=Signer(ec.generate_private_key(ec.SECP256R1()), 'key')) as s:
             await s.task_coverage()
@@ -502,15 +502,16 @@ def test_account_mcp_binding_lifecycle_and_no_tool_nonce_retry(monkeypatch):
             assert client.mcp_session == 'remote'
             with pytest.raises(ValueError): await client.detach_account()
             await client.list_tools()
-            with pytest.raises(ProtocolError, match='not retried'):
+            with pytest.raises(ProtocolError) as err:
                 await client.call_tool('plan_trip_gear', {'weather': 'rain'})
+            assert err.value.status_code == 401 and err.value.code == 'use_dpop_nonce'
             token.user_id = 'other'
             with pytest.raises(ProtocolError, match='binding changed'): await client.list_tools()
             token.user_id = 'user'
             await client.close()
             await client.detach_account()
     asyncio.run(run())
-    assert seen == ['server/discover', 'initialize', 'initialize', 'notifications/initialized', 'tools/list', 'tools/call', 'close']
+    assert seen == ['server/discover', 'initialize', 'initialize', 'notifications/initialized', 'tools/list', 'tools/call', 'tools/call', 'close']
     assert len(approvals) == len(seen)
 
 
@@ -627,9 +628,7 @@ def test_dpop_nonce_is_reused_across_mcp_requests_without_replaying_tools(monkey
             await client.attach_account(token, required_scopes={'read'}, authorize_account=lambda *args: True)
             await client.connect()
             await client.list_tools()
-            with pytest.raises(ProtocolError, match='not retried'): await client.call_tool('read', {})
-            assert state['tools'] == 1
-            await client.call_tool('read', {})
+            assert await client.call_tool('read', {}) == {'content': []}
             assert state['tools'] == 2
             await client.close()
             await client.detach_account()
@@ -762,7 +761,7 @@ def test_mcp_failed_rediscovery_preserves_version_unsupported_and_invalidates_cl
     (403, {}, json.dumps({'error': 'extension_required', 'extension': 'example.com/custom'}).encode(), 'extension_required', 'example.com/custom', None, None),
     (401, {'www-authenticate': 'Bearer error="invalid_token", scope="orders:read", resource_metadata="https://example.com/.well-known/oauth-protected-resource/mcp"'}, b'', 'invalid_token', None, 'orders:read', 'https://example.com/.well-known/oauth-protected-resource/mcp'),
     (403, {'www-authenticate': 'Bearer ERROR=insufficient_scope, Scope="orders:write"'}, b'denied', 'insufficient_scope', None, 'orders:write', None),
-    (401, {'www-authenticate': 'Basic realm="legacy", scope="wrong", Bearer scope="right", resource_metadata="https://example.com/.well-known/oauth-protected-resource/mcp"'}, b'', 'mcp_http_error', None, 'right', 'https://example.com/.well-known/oauth-protected-resource/mcp'),
+    (401, {'www-authenticate': 'Basic realm="legacy", scope="wrong", Bearer scope="right", resource_metadata="https://example.com/.well-known/oauth-protected-resource/mcp"'}, b'', 'insufficient_scope', None, 'right', 'https://example.com/.well-known/oauth-protected-resource/mcp'),
 ])
 def test_mcp_surfaces_auth_challenges_and_extension_required(monkeypatch, status, headers, body, expected_code, expected_ext, expected_scope, expected_meta):
     endpoint = 'https://example.com/mcp'

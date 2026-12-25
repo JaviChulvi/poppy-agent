@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 
+from .conversation import _is_https_link
+
 _RFC3339 = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$")
 _TOKEN = object()
 
@@ -90,11 +92,14 @@ def parse_ask_response(data, *, binding):
     links = data.get("links", [])
     if not isinstance(links, list):
         raise ValueError("Invalid Ask links")
+    safe_links = []
     for link in links:
         if not isinstance(link, dict) or any(not isinstance(link.get(k), str) for k in ("type", "url")):
             raise ValueError("Invalid Ask link")
         if any(k in link and not isinstance(link[k], str) for k in ("title", "id")):
             raise ValueError("Invalid Ask link")
+        if _is_https_link(link["url"]):
+            safe_links.append(copy.deepcopy(link))
 
     continuation = None
     if "conversation" in data:
@@ -111,4 +116,4 @@ def parse_ask_response(data, *, binding):
             except ValueError as exc:
                 raise ValueError("Invalid Ask conversation expiry") from exc
         continuation = _Continuation(_TOKEN, conversation["id"], expires, binding)
-    return AskAnswer(answer["plain"], copy.deepcopy(messages), copy.deepcopy(links), continuation)
+    return AskAnswer(answer["plain"], copy.deepcopy(messages), safe_links, continuation)

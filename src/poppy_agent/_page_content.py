@@ -18,17 +18,86 @@ class _VisibleText(HTMLParser):
     _ignored = frozenset({'script', 'style', 'template', 'noscript', 'svg', 'canvas', 'head'})
     _block = frozenset({'address', 'article', 'aside', 'blockquote', 'br', 'div', 'dl', 'dt', 'dd', 'footer', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'header', 'hr', 'li', 'main', 'nav', 'p', 'pre', 'section', 'table', 'td', 'th', 'tr'})
     _void = frozenset({'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr'})
+    _optional_end = frozenset({'p', 'li', 'dt', 'dd', 'option', 'optgroup', 'tr', 'td', 'th', 'thead', 'tbody', 'tfoot', 'colgroup', 'rt', 'rp', 'rb', 'rtc'})
+    _p_close = frozenset({
+        'address', 'article', 'aside', 'blockquote', 'dd', 'details', 'dialog', 'div', 'dl',
+        'dt', 'fieldset', 'figcaption', 'figure', 'footer', 'form', 'h1', 'h2', 'h3', 'h4',
+        'h5', 'h6', 'header', 'hgroup', 'hr', 'li', 'main', 'menu', 'nav', 'ol', 'p', 'pre',
+        'search', 'section', 'table', 'tbody', 'td', 'tfoot', 'th', 'thead', 'tr', 'ul',
+    })
+    _implied_start_close = {
+        'p': _p_close,
+        'li': frozenset({'li'}),
+        'dt': frozenset({'dt', 'dd'}),
+        'dd': frozenset({'dt', 'dd'}),
+        'option': frozenset({'option', 'optgroup'}),
+        'optgroup': frozenset({'optgroup'}),
+        'td': frozenset({'td', 'th', 'tr', 'thead', 'tbody', 'tfoot'}),
+        'th': frozenset({'td', 'th', 'tr', 'thead', 'tbody', 'tfoot'}),
+        'tr': frozenset({'tr', 'thead', 'tbody', 'tfoot'}),
+        'thead': frozenset({'thead', 'tbody', 'tfoot'}),
+        'tbody': frozenset({'thead', 'tbody', 'tfoot'}),
+        'tfoot': frozenset({'thead', 'tbody', 'tfoot'}),
+        'rb': frozenset({'rb', 'rtc'}),
+        'rtc': frozenset({'rb', 'rtc'}),
+        'rt': frozenset({'rb', 'rt', 'rp', 'rtc'}),
+        'rp': frozenset({'rb', 'rt', 'rp', 'rtc'}),
+    }
+    _parent_closes = {
+        'ul': frozenset({'li'}),
+        'ol': frozenset({'li'}),
+        'menu': frozenset({'li'}),
+        'dl': frozenset({'dt', 'dd'}),
+        'optgroup': frozenset({'option'}),
+        'select': frozenset({'option', 'optgroup'}),
+        'tr': frozenset({'td', 'th'}),
+        'thead': frozenset({'td', 'th', 'tr'}),
+        'tbody': frozenset({'td', 'th', 'tr'}),
+        'tfoot': frozenset({'td', 'th', 'tr'}),
+        'table': frozenset({'td', 'th', 'tr', 'thead', 'tbody', 'tfoot', 'colgroup'}),
+        'ruby': frozenset({'rb', 'rt', 'rp', 'rtc'}),
+    }
+    _p_parent_end = (_p_close - {'hr', 'p'}) | frozenset({'body', 'html', 'li', 'dd', 'dt', 'td', 'th'})
 
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.hidden = []
+        self._hidden_counts: dict[str, int] = {}
         self.in_title = False
         self.titles = []
         self.parts = []
 
+    def _push_hidden(self, tag):
+        self.hidden.append(tag)
+        self._hidden_counts[tag] = self._hidden_counts.get(tag, 0) + 1
+
+    def _pop_hidden(self):
+        popped = self.hidden.pop()
+        remaining = self._hidden_counts.get(popped, 1) - 1
+        if remaining > 0:
+            self._hidden_counts[popped] = remaining
+        else:
+            self._hidden_counts.pop(popped, None)
+
+    def _close_implied_by_start(self, tag):
+        while self.hidden:
+            top = self.hidden[-1]
+            if top == 'colgroup':
+                if tag in ('col', 'template'):
+                    break
+                self._pop_hidden()
+                continue
+            closers = self._implied_start_close.get(top)
+            if closers is not None and tag in closers:
+                self._pop_hidden()
+                continue
+            break
+
     def handle_starttag(self, tag, attrs):
         if tag == 'body' and self.hidden == ['head']:
             self.hidden.clear()
+            self._hidden_counts.clear()
+        self._close_implied_by_start(tag)
         if tag == 'title' and (not self.hidden or self.hidden == ['head']):
             self.in_title = True
             return
@@ -39,7 +108,7 @@ class _VisibleText(HTMLParser):
         )
         if self.hidden or tag in self._ignored or hidden_attr:
             if tag not in self._void:
-                self.hidden.append(tag)
+                self._push_hidden(tag)
             return
         if tag in self._block:
             self.parts.append(' ')
@@ -49,8 +118,23 @@ class _VisibleText(HTMLParser):
             self.in_title = False
             return
         if self.hidden:
-            if tag == self.hidden[-1]:
-                self.hidden.pop()
+            if self._hidden_counts.get(tag):
+                if tag == self.hidden[-1]:
+                    self._pop_hidden()
+                    return
+                for i in range(len(self.hidden) - 1, -1, -1):
+                    if self.hidden[i] == tag:
+                        for _ in range(len(self.hidden) - i):
+                            self._pop_hidden()
+                        return
+                    if self.hidden[i] not in self._optional_end:
+                        return
+                return
+            closable = self._parent_closes.get(tag, frozenset())
+            if tag in self._p_parent_end:
+                closable = closable | frozenset({'p'})
+            while self.hidden and self.hidden[-1] in closable:
+                self._pop_hidden()
             return
         if tag in self._block:
             self.parts.append(' ')

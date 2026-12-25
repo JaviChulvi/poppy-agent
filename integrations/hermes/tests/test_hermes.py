@@ -2038,7 +2038,7 @@ def test_prepare_skills_configured_unsupported_version_uses_session_discovery(mo
         return SimpleNamespace(protocol_version='0.4')
     monkeypatch.setattr(session_module, 'discover_async', discover)
     monkeypatch.setattr(api, 'identity_configured', lambda: True)
-    monkeypatch.setattr(api, '_identity', lambda *a, **kw: ('client', None, 'user', None))
+    monkeypatch.setattr(api, '_identity', lambda *a, **kw: ('https://agent.example/client', None, 'user', None))
     host = api.APIHost()
     try:
         result = host.call('prepare_skills', domain='example.com')

@@ -2,10 +2,9 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 import hashlib
 import ipaddress
-import json
 import re
 import secrets
 import time
@@ -16,7 +15,8 @@ import httpx
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 
 from . import (_assert_safe_url, _authorize_url, _fetch, _is_https_url,
-               _rate_limited, _read_identity_body, _retry_delay, _safe_client)
+               _parse_json_strict, _rate_limited, _read_identity_body, _retry_delay,
+               _safe_client, _well_known_url)
 from .conversation import _b64, _jwt
 
 if TYPE_CHECKING:
@@ -44,18 +44,16 @@ def _scopes(value):
 
 
 def _url(value):
-    try:
-        p = urlsplit(value)
-        if p.scheme != 'https' or not p.hostname or p.username is not None or p.password is not None or p.port not in (None, 443) or p.fragment:
-            raise ValueError
-        return p
-    except (TypeError, ValueError):
-        raise OAuthError('invalid_metadata') from None
+    if not _is_https_url(value):
+        raise OAuthError('invalid_metadata')
+    return urlsplit(value)
 
 
 async def _resource_for_server(server, company_host, identifier, *, require_issuer=False):
-    parts = urlsplit(server)
-    metadata_url = f'{parts.scheme}://{parts.netloc}/.well-known/oauth-protected-resource' + parts.path
+    try:
+        metadata_url = _well_known_url(server, 'oauth-protected-resource')
+    except ValueError:
+        raise OAuthError('invalid_metadata') from None
     async with _safe_client() as client:
         metadata, _ = await _fetch(client, metadata_url, None, optional=True)
     if metadata is None:
@@ -103,6 +101,32 @@ class Tokens:
             raise ValueError("Invalid refresh status")
         self.refresh_status = refresh_status
         self._refresh_lock = asyncio.Lock()
+        self._dpop_nonces: dict[str, str] = {}
+
+    def dpop_nonce(self, url: str) -> str | None:
+        """Return the last cached DPoP nonce for the URL's origin, if any."""
+        try:
+            parts = urlsplit(url)
+            if not parts.scheme or not parts.netloc:
+                return None
+            return self._dpop_nonces.get(f'{parts.scheme}://{parts.netloc}')
+        except ValueError:
+            return None
+
+    def set_dpop_nonce(self, url: str, nonce: str) -> None:
+        """Cache a validated DPoP nonce for the URL's origin."""
+        if not isinstance(nonce, str) or not re.fullmatch(r'[\x21-\x7e]{1,1024}', nonce):
+            return
+        try:
+            parts = urlsplit(url)
+            if not parts.scheme or not parts.netloc:
+                return
+            origin = f'{parts.scheme}://{parts.netloc}'
+        except ValueError:
+            return
+        if origin not in self._dpop_nonces and len(self._dpop_nonces) >= 64:
+            self._dpop_nonces.pop(next(iter(self._dpop_nonces)))
+        self._dpop_nonces[origin] = nonce
 
     def bind_user(self, user_id: str) -> None:
         """Bind credentials to the host-verified pairwise user for this company."""
@@ -185,40 +209,52 @@ class _OAuthClient:
                     {'iss': self.client_id, 'sub': self.client_id, 'aud': self.company.identifier,
                      'iat': now, 'exp': now + 300, 'jti': secrets.token_urlsafe(24)}, key)
 
-    async def _post(self, endpoint, data, *, dpop_key=None, expected_status=None):
+    async def _prepare_endpoint(self, endpoint: Any) -> str:
         _url(endpoint)
         await _assert_safe_url(endpoint)
         if self.authorize_destination is not None:
             await _authorize_url(endpoint, self.authorize_destination)
+        return endpoint
+
+    async def _post(self, endpoint, data, *, dpop_key=None, expected_status=None, tokens: Tokens | None = None, on_dispatch=None):
+        await self._prepare_endpoint(endpoint)
+        rate_key = "oauth:" + (self.company.identifier or "")
+        active_nonce = tokens.dpop_nonce(endpoint) if tokens is not None else None
+        if active_nonce is None:
+            active_nonce = self._nonce
         for attempt in range(2):
-            remaining = _rate_limited("oauth:" + self.company.identifier)
+            remaining = _rate_limited(rate_key)
             if remaining is None or remaining > 0:
                 raise OAuthError("retry_later", retry_after=remaining)
             headers = {'Accept-Encoding': 'identity'}
             if dpop_key:
-                headers['DPoP'] = _proof(dpop_key, 'POST', endpoint, self._nonce)
+                headers['DPoP'] = _proof(dpop_key, 'POST', endpoint, active_nonce)
             form = {**data, 'client_id': self.client_id, 'client_assertion_type': _ASSERTION, 'client_assertion': self._assertion()}
+            if on_dispatch is not None and attempt == 0:
+                on_dispatch()
             try:
                 async with self.http.stream('POST', endpoint, data=form, headers=headers, follow_redirects=False, timeout=20) as response:
                     if response.status_code == 429:
                         delay = _retry_delay(response.headers.get('retry-after', ''))
-                        remaining = _rate_limited('oauth:' + self.company.identifier, delay) if delay is not None else None
+                        remaining = _rate_limited(rate_key, delay) if delay is not None else None
                         raise OAuthError('retry_later', retry_after=remaining)
                     raw = await asyncio.wait_for(
                         _read_identity_body(response, 65536, OAuthError('invalid_response'), OAuthError('invalid_response'), strip=False),
                         timeout=20)
                     status, nonce = response.status_code, response.headers.get('DPoP-Nonce')
-                parsed = json.loads(raw) if raw else {}
+                parsed = _parse_json_strict(raw) if raw else {}
             except (httpx.TimeoutException, asyncio.TimeoutError):
                 raise OAuthError('request_timeout') from None
             except (httpx.HTTPError, ValueError, UnicodeDecodeError):
                 raise OAuthError('request_failed') from None
             if not isinstance(parsed, dict):
                 raise OAuthError('invalid_response')
-            if dpop_key and nonce and len(nonce) <= 1024:
-                self._nonce = nonce
-            if status == 400 and parsed.get('error') == 'use_dpop_nonce' and nonce and dpop_key and attempt == 0:
-                continue
+            if dpop_key and nonce and re.fullmatch(r'[\x21-\x7e]{1,1024}', nonce):
+                self._nonce = active_nonce = nonce
+                if tokens is not None:
+                    tokens.set_dpop_nonce(endpoint, nonce)
+                if status == 400 and parsed.get('error') == 'use_dpop_nonce' and attempt == 0:
+                    continue
             if status < 200 or status >= 300:
                 code = parsed.get('error') if 400 <= status < 500 else None
                 allowed = {'authorization_pending', 'slow_down', 'access_denied', 'expired_token', 'invalid_grant', 'invalid_scope', 'invalid_client', 'unauthorized_client', 'invalid_target', 'use_dpop_nonce'}
@@ -232,10 +268,14 @@ class _OAuthClient:
         supported = self.metadata.get('scopes_supported')
         return isinstance(supported, list) and 'offline_access' in supported
 
-    def _business_scopes(self, scopes):
+    def _business_scopes(self, scopes, *, validate_browser_sign_in: bool = False):
         requested = _scopes(scopes) - {'offline_access'}
         if not requested:
             raise ValueError('At least one valid scope is required')
+        if validate_browser_sign_in and 'poppy:browser-sign-in' in requested:
+            web = self.company.document.get('web')
+            if not isinstance(web, dict) or web.get('disabled') is True or not _is_https_url(web.get('browser_session_endpoint')):
+                raise OAuthError('invalid_scope')
         return requested
 
     def _wire_scope(self, scopes, *, include_offline):
@@ -288,16 +328,26 @@ class _OAuthClient:
         async with tokens._refresh_lock:
             if tokens.refresh_status != 'ready':
                 raise OAuthError({'unknown': 'refresh_outcome_unknown', 'replaced': 'refresh_token_replaced', 'revoked': 'refresh_token_revoked'}[tokens.refresh_status])
-            tokens.refresh_status = 'unknown'
+            dispatched = False
+            def mark_dispatched():
+                nonlocal dispatched
+                dispatched = True
+                tokens.refresh_status = 'unknown'
             try:
-                data = await self._post(self.metadata['token_endpoint'], form, dpop_key=tokens.dpop_key)
+                data = await self._post(self.metadata.get('token_endpoint'), form, dpop_key=tokens.dpop_key,
+                                        tokens=tokens, on_dispatch=mark_dispatched)
                 refreshed = self._tokens(data, requested, tokens.refresh_token, tokens.dpop_key, tokens.grant_scopes,
                                          resource, tokens.user_id, offline_access_granted=tokens.offline_access_granted)
             except OAuthError as exc:
-                if exc.code in {'retry_later', 'invalid_grant', 'invalid_scope', 'invalid_client', 'unauthorized_client', 'invalid_target', 'use_dpop_nonce'}:
+                if not dispatched or exc.code in {'retry_later', 'invalid_grant', 'invalid_scope', 'invalid_client', 'unauthorized_client', 'invalid_target', 'use_dpop_nonce', 'invalid_metadata'}:
                     tokens.refresh_status = 'ready'
                     raise
                 raise OAuthError('refresh_outcome_unknown') from None
+            except BaseException:
+                if not dispatched:
+                    tokens.refresh_status = 'ready'
+                raise
+            refreshed._dpop_nonces.update(tokens._dpop_nonces)
             tokens.refresh_status = 'replaced'
             return refreshed
 
@@ -311,11 +361,20 @@ class _OAuthClient:
             if tokens.refresh_status in ('replaced', 'revoked'):
                 raise OAuthError('refresh_token_' + tokens.refresh_status)
             previous = tokens.refresh_status
-            tokens.refresh_status = 'unknown'
+            dispatched = False
+            def mark_dispatched():
+                nonlocal dispatched
+                dispatched = True
+                tokens.refresh_status = 'unknown'
             try:
-                await self._post(self.metadata['revocation_endpoint'], {'token': tokens.refresh_token, 'token_type_hint': 'refresh_token'})
+                await self._post(self.metadata.get('revocation_endpoint'), {'token': tokens.refresh_token, 'token_type_hint': 'refresh_token'},
+                                 on_dispatch=mark_dispatched)
             except OAuthError as exc:
-                if exc.code in {'retry_later', 'invalid_client', 'unauthorized_client'}:
+                if not dispatched or exc.code in {'retry_later', 'invalid_client', 'unauthorized_client', 'invalid_metadata'}:
+                    tokens.refresh_status = previous
+                raise
+            except BaseException:
+                if not dispatched:
                     tokens.refresh_status = previous
                 raise
             tokens.refresh_status = 'revoked'
@@ -329,7 +388,7 @@ class DeviceSignIn(_OAuthClient):
                 raise OAuthError('sign_in_disabled')
             if _DEVICE_GRANT not in self.metadata.get('grant_types_supported', []):
                 raise OAuthError('device_sign_in_unavailable')
-            requested_scopes = self._business_scopes(scopes)
+            requested_scopes = self._business_scopes(scopes, validate_browser_sign_in=True)
             offline_requested = self._needs_offline_access()
             data = await self._post(self.metadata['device_authorization_endpoint'], {'scope': self._wire_scope(requested_scopes, include_offline=offline_requested)})
             device, user, uri = data.get('device_code'), data.get('user_code'), data.get('verification_uri')
@@ -372,8 +431,11 @@ class DeviceSignIn(_OAuthClient):
                     self._device_code = None
                 raise
             self._device_code = None
-            return self._tokens(data, self.requested_scopes, None, self.dpop_key,
-                                offline_access_requested=self._requested_offline_access)
+            issued = self._tokens(data, self.requested_scopes, None, self.dpop_key,
+                                  offline_access_requested=self._requested_offline_access)
+            if self._nonce:
+                issued.set_dpop_nonce(self.metadata['token_endpoint'], self._nonce)
+            return issued
 
 
 
@@ -445,7 +507,7 @@ class DirectSignIn(_OAuthClient):
                 raise OAuthError('sign_in_disabled')
             if 'authorization_code' not in self.metadata.get('grant_types_supported', []):
                 raise OAuthError('direct_sign_in_unavailable')
-            requested = self._business_scopes(scopes)
+            requested = self._business_scopes(scopes, validate_browser_sign_in=True)
             offline_requested = self._needs_offline_access()
             endpoint = self.metadata.get('authorization_endpoint')
             parts = _url(endpoint)
@@ -521,5 +583,75 @@ class DirectSignIn(_OAuthClient):
                 raise OAuthError('access_denied' if values['error'] == 'access_denied' else 'authorization_failed')
             data = await self._post(self.metadata['token_endpoint'], {'grant_type': 'authorization_code', 'code': values['code'],
                                     'redirect_uri': self.redirect_uri, 'code_verifier': verifier}, dpop_key=self.dpop_key)
-            return self._tokens(data, requested, None, self.dpop_key,
-                                offline_access_requested=self._requested_offline_access)
+            issued = self._tokens(data, requested, None, self.dpop_key,
+                                  offline_access_requested=self._requested_offline_access)
+            if self._nonce:
+                issued.set_dpop_nonce(self.metadata['token_endpoint'], self._nonce)
+            return issued
+
+
+def company_scopes(
+    company: DiscoveryResult,
+    *,
+    openapi_documents: Sequence[Mapping[str, Any]] = (),
+) -> dict[str, dict[str, Any]]:
+    """Merge advertised scope names, descriptions, and normalized scope_hints per Poppy 1.0 §4.7."""
+    scopes: dict[str, dict[str, Any]] = {}
+
+    def ensure(name: str) -> dict[str, Any] | None:
+        if not isinstance(name, str) or name == 'offline_access' or not _SCOPE.fullmatch(name):
+            return None
+        return scopes.setdefault(name, {'description': None, 'hint': None})
+
+    for metadata in (getattr(company, 'issuer_metadata', None), getattr(company, 'protected_resource_metadata', None)):
+        supported = metadata.get('scopes_supported') if isinstance(metadata, Mapping) else None
+        if isinstance(supported, list):
+            for name in supported:
+                ensure(name)
+
+    for doc in openapi_documents:
+        if not isinstance(doc, Mapping):
+            continue
+        components = doc.get('components')
+        schemes = components.get('securitySchemes') if isinstance(components, Mapping) else None
+        if not isinstance(schemes, Mapping):
+            continue
+        for scheme in schemes.values():
+            if not isinstance(scheme, Mapping) or scheme.get('type') != 'oauth2':
+                continue
+            flows = scheme.get('flows')
+            if not isinstance(flows, Mapping):
+                continue
+            for flow in flows.values():
+                flow_scopes = flow.get('scopes') if isinstance(flow, Mapping) else None
+                if not isinstance(flow_scopes, Mapping):
+                    continue
+                for name, desc in flow_scopes.items():
+                    entry = ensure(name)
+                    if entry is not None and isinstance(desc, str) and entry['description'] is None:
+                        entry['description'] = desc
+
+    auth = company.document.get('auth') if isinstance(getattr(company, 'document', None), Mapping) else None
+    if isinstance(auth, Mapping):
+        raw_scopes = auth.get('scopes')
+        if isinstance(raw_scopes, Mapping):
+            for name, desc in raw_scopes.items():
+                entry = ensure(name)
+                if entry is not None and isinstance(desc, str):
+                    entry['description'] = desc
+        raw_hints = auth.get('scope_hints')
+        if isinstance(raw_hints, Mapping):
+            for name, hint in raw_hints.items():
+                if not isinstance(hint, Mapping):
+                    continue
+                changes = hint.get('changes')
+                personal_data = hint.get('personal_data')
+                if not isinstance(changes, str) or not isinstance(personal_data, bool):
+                    continue
+                entry = ensure(name)
+                if entry is not None:
+                    entry['hint'] = {
+                        'changes': changes if changes in ('none', 'reversible', 'irreversible') else 'irreversible',
+                        'personal_data': personal_data,
+                    }
+    return scopes

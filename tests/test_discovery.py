@@ -106,7 +106,7 @@ def test_429_blocks_same_metadata_url_across_sync_and_async_calls(monkeypatch):
     assert discover('other.example').organization['name'] == 'Other'
 
 
-@pytest.mark.parametrize('header,expected', [('0', 0), ('not-a-date', None), ('9' * 20, None)])
+@pytest.mark.parametrize('header,expected', [('0', 0), ('not-a-date', None), ('9' * 20, 86400)])
 def test_429_untrusted_retry_after_is_safe(monkeypatch, header, expected):
     monkeypatch.setattr('poppy_agent._rate_limits', {})
     seen = []
