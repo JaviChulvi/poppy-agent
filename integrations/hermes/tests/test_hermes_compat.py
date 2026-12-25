@@ -459,20 +459,20 @@ def test_private_key_path_hardening(tmp_path):
     good_key = good_dir / 'id.pem'
     good_key.write_bytes(pem)
     good_key.chmod(0o600)
-    assert host_module._read_private_key_bytes(str(good_key)) == pem
+    assert host_module.read_private_key_bytes(str(good_key)) == pem
 
     # Group/world-readable key rejected
     bad_mode = good_dir / 'world.pem'
     bad_mode.write_bytes(pem)
     bad_mode.chmod(0o644)
     with pytest.raises(ValueError, match='not private'):
-        host_module._read_private_key_bytes(str(bad_mode))
+        host_module.read_private_key_bytes(str(bad_mode))
 
     # Symlinked key rejected
     link_key = good_dir / 'link.pem'
     link_key.symlink_to(good_key)
     with pytest.raises(OSError):
-        host_module._read_private_key_bytes(str(link_key))
+        host_module.read_private_key_bytes(str(link_key))
 
     # Non-private parent directory rejected
     open_dir = tmp_path / 'open'
@@ -482,20 +482,20 @@ def test_private_key_path_hardening(tmp_path):
     open_key.write_bytes(pem)
     open_key.chmod(0o600)
     with pytest.raises(ValueError, match='directory is not private'):
-        host_module._read_private_key_bytes(str(open_key))
+        host_module.read_private_key_bytes(str(open_key))
 
     # Symlinked parent directory rejected
     link_dir = tmp_path / 'link_dir'
     link_dir.symlink_to(good_dir)
     with pytest.raises(OSError):
-        host_module._read_private_key_bytes(str(link_dir / 'id.pem'))
+        host_module.read_private_key_bytes(str(link_dir / 'id.pem'))
 
     # Oversized key rejected
     huge_key = good_dir / 'huge.pem'
-    huge_key.write_bytes(b'x' * (host_module._MAX_PRIVATE_KEY_BYTES + 1))
+    huge_key.write_bytes(b'x' * 65537)
     huge_key.chmod(0o600)
     with pytest.raises(ValueError, match=r'not private|too large'):
-        host_module._read_private_key_bytes(str(huge_key))
+        host_module.read_private_key_bytes(str(huge_key))
 
 
 def test_host_never_staples_attributes_onto_conversation_and_blocks_output_pending_continue(monkeypatch):
@@ -1057,7 +1057,7 @@ def test_private_key_and_state_db_reject_fifo_without_blocking(tmp_path, monkeyp
     os.mkfifo(fifo_path, 0o600)
     fifo_path.chmod(0o600)
     with pytest.raises(ValueError, match='not private'):
-        host_module._read_private_key_bytes(str(fifo_path))
+        host_module.read_private_key_bytes(str(fifo_path))
 
     # Pairwise SQLite DB FIFO must also fail immediately without blocking
     key = ec.generate_private_key(ec.SECP256R1())

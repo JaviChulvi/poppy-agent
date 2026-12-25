@@ -291,3 +291,149 @@ def test_hermes_public_modules_export_valid_all():
         assert isinstance(exported, list) and exported, f"{mod_name} must define __all__"
         for name in exported:
             assert hasattr(mod, name), f"{mod_name}.__all__ lists missing attribute {name}"
+
+
+def test_identity_cli_init_static_and_host_compatibility(monkeypatch, tmp_path, capsys):
+    """poppy-hermes-identity init-static enforces multi-profile state, preserves user_id, exports absolute paths."""
+    state_dir = tmp_path / "hermes-state"
+    pub_dir = tmp_path / "public-site"
+    monkeypatch.setenv("POPPY_STATE_DIR", str(state_dir))
+    for var in host._IDENTITY_VARIABLES:
+        monkeypatch.delenv(var, raising=False)
+
+    # 1. Explicit --key-path in multiplexed mode WITHOUT POPPY_STATE_DIR must fail
+    monkeypatch.delenv("POPPY_STATE_DIR", raising=False)
+    real_is_multiplexed = host._is_multiplexed
+    monkeypatch.setattr(host, "_is_multiplexed", lambda: True)
+    assert identity_cli.main([
+        "init-static",
+        "--client-id", "https://agent.example/poppy/client.json",
+        "--out-dir", str(pub_dir),
+        "--key-path", str(tmp_path / "explicit" / "id.pem"),
+    ]) == 1
+    assert "POPPY_STATE_DIR is required" in capsys.readouterr().err
+    monkeypatch.setattr(host, "_is_multiplexed", real_is_multiplexed)
+
+    # 2. Scoped config raising UnscopedSecretError falls back cleanly (refuses multiplexed without POPPY_STATE_DIR)
+    class _UnscopedErr(Exception):
+        pass
+
+    fake_secret_scope = SimpleNamespace(
+        UnscopedSecretError=_UnscopedErr,
+        get_secret=lambda _name: (_ for _ in ()).throw(_UnscopedErr("unscoped")),
+        is_multiplex_active=lambda: True,
+    )
+    monkeypatch.setitem(sys.modules, "agent", SimpleNamespace(secret_scope=fake_secret_scope))
+    monkeypatch.setitem(sys.modules, "agent.secret_scope", fake_secret_scope)
+    assert identity_cli.main([
+        "init-static",
+        "--client-id", "https://agent.example/poppy/client.json",
+        "--out-dir", str(pub_dir),
+        "--key-path", str(tmp_path / "explicit2" / "id.pem"),
+    ]) == 1
+    assert "POPPY_STATE_DIR is required" in capsys.readouterr().err
+    monkeypatch.delitem(sys.modules, "agent.secret_scope", raising=False)
+    monkeypatch.delitem(sys.modules, "agent", raising=False)
+
+    # 3. Relative paths are exported as absolute paths and --key-id= is emitted safely
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("POPPY_STATE_DIR", "hermes-state")
+    rc = identity_cli.main([
+        "init-static",
+        "--client-id", "https://agent.example/poppy/client.json",
+        "--out-dir", "public-site",
+        "--key-id=-leading-dash",
+    ])
+    assert rc == 0
+    human_out = capsys.readouterr().out
+    assert "PRIVATE KEY" not in human_out
+    assert "--key-id=-leading-dash" in human_out
+    assert str(state_dir / "identity.pem") in human_out
+
+    # 4. Refuses overwrite without --force
+    assert identity_cli.main([
+        "init-static",
+        "--client-id", "https://agent.example/poppy/client.json",
+        "--out-dir", str(pub_dir),
+    ]) == 1
+    assert "Refusing to overwrite" in capsys.readouterr().err
+
+    # 5. --force preserves existing configured POPPY_USER_ID and rejects nonprintable --user-id
+    monkeypatch.setenv("POPPY_USER_ID", "stable-user-42")
+    assert identity_cli.main([
+        "init-static",
+        "--client-id", "https://agent.example/poppy/client.json",
+        "--out-dir", str(pub_dir),
+        "--user-id", "bad\u202euser",
+        "--force",
+    ]) == 1
+    assert "printable" in capsys.readouterr().err
+
+    assert identity_cli.main([
+        "init-static",
+        "--client-id", "https://agent.example/poppy/client.json",
+        "--out-dir", str(pub_dir),
+        "--force",
+        "--json",
+    ]) == 0
+    raw = capsys.readouterr().out
+    assert "PRIVATE KEY" not in raw
+    payload = json.loads(raw)
+    assert payload["env"]["POPPY_USER_ID"] == "stable-user-42"
+    assert payload["env"]["POPPY_KEY_PATH"] == str(state_dir / "identity.pem")
+    assert payload["env"]["POPPY_STATE_DIR"] == str(state_dir)
+
+    # 6. Generated variables are immediately accepted by poppy_hermes.host._identity
+    for env_name, env_val in payload["env"].items():
+        monkeypatch.setenv(env_name, env_val)
+    client_id, signer, _pairwise, _authorize = host._identity("company.example")
+    assert client_id == "https://agent.example/poppy/client.json"
+    assert signer.key_id == payload["identity"]["key_id"]
+
+    # 7. POPPY_STATE_DIR inside --out-dir is rejected even when --key-path is outside --out-dir
+    outer_pub = tmp_path / "outer-public"
+    nested_state = outer_pub / "hermes-private-state"
+    nested_state.mkdir(parents=True, mode=0o700)
+    nested_state.chmod(0o700)
+    separate_key = tmp_path / "separate-keys" / "id.pem"
+    monkeypatch.setenv("POPPY_STATE_DIR", str(nested_state))
+    assert identity_cli.main([
+        "init-static",
+        "--client-id", "https://agent.example/poppy/client.json",
+        "--out-dir", str(outer_pub),
+        "--key-path", str(separate_key),
+    ]) == 1
+    assert "must not be inside public_dir" in capsys.readouterr().err
+
+    # 7b. POPPY_STATE_DIR containing '..' traversal or leading '~' is rejected before normalization
+    monkeypatch.setenv("POPPY_STATE_DIR", str(nested_state / ".." / "hermes-private-state"))
+    assert identity_cli.main([
+        "init-static",
+        "--client-id", "https://agent.example/poppy/client.json",
+        "--out-dir", str(outer_pub),
+        "--key-path", str(separate_key),
+    ]) == 1
+    assert "must not contain '..'" in capsys.readouterr().err
+
+    monkeypatch.setenv("POPPY_STATE_DIR", "~/hermes-state")
+    assert identity_cli.main([
+        "init-static",
+        "--client-id", "https://agent.example/poppy/client.json",
+        "--out-dir", str(outer_pub),
+        "--key-path", str(separate_key),
+    ]) == 1
+    assert "without leading '~'" in capsys.readouterr().err
+
+    # 8. Non-printable key path emits escaped JSON immediately
+    monkeypatch.setenv("POPPY_STATE_DIR", str(state_dir))
+    ctrl_key = tmp_path / "ctrl-keys" / "k\x1b.pem"
+    assert identity_cli.main([
+        "init-static",
+        "--client-id", "https://agent.example/ctrl/client.json",
+        "--out-dir", str(tmp_path / "ctrl-pub"),
+        "--key-path", str(ctrl_key),
+    ]) == 0
+    ctrl_out = capsys.readouterr().out
+    assert "\x1b" not in ctrl_out
+    ctrl_parsed = json.loads(ctrl_out.split("\n", 1)[1])
+    assert ctrl_parsed["identity"]["client_id"] == "https://agent.example/ctrl/client.json"

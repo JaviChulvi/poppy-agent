@@ -1,19 +1,30 @@
 # poppy-hermes
 
-Separately packaged Hermes plugin for `poppy-agent` (`hermes_agent.plugins` entry point `poppy`).
+Hermes Agent plugin for the [Personal Agent Protocol](https://personalagentprotocol.org/docs/1.0/spec) (`hermes_agent.plugins` entry point `poppy`). Supports both `plugins.isolation: in_process` and `plugins.isolation: host`.
+
+## Install and enable
 
 ```bash
-python -m pip install . ./integrations/hermes
+# Latest release from PyPI
+python -m pip install poppy-hermes
 hermes plugins enable poppy
+
+# From source (includes unreleased `main` additions such as `init-static`)
+python -m pip install . ./integrations/hermes
 ```
 
-- Set `POPPY_SINGLE_USER=1` only on a single-user gateway (never multi-user).
-- Keep `poppy-hermes-identity` and `poppy-hermes-auth` in a private operator terminal isolated from the model and its tools.
-- For direct conversations, set `POPPY_TRUSTED_OPERATOR_TERMINAL=1` in **both the single-user gateway and private operator console**, only when model tools are isolated from the console, signing keys, and receipt store.
-- Run `poppy-hermes-auth --help` and `poppy-hermes-identity --help` for CLI options.
+Hermes 1.0.6+ requires enabling third-party plugins explicitly (`hermes plugins enable poppy`). An optional Manifest v2 wrapper lives at [`integrations/hermes-plugin/`](https://github.com/JaviChulvi/poppy-agent/tree/main/integrations/hermes-plugin) for `hermes plugins validate` and `hermes plugins doctor`.
 
-## Env vars
+## Tools, commands, and CLIs
 
-- **Identity & state**: `POPPY_SINGLE_USER`, `POPPY_STATE_DIR`, `POPPY_CLIENT_ID`, `POPPY_KEY_PATH`, `POPPY_KEY_ID`, `POPPY_USER_ID`
-- **Search & UCP**: `POPPY_SEARCH_URL`, `POPPY_UCP_PROFILE_URL`, `POPPY_UCP_ASK_PROFILE_URL`
-- **Policies**: `POPPY_*_DESTINATIONS` (`CONVERSATION`/`API`/`AUTH`/`ASK`/`CATALOG`/`FEEDBACK`), `POPPY_MCP_READ_ONLY`, `POPPY_READ_ONLY_PAGES`, `POPPY_HANDOFF_DOMAINS`, `POPPY_LOCAL_COVERAGE_REVIEW`, `POPPY_TRUSTED_OPERATOR_TERMINAL`
+- **Toolset `poppy`:** `poppy_discover` (zero-config), `poppy_conversation`, `poppy_ask`, `poppy_catalog`, `poppy_api`, `poppy_mcp`, and `poppy_search` (available when `POPPY_SEARCH_URL` is set).
+- **Skill & local review commands:** `poppy:known-company`, `/poppy-review`, `/poppy-operation`.
+- **Private operator CLIs:** `poppy-hermes-identity` (`init-static`, `enroll`, `status`, `rotate`, `retire`) and `poppy-hermes-auth` (`sign-in`, `direct-sign-in`, `status`, `refresh`, `read`, `mcp-read`, `feedback`, `continue-conversation`, `direct-conversation`, `disconnect`, `cleanup`, `forget`).
+
+## Security rules
+
+- Set `POPPY_SINGLE_USER=1` **only** on a single-user gateway (never multi-user); set per-profile `POPPY_STATE_DIR` in multi-profile mode.
+- Keep `poppy-hermes-identity`, `poppy-hermes-auth`, private keys, and `POPPY_STATE_DIR` isolated from model tools.
+- Set `POPPY_TRUSTED_OPERATOR_TERMINAL=1` in **both** the single-user gateway and private operator console only when model tools cannot reach the console, keys, or receipt store.
+
+See [docs/quickstart.md](https://github.com/JaviChulvi/poppy-agent/blob/main/docs/quickstart.md) for static/hosted identity setup, all 20 `POPPY_*` variables, and troubleshooting.
