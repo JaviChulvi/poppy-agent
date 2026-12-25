@@ -1,40 +1,55 @@
 import asyncio
 import hashlib
-import json
-import socket
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
-from poppy_agent.conversation import Signer
-import poppy_agent.oauth as oauth
 from poppy_hermes import auth
 from poppy_hermes.loopback import DirectLoopback
 
+import poppy_agent.oauth as oauth
+from poppy_agent.conversation import Signer
 
-def free_port():
-    with socket.socket() as sock:
-        sock.bind(('127.0.0.1', 0))
-        return sock.getsockname()[1]
+
+class _EphemeralLoopback(DirectLoopback):
+    """Bind atomically to port 0 instead of probing a free port (avoids TOCTOU races)."""
+
+    def __init__(self, captured: list[DirectLoopback] | None = None):
+        super().__init__()
+        self._captured = captured
+
+    async def open(self, port: int) -> DirectLoopback:
+        assert port == 8765
+        await super().open(0)
+        if self._captured is not None:
+            self._captured.append(self)
+        return self
+
+
+async def _wait_for_loopback(
+    task: asyncio.Task, instance: list[DirectLoopback], attr: str
+) -> DirectLoopback:
+    for _ in range(200):
+        if task.done():
+            task.result()
+            raise AssertionError("direct sign-in task finished before loopback became ready")
+        if instance and getattr(instance[0], attr) is not None:
+            return instance[0]
+        await asyncio.sleep(0.01)
+    raise TimeoutError(f"Timed out waiting for loopback.{attr}")
 
 
 @pytest.mark.parametrize('declined', [False, True])
 def test_genuine_direct_flow_with_loopback_browser(monkeypatch, tmp_path, capsys, declined):
-    port = free_port()
     client_id = 'https://agent.example/client.json'
     company = SimpleNamespace(identifier='https://merchant.example', organization={'name': 'Merchant', 'domain': 'merchant.example'},
         document={'auth': {}}, issuer_metadata={'issuer': 'https://merchant.example',
         'grant_types_supported': ['authorization_code', 'refresh_token'],
         'authorization_endpoint': 'https://merchant.example/authorize', 'token_endpoint': 'https://merchant.example/token'})
-    instance = []
-    class CapturedLoopback(DirectLoopback):
-        async def open(self, port):
-            await super().open(port)
-            instance.append(self)
-            return self
-    monkeypatch.setattr(auth, 'DirectLoopback', CapturedLoopback)
+    instance: list[DirectLoopback] = []
+    monkeypatch.setattr(auth, 'DirectLoopback', lambda: _EphemeralLoopback(instance))
     async def fake_meta(url, *, authorize_url=None):
         assert url == client_id
         return {'client_id': client_id, 'redirect_uris': ['http://127.0.0.1/callback']}
@@ -47,7 +62,7 @@ def test_genuine_direct_flow_with_loopback_browser(monkeypatch, tmp_path, capsys
         exchanges.append(req)
         body = parse_qs(req.content.decode())
         assert body['grant_type'] == ['authorization_code'] and body['code'] == ['fixture-code']
-        assert body['redirect_uri'] == [f'http://127.0.0.1:{port}/callback']
+        assert body['redirect_uri'] == [f'http://127.0.0.1:{instance[0].port}/callback']
         challenge = hashlib.sha256(body['code_verifier'][0].encode()).digest()
         import base64
         assert base64.urlsafe_b64encode(challenge).rstrip(b'=').decode() == seen[0]
@@ -59,10 +74,8 @@ def test_genuine_direct_flow_with_loopback_browser(monkeypatch, tmp_path, capsys
     root = tmp_path
     path = root / 'credential.json'
     async def run():
-        task = asyncio.create_task(auth._direct_sign_in(company, client_id, Signer(key, 'key'), None, ['read'], port))
-        while not instance or not instance[0].authorization_url:
-            await asyncio.sleep(0)
-        server = instance[0]
+        task = asyncio.create_task(auth._direct_sign_in(company, client_id, Signer(key, 'key'), None, ['read'], 8765))
+        server = await _wait_for_loopback(task, instance, 'authorization_url')
         async with httpx.AsyncClient(follow_redirects=False, trust_env=False) as browser:
             unauthorized = await browser.get(server.redirect_uri + '?code=attacker')
             assert unauthorized.status_code == 400 and not task.done()
@@ -115,13 +128,14 @@ def test_loopback_refuses_wrong_host_and_repeated_launch():
 def test_unregistered_redirect_never_opens_issuer(monkeypatch, tmp_path):
     company = SimpleNamespace(identifier='https://merchant.example', organization={'name': 'Merchant', 'domain': 'merchant.example'},
         document={'auth': {}}, issuer_metadata={'issuer': 'https://merchant.example', 'grant_types_supported': ['authorization_code', 'refresh_token']})
+    monkeypatch.setattr(auth, 'DirectLoopback', _EphemeralLoopback)
     async def metadata(*args, **kwargs): return {'client_id': 'https://agent.example/client', 'redirect_uris': ['https://agent.example/other']}
     monkeypatch.setattr(auth, 'fetch_client_metadata', metadata)
     key = ec.generate_private_key(ec.SECP256R1())
     async def pairwise(_): return 'u'
     async def run():
         with pytest.raises(ValueError, match='redirect URI'):
-            await auth._direct_sign_in(company, 'https://agent.example/client', Signer(key, 'k'), None, ['read'], free_port())
+            await auth._direct_sign_in(company, 'https://agent.example/client', Signer(key, 'k'), None, ['read'], 8765)
     asyncio.run(run())
     assert not (tmp_path / 'credential').exists()
 
@@ -178,7 +192,7 @@ def test_browser_disconnect_does_not_block_completion_or_shutdown():
         try:
             async with httpx.AsyncClient(trust_env=False) as browser:
                 assert (await browser.get(listener.launch_url)).status_code == 302
-            reader, writer = await asyncio.open_connection('127.0.0.1', listener.port)
+            _reader, writer = await asyncio.open_connection('127.0.0.1', listener.port)
             request = (f'GET /callback?state=fixture HTTP/1.1\r\nHost: 127.0.0.1:{listener.port}\r\n'
                        f'Cookie: {listener.cookie_name}={listener.cookie}\r\n\r\n')
             writer.write(request.encode('ascii'))
@@ -192,19 +206,13 @@ def test_browser_disconnect_does_not_block_completion_or_shutdown():
 
 
 def test_terminal_interrupt_cancels_token_exchange_without_saving(monkeypatch, tmp_path):
-    port = free_port()
     client_id = 'https://agent.example/client.json'
     company = SimpleNamespace(identifier='https://merchant.example', organization={'name': 'Merchant', 'domain': 'merchant.example'},
         document={'auth': {}}, issuer_metadata={'issuer': 'https://merchant.example',
         'grant_types_supported': ['authorization_code', 'refresh_token'],
         'authorization_endpoint': 'https://merchant.example/authorize', 'token_endpoint': 'https://merchant.example/token'})
-    instance = []
-    class CapturedLoopback(DirectLoopback):
-        async def open(self, port):
-            await super().open(port)
-            instance.append(self)
-            return self
-    monkeypatch.setattr(auth, 'DirectLoopback', CapturedLoopback)
+    instance: list[DirectLoopback] = []
+    monkeypatch.setattr(auth, 'DirectLoopback', lambda: _EphemeralLoopback(instance))
     async def metadata(*args, **kwargs): return {'client_id': client_id, 'redirect_uris': ['http://127.0.0.1/callback']}
     async def safe(_): pass
     async def pairwise(_): return 'user'
@@ -222,10 +230,8 @@ def test_terminal_interrupt_cancels_token_exchange_without_saving(monkeypatch, t
     path = tmp_path / 'credential.json'
     async def run():
         task = asyncio.create_task(auth._direct_sign_in(company, client_id, Signer(ec.generate_private_key(ec.SECP256R1()), 'k'),
-                                   None, ['read'], port))
-        while not instance or not instance[0].authorization_url:
-            await asyncio.sleep(0)
-        server = instance[0]
+                                   None, ['read'], 8765))
+        server = await _wait_for_loopback(task, instance, 'authorization_url')
         async with httpx.AsyncClient(trust_env=False) as browser:
             launch = await browser.get(server.launch_url)
             values = parse_qs(urlsplit(launch.headers['location']).query)
@@ -241,7 +247,6 @@ def test_terminal_interrupt_cancels_token_exchange_without_saving(monkeypatch, t
 
 @pytest.mark.parametrize('par_fails', [False, True])
 def test_par_is_pushed_lazily_on_browser_launch_with_full_callback_window(monkeypatch, par_fails):
-    port = free_port()
     client_id = 'https://agent.example/client.json'
     company = SimpleNamespace(identifier='https://merchant.example', organization={'name': 'Merchant', 'domain': 'merchant.example'},
         document={'auth': {}}, issuer_metadata={'issuer': 'https://merchant.example',
@@ -249,13 +254,8 @@ def test_par_is_pushed_lazily_on_browser_launch_with_full_callback_window(monkey
         'authorization_endpoint': 'https://merchant.example/authorize',
         'pushed_authorization_request_endpoint': 'https://merchant.example/par',
         'token_endpoint': 'https://merchant.example/token'})
-    instance = []
-    class CapturedLoopback(DirectLoopback):
-        async def open(self, port):
-            await super().open(port)
-            instance.append(self)
-            return self
-    monkeypatch.setattr(auth, 'DirectLoopback', CapturedLoopback)
+    instance: list[DirectLoopback] = []
+    monkeypatch.setattr(auth, 'DirectLoopback', lambda: _EphemeralLoopback(instance))
     async def fake_meta(url, *, authorize_url=None):
         return {'client_id': client_id, 'redirect_uris': ['http://127.0.0.1/callback']}
     monkeypatch.setattr(auth, 'fetch_client_metadata', fake_meta)
@@ -283,15 +283,9 @@ def test_par_is_pushed_lazily_on_browser_launch_with_full_callback_window(monkey
     monkeypatch.setattr(oauth, '_safe_client', lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
     key = ec.generate_private_key(ec.SECP256R1())
     async def run():
-        task = asyncio.create_task(auth._direct_sign_in(company, client_id, Signer(key, 'key'), None, ['read'], port))
-        for _ in range(200):
-            if task.done():
-                task.result()
-            if instance and instance[0].start is not None:
-                break
-            await asyncio.sleep(0.01)
-        assert instance and instance[0].start is not None and not par_calls
-        server = instance[0]
+        task = asyncio.create_task(auth._direct_sign_in(company, client_id, Signer(key, 'key'), None, ['read'], 8765))
+        server = await _wait_for_loopback(task, instance, 'start')
+        assert not par_calls
         assert not server.launched.done() and not server.callback.done()
         async with httpx.AsyncClient(follow_redirects=False, trust_env=False) as browser:
             launch = await browser.get(server.launch_url)
@@ -318,7 +312,6 @@ def test_par_is_pushed_lazily_on_browser_launch_with_full_callback_window(monkey
     ('offline_only', ValueError, 'scope'),
 ])
 def test_par_preflight_rejects_before_launch_url_or_par_call(monkeypatch, capsys, case, expected_exc, match):
-    port = free_port()
     client_id = 'https://agent.example/client.json'
     company = SimpleNamespace(identifier='https://merchant.example', organization={'name': 'Merchant', 'domain': 'merchant.example'},
         document={'auth': {'disabled': case == 'disabled'}},
@@ -327,6 +320,7 @@ def test_par_preflight_rejects_before_launch_url_or_par_call(monkeypatch, capsys
         'authorization_endpoint': 'https://merchant.example/authorize',
         'pushed_authorization_request_endpoint': 'https://merchant.example/par',
         'token_endpoint': 'https://merchant.example/token'})
+    monkeypatch.setattr(auth, 'DirectLoopback', _EphemeralLoopback)
     async def fake_meta(url, *, authorize_url=None):
         return {'client_id': client_id, 'redirect_uris': ['http://127.0.0.1/callback']}
     monkeypatch.setattr(auth, 'fetch_client_metadata', fake_meta)
@@ -336,7 +330,7 @@ def test_par_preflight_rejects_before_launch_url_or_par_call(monkeypatch, capsys
     scopes = ['bad scope'] if case == 'invalid_scope' else ['offline_access'] if case == 'offline_only' else ['read']
     key = ec.generate_private_key(ec.SECP256R1())
     with pytest.raises(expected_exc, match=match):
-        asyncio.run(auth._direct_sign_in(company, client_id, Signer(key, 'key'), None, scopes, port))
+        asyncio.run(auth._direct_sign_in(company, client_id, Signer(key, 'key'), None, scopes, 8765))
     assert 'Open this local URL' not in capsys.readouterr().out
 
 

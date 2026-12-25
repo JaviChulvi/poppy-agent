@@ -1,6 +1,10 @@
 import pytest
 
-from poppy_agent._page_content import extract_page_content, MAX_PAGE_BYTES, MAX_PAGE_TEXT
+from poppy_agent._page_content import (
+    MAX_PAGE_BYTES,
+    MAX_PAGE_TEXT,
+    extract_page_content,
+)
 
 
 def test_static_visible_content_and_title():
@@ -42,10 +46,11 @@ from types import SimpleNamespace
 
 import httpx
 from cryptography.hazmat.primitives.asymmetric import ec
-from poppy_agent.conversation import ProtocolError, RetryLater, Signer
-from poppy_agent import DiscoveryError
-from poppy_agent.session import SignedOutSession
+
 import poppy_agent.session as session_module
+from poppy_agent import DiscoveryError
+from poppy_agent.conversation import ProtocolError, RetryLater, Signer
+from poppy_agent.session import SignedOutSession
 
 
 def run(coro):

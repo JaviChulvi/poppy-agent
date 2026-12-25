@@ -7,11 +7,11 @@ import httpx
 import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
 
+import poppy_agent.browser as browser_module
+import poppy_agent.session as session_module
 from poppy_agent.browser import BrowserJoinError, join_browser
 from poppy_agent.conversation import ProtocolError, Signer
 from poppy_agent.session import SignedOutSession
-import poppy_agent.browser as browser_module
-import poppy_agent.session as session_module
 
 
 class Page:
@@ -252,8 +252,9 @@ def test_trusted_adapter_network_policy_failure_prevents_authorization(monkeypat
 @pytest.mark.parametrize('token_type', ['Bearer', 'DPoP'])
 def test_signed_in_browser_join_bearer_and_dpop_nonce_retry(monkeypatch, token_type):
     import hashlib
-    from poppy_agent.oauth import Tokens
+
     import poppy_agent.oauth as oauth
+    from poppy_agent.oauth import Tokens
 
     requests = []
     def handle(req):
@@ -308,8 +309,8 @@ def test_signed_in_browser_join_bearer_and_dpop_nonce_retry(monkeypatch, token_t
 
 
 def test_signed_in_browser_join_enforces_scope_unscoped_policy_and_challenges(monkeypatch):
-    from poppy_agent.oauth import Tokens
     import poppy_agent.oauth as oauth
+    from poppy_agent.oauth import Tokens
 
     requests = []
     def handle(req):

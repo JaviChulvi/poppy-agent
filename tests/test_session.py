@@ -7,10 +7,10 @@ import httpx
 import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
 
-from poppy_agent.conversation import ProtocolError, Signer
-from poppy_agent.session import SignedOutSession
 import poppy_agent.session as module
 from poppy_agent import DiscoveryError
+from poppy_agent.conversation import ProtocolError, Signer
+from poppy_agent.session import SignedOutSession
 
 
 @pytest.fixture
@@ -242,6 +242,7 @@ async def test_cannot_bypass_malformed_rate_limited_or_fetched_coverage(setup, m
 @run_async
 async def test_lookup_failure_and_non_public_coverage_are_distinct(setup, monkeypatch):
     import socket
+
     import poppy_agent
 
     monkeypatch.setattr(module, '_assert_safe_url', poppy_agent._assert_safe_url)

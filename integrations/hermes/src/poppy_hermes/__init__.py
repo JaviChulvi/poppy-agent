@@ -1,16 +1,28 @@
 """Hermes adapter for Poppy discovery."""
+from __future__ import annotations
+
 import concurrent.futures
 import json
 import re
 import threading
 from itertools import islice
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
-from poppy_agent.search import SearchError, search
-from .host import (Host, HostClosedError, _get_config, identity_configured,
-                   operation_review_json)
 
 from poppy_agent import DiscoveryError, discover
+from poppy_agent.oauth import is_valid_scope
+from poppy_agent.search import SearchError, search
+
+from .host import (
+    Host,
+    HostClosedError,
+    _get_config,
+    identity_configured,
+    operation_review_json,
+)
+
+__all__ = ["register"]
 
 
 def _search_url():
@@ -147,9 +159,8 @@ def _conversation_supported(result):
     return result.protocol_version.startswith("1.") and protocol is not None and protocol.get("access") != "signed_in"
 
 
-def _valid_scope(name, *, max_length=200):
-    return (isinstance(name, str) and (max_length is None or len(name) <= max_length)
-            and re.fullmatch(r"[\x21\x23-\x5b\x5d-\x7e]+", name) is not None)
+def _valid_scope(name: Any, *, max_length: int | None = 200) -> bool:
+    return is_valid_scope(name, max_length=max_length)
 
 
 def _normalize_scope_hints(raw, *, limit=20, max_scope_length=200):
@@ -178,22 +189,22 @@ def _sign_in_capabilities(result):
     metadata = getattr(result, "issuer_metadata", None)
     verified = (isinstance(metadata, dict) and isinstance(getattr(result, "identifier", None), str)
                 and metadata.get("issuer") == result.identifier)
-    grants = metadata.get("grant_types_supported") if verified else None
+    grants = metadata.get("grant_types_supported") if verified and isinstance(metadata, dict) else None
     known = isinstance(grants, list) and all(isinstance(grant, str) for grant in grants)
-    def advertised(grant):
-        return grant in grants if known else None
+    def advertised(grant: str) -> bool | None:
+        return grant in grants if known and isinstance(grants, list) else None
     descriptions = auth.get("scopes") if isinstance(auth, dict) else None
     entries = list(islice(descriptions.items(), 20)) if isinstance(descriptions, dict) else []
     scopes = [{"name": name, "description": description[:500], "description_truncated": len(description) > 500}
               for name, description in entries if _valid_scope(name) and isinstance(description, str)]
     hints, hints_incomplete = _normalize_scope_hints(auth.get("scope_hints") if isinstance(auth, dict) else None)
-    supported = metadata.get("scopes_supported") if verified else None
+    supported = metadata.get("scopes_supported") if verified and isinstance(metadata, dict) else None
     names = [name for name in supported[:20] if _valid_scope(name)] if isinstance(supported, list) else []
     prm = getattr(result, "protected_resource_metadata", None)
     domain = result.organization.get("domain") if isinstance(getattr(result, "organization", None), dict) else None
     prm_verified = (isinstance(prm, dict) and isinstance(domain, str)
                     and prm.get("resource") == f"https://{domain.lower()}")
-    resource_supported = prm.get("scopes_supported") if prm_verified else None
+    resource_supported = prm.get("scopes_supported") if prm_verified and isinstance(prm, dict) else None
     resource_names = [name for name in resource_supported[:20] if _valid_scope(name)] if isinstance(resource_supported, list) else []
     return {"scope_descriptions": scopes if isinstance(descriptions, dict) else None,
             "scope_descriptions_incomplete": isinstance(descriptions, dict) and (len(descriptions) > 20 or len(scopes) != len(entries)),
@@ -215,10 +226,10 @@ def _sign_in_capabilities(result):
             "account_authorization": "not_checked"}
 
 
-def register(ctx):
+def register(ctx: Any) -> None:
     reg_lock = threading.Lock()
     reg_state = {"unloaded": False}
-    reg_hosts = {}
+    reg_hosts: dict[str, Any] = {}
     raw_profile = getattr(ctx, "profile_name", None)
     reg_profile = raw_profile if isinstance(raw_profile, str) and raw_profile else None
 
@@ -253,7 +264,7 @@ def register(ctx):
             reg_state["unloaded"] = True
             to_close = list(reg_hosts.values())
             reg_hosts.clear()
-        errors = []
+        errors: list[Exception] = []
         for host in to_close:
             try:
                 closed = host.close()
@@ -522,9 +533,15 @@ def register(ctx):
         action = params.get("action")
         if action not in ("prepare", "list", "call", "proceed_without_coverage", "discard", "release_local"):
             return json.dumps({"success": False, "error": "invalid_input"})
-        call_kwargs = dict(domain=params.get("domain"), session=params.get("session"),
-                           api_index=params.get("api_index", 0), cursor=params.get("cursor"),
-                           name=params.get("name"), arguments=params.get("arguments"), task=params.get("task"))
+        call_kwargs = {
+            "domain": params.get("domain"),
+            "session": params.get("session"),
+            "api_index": params.get("api_index", 0),
+            "cursor": params.get("cursor"),
+            "name": params.get("name"),
+            "arguments": params.get("arguments"),
+            "task": params.get("task"),
+        }
         host, unloaded = _acquire_host('mcp', mcp_module.MCPHost)
         if unloaded or host is None:
             return json.dumps({"success": False, "error": "plugin_unloaded"})
@@ -544,15 +561,18 @@ def register(ctx):
         try:
             offset = params.get("offset", 0)
             result = search(params.get("query"), base_url=base_url, limit=params.get("limit", 5), offset=offset, agent_protocol=params.get("agent_protocol"), view="simple")
-            payload = {"success": True, "results": [], "truncated": result.get("truncated") is True or "next_offset" in result}
+            results_list: list[dict[str, Any]] = []
+            payload: dict[str, Any] = {"success": True, "results": results_list, "truncated": result.get("truncated") is True or "next_offset" in result}
             if "applied_filters" in result:
                 payload["applied_filters"] = result["applied_filters"]
             if "next_offset" in result:
                 payload["next_offset"] = result["next_offset"]
             for index, item in enumerate(result["results"]):
-                organization = item.get("organization") if isinstance(item.get("organization"), dict) else {}
-                homepage = item.get("homepage") if isinstance(item.get("homepage"), dict) else {}
-                payload["results"].append({
+                raw_org = item.get("organization")
+                organization: dict[str, Any] = raw_org if isinstance(raw_org, dict) else {}
+                raw_home = item.get("homepage")
+                homepage: dict[str, Any] = raw_home if isinstance(raw_home, dict) else {}
+                results_list.append({
                     "name": item.get("name") or organization.get("name"),
                     "domain": item.get("domain"),
                     "url": item.get("url") or homepage.get("source_url"),
@@ -560,13 +580,13 @@ def register(ctx):
                     "poppy_url": item.get("poppy_url") or item.get("discovery_source_url"),
                 })
                 if len(json.dumps({**payload, "next_offset": 10000}, ensure_ascii=True)) > 16000:
-                    payload["results"].pop()
-                    if not payload["results"]:
+                    results_list.pop()
+                    if not results_list:
                         return json.dumps({"success": False, "error": "search_result_too_large", "message": "A directory result exceeds the tool size limit; contact the directory operator."})
                     payload["truncated"] = True
                     payload["next_offset"] = offset + index
                     break
-            if offset == 0 and not payload["results"] and not payload["truncated"]:
+            if offset == 0 and not results_list and not payload["truncated"]:
                 payload["guidance"] = ("No companies matched this search. Retry once with a few distinctive terms if appropriate. "
                                        "Only suggest sites outside this directory if explicitly requested, and state that their Poppy support is unverified.")
             return json.dumps(payload, ensure_ascii=True)

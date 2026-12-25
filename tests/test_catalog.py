@@ -5,7 +5,7 @@ import json
 
 import httpx
 import pytest
-from cryptography.hazmat.primitives.asymmetric import ec, rsa
+from cryptography.hazmat.primitives.asymmetric import ec
 from referencing import Registry, Resource
 
 from poppy_agent import catalog, session
@@ -105,8 +105,8 @@ def test_catalog_task_coverage_gate(version, coverage_doc, tasks_response, mcp_s
     monkeypatch.setattr(poppy_agent, '_resolve_addresses', resolve)
     monkeypatch.setattr(catalog, '_cached_schema_registry', schemas)
     signer = Signer(ec.generate_private_key(ec.SECP256R1()), 'key')
-    kwargs = dict(platform_profile_url='https://agent.example/.well-known/ucp', client_id='https://agent.example',
-                  pairwise_user_id='user', signer=signer)
+    kwargs = {'platform_profile_url': 'https://agent.example/.well-known/ucp', 'client_id': 'https://agent.example',
+              'pairwise_user_id': 'user', 'signer': signer}
     if expect_ok:
         result = asyncio.run(catalog.search_catalog('example.com', 'shoes', **kwargs))
         assert result['products'][0]['id'] == 'shoe'
@@ -125,7 +125,7 @@ def test_catalog_task_coverage_gate(version, coverage_doc, tasks_response, mcp_s
 
 @pytest.mark.parametrize('version', ['0.4', '1.0', '1.0-rsa'])
 @pytest.mark.parametrize('mode', ['combined_ask', 'sse', 'sse_cr_fragmented', 'sse_large', 'prior_rate', 'invalid_init', 'init_cancelled', 'cleanup_failure', 'cleanup_rate_limit', 'http_error', 'rpc_error', 'session_ended', 'session_ended_flat', 'session_ended_rpc_200', 'invalid_session_rpc_200', 'rate_limit', 'rate_limit_date', 'rate_limit_invalid'])
-def test_sdk_discovery_authorization_and_mcp_stream(mode, version, monkeypatch):
+def test_sdk_discovery_authorization_and_mcp_stream(mode, version, monkeypatch, rsa_identity_key):
     import poppy_agent
     monkeypatch.setattr(poppy_agent, '_rate_limits', {})
     scanned = []
@@ -140,7 +140,7 @@ def test_sdk_discovery_authorization_and_mcp_stream(mode, version, monkeypatch):
         monkeypatch.setattr(session_module, '_SSE_LINE_END', Counting())
     if mode == 'prior_rate':
         poppy_agent._rate_limited('https://partner.example', 60)
-    key = rsa.generate_private_key(public_exponent=65537, key_size=2048) if version == '1.0-rsa' else ec.generate_private_key(ec.SECP256R1())
+    key = rsa_identity_key if version == '1.0-rsa' else ec.generate_private_key(ec.SECP256R1())
     version = version.removesuffix('-rsa')
     capability = {'version': catalog.VERSION, 'spec': catalog.SPEC, 'schema': catalog.SCHEMA}
     extension = {'version': catalog.VERSION, 'spec': catalog.EXTENSION_SPEC, 'schema': catalog.EXTENSION_SCHEMA,
@@ -234,8 +234,8 @@ def test_sdk_discovery_authorization_and_mcp_stream(mode, version, monkeypatch):
     monkeypatch.setattr(catalog, '_safe_client', client)
     monkeypatch.setattr(poppy_agent, '_resolve_addresses', resolve)
     monkeypatch.setattr(catalog, '_cached_schema_registry', schemas)
-    kwargs = dict(platform_profile_url='https://agent.example:443/profiles/agent%20one.json?version=1&mode=public', client_id='https://agent.example',
-                  pairwise_user_id='pairwise', signer=Signer(key, 'key-1'))
+    kwargs = {'platform_profile_url': 'https://agent.example:443/profiles/agent%20one.json?version=1&mode=public', 'client_id': 'https://agent.example',
+              'pairwise_user_id': 'pairwise', 'signer': Signer(key, 'key-1')}
     async def run():
         with pytest.raises(ProtocolError, match='not on the company domain'):
             await catalog.search_catalog('example.com', 'shoes', **kwargs)
@@ -314,8 +314,8 @@ def test_schema_loads_are_shared_between_concurrent_requests(monkeypatch):
 
 
 def test_schema_load_is_shared_across_event_loops(monkeypatch):
-    from concurrent.futures import ThreadPoolExecutor
     import threading
+    from concurrent.futures import ThreadPoolExecutor
     monkeypatch.setattr(catalog, '_registry_cache', {})
     monkeypatch.setattr(catalog, '_registry_pending', {})
     calls = []
@@ -334,13 +334,12 @@ def test_schema_load_is_shared_across_event_loops(monkeypatch):
     assert results[0] is results[1]
 
 
-def test_poppy_04_rejects_rsa_identity(monkeypatch):
+def test_poppy_04_rejects_rsa_identity(monkeypatch, rsa_identity_key):
     from types import SimpleNamespace
-    from cryptography.hazmat.primitives.asymmetric import rsa
     async def discover(_):
         return SimpleNamespace(protocol_version='0.4')
     monkeypatch.setattr(session, 'discover_async', discover)
-    signer = Signer(rsa.generate_private_key(public_exponent=65537, key_size=2048), 'rsa-key')
+    signer = Signer(rsa_identity_key, 'rsa-key')
     with pytest.raises(ValueError, match='requires a P-256'):
         asyncio.run(catalog.search_catalog('example.com', 'shoes',
             platform_profile_url='https://agent.example/.well-known/ucp', client_id='https://agent.example',
@@ -391,6 +390,7 @@ def test_invalid_catalog_endpoint_is_rejected_before_any_mcp_call(monkeypatch, e
 @pytest.mark.parametrize('server_version', ['2025-11-25', '2025-06-18', '2025-03-26'])
 def test_poppy_listed_mcp_endpoint_negotiates_modern_mcp(monkeypatch, listed_url, server_version):
     from types import SimpleNamespace
+
     import poppy_agent
     monkeypatch.setattr(poppy_agent, '_rate_limits', {})
     business, platform, registry = _catalog_fixture(endpoint='https://example.com/mcp')
@@ -434,8 +434,8 @@ def test_poppy_listed_mcp_endpoint_negotiates_modern_mcp(monkeypatch, listed_url
     monkeypatch.setattr(catalog, '_cached_schema_registry', schemas)
     monkeypatch.setattr(catalog, '_assert_safe_url', safe)
     signer = Signer(ec.generate_private_key(ec.SECP256R1()), 'key')
-    kwargs = dict(platform_profile_url='https://agent.example/.well-known/ucp',
-                  client_id='https://agent.example', pairwise_user_id='user', signer=signer)
+    kwargs = {'platform_profile_url': 'https://agent.example/.well-known/ucp',
+              'client_id': 'https://agent.example', 'pairwise_user_id': 'user', 'signer': signer}
     if server_version == '2025-03-26':
         with pytest.raises(ProtocolError, match='2025-06-18') as error:
             asyncio.run(catalog.search_catalog('example.com', 'shoes', **kwargs))
@@ -491,8 +491,8 @@ def test_standard_ucp_catalog_search_without_shopify_extension(monkeypatch, shop
     monkeypatch.setattr(poppy_agent, '_resolve_addresses', resolve)
     monkeypatch.setattr(catalog, '_cached_schema_registry', schemas)
     signer = Signer(ec.generate_private_key(ec.SECP256R1()), 'key')
-    kwargs = dict(platform_profile_url='https://agent.example/.well-known/ucp',
-                  client_id='https://agent.example', pairwise_user_id='user', signer=signer)
+    kwargs = {'platform_profile_url': 'https://agent.example/.well-known/ucp',
+              'client_id': 'https://agent.example', 'pairwise_user_id': 'user', 'signer': signer}
     if response_includes_ext:
         with pytest.raises(ProtocolError, match='not negotiated'):
             asyncio.run(catalog.search_catalog('example.com', 'tea', **kwargs))
@@ -554,8 +554,8 @@ def test_catalog_ucp_supported_versions_lookup(monkeypatch, mode):
     monkeypatch.setattr(poppy_agent, '_resolve_addresses', resolve)
     monkeypatch.setattr(catalog, '_cached_schema_registry', schemas)
     signer = Signer(ec.generate_private_key(ec.SECP256R1()), 'key')
-    kwargs = dict(platform_profile_url='https://agent.example/.well-known/ucp',
-                  client_id='https://agent.example', pairwise_user_id='user', signer=signer)
+    kwargs = {'platform_profile_url': 'https://agent.example/.well-known/ucp',
+              'client_id': 'https://agent.example', 'pairwise_user_id': 'user', 'signer': signer}
     if mode == 'same_host':
         result = asyncio.run(catalog.search_catalog('example.com', 'tea', **kwargs))
         assert result['products'][0]['id'] == 'tea'

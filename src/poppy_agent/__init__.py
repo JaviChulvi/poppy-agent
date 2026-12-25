@@ -2,6 +2,8 @@
 
 import asyncio
 import contextlib
+import copy
+import importlib.metadata
 import ipaddress
 import json
 import math
@@ -10,18 +12,48 @@ import socket
 import ssl
 import threading
 import time
+from collections.abc import AsyncIterator, Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from typing import Any, AsyncIterator, Callable
+from typing import Any, TypedDict
 from urllib.parse import unquote, urljoin, urlsplit
 
 import httpcore
 import httpx
 
+try:
+    __version__ = importlib.metadata.version("poppy-agent")
+except importlib.metadata.PackageNotFoundError:
+    __version__ = "0.1.0"
 
-class DiscoveryError(Exception):
+__all__ = [
+    "DiscoveryError",
+    "DiscoveryResult",
+    "DiscoveryResultDict",
+    "FeedbackNotSent",
+    "FeedbackOutcomeUnknown",
+    "OrganizationInfo",
+    "OutcomeUnknownError",
+    "PoppyError",
+    "__version__",
+    "discover",
+    "discover_async",
+    "discover_ucp_async",
+    "validate_public_https_url",
+]
+
+
+class PoppyError(Exception):
+    """Base class for all Poppy SDK errors."""
+
+
+class OutcomeUnknownError(PoppyError):
+    """Base class for errors where a remote action's delivery outcome is unknown."""
+
+
+class DiscoveryError(PoppyError):
     """A safe error from discovery; ``code`` is suitable for programmatic use."""
 
     def __init__(self, code: str, message: str, *, status_code: int | None = None, retry_after: int | None = None, rate_limit_url: str | None = None) -> None:
@@ -33,12 +65,34 @@ class DiscoveryError(Exception):
         self.rate_limit_url = rate_limit_url
 
 
-class FeedbackOutcomeUnknown(Exception):
+class FeedbackOutcomeUnknown(OutcomeUnknownError):
     """A feedback report may have reached the company; do not automatically resend it."""
 
 
-class FeedbackNotSent(Exception):
+class FeedbackNotSent(PoppyError):
     """Feedback was not dispatched, including after an approval callback ran."""
+
+
+class _OrganizationInfoRequired(TypedDict):
+    name: str
+    domain: str
+
+
+class OrganizationInfo(_OrganizationInfoRequired, total=False):
+    logo_uri: str
+
+
+class DiscoveryResultDict(TypedDict):
+    input_domain: str
+    source_url: str
+    protocol_version: str
+    organization: dict[str, Any]
+    interfaces: dict[str, Any]
+    document: dict[str, Any]
+    document_source_url: str | None
+    identifier: str | None
+    issuer_metadata: dict[str, Any] | None
+    protected_resource_metadata: dict[str, Any] | None
 
 
 class _AddressLookupFailed(DiscoveryError):
@@ -100,8 +154,8 @@ class DiscoveryResult:
     issuer_metadata: dict[str, Any] | None = None
     protected_resource_metadata: dict[str, Any] | None = None
 
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+    def to_dict(self) -> DiscoveryResultDict:
+        return asdict(self)  # type: ignore[return-value]
 
 
 def _is_public_address(address: str) -> bool:
@@ -147,6 +201,178 @@ async def _authorize_url(url, authorize_url):
             raise DiscoveryError("url_not_authorized", "URL authorization failed") from exc
         if allowed is not True:
             raise DiscoveryError("url_not_authorized", "URL was not authorized")
+
+
+async def _authorize_cross_host(
+    url: str | Callable[[], str],
+    expected_host: str,
+    authorize_destination: Callable[[str], bool] | None,
+    error: Exception,
+    *,
+    target_host: str | None = None,
+    strip_trailing_dot: bool = False,
+) -> None:
+    """Authorize *url* if its host differs from *expected_host*, raising *error* when no policy is provided."""
+    resolved_url: str | None = None
+    if target_host is not None:
+        host: str | None = target_host
+    else:
+        resolved_url = url() if callable(url) else url
+        host = urlsplit(resolved_url).hostname
+    if not host:
+        same_host = False
+    elif strip_trailing_dot:
+        same_host = host.lower().rstrip(".") == expected_host.lower().rstrip(".")
+    else:
+        same_host = host.lower() == expected_host.lower()
+    if not same_host:
+        if authorize_destination is None:
+            raise error
+        if resolved_url is None:
+            resolved_url = url() if callable(url) else url
+        await _authorize_url(resolved_url, authorize_destination)
+
+
+def _resolve_verified_issuer(
+    metadata: Any,
+    *,
+    resource: str,
+    doc_issuer: str | None,
+    initial_issuer: str | None,
+) -> tuple[str | None, str | None]:
+    if metadata is None:
+        if doc_issuer is not None:
+            raise DiscoveryError("invalid_metadata", "Issuer is not verified")
+        return None, None
+    if not isinstance(metadata, dict):
+        raise DiscoveryError("invalid_metadata", "Invalid protected resource metadata")
+    servers = metadata.get("authorization_servers", [])
+    if metadata.get("resource") != resource or not isinstance(servers, list) or any(not isinstance(x, str) for x in servers):
+        raise DiscoveryError("invalid_metadata", "Invalid protected resource metadata")
+    for server in servers:
+        if not _is_https_url(server, allow_query=False):
+            raise DiscoveryError("invalid_metadata", "Invalid issuer")
+    if len(servers) > 1 and initial_issuer is None:
+        raise DiscoveryError("invalid_metadata", "Initial document must select an issuer")
+    issuer = servers[0] if len(servers) == 1 and doc_issuer is None else doc_issuer
+    if (servers and issuer not in servers) or (not servers and issuer is not None):
+        raise DiscoveryError("invalid_metadata", "Issuer is not verified")
+    if not issuer:
+        return None, None
+    try:
+        issuer_url = _well_known_url(issuer, "oauth-authorization-server")
+    except ValueError as exc:
+        raise DiscoveryError("invalid_metadata", "Invalid issuer") from exc
+    return issuer, issuer_url
+
+
+def _validate_issuer_metadata(issuer_metadata: Any, *, issuer: str, resource: str) -> None:
+    if not isinstance(issuer_metadata, dict):
+        raise DiscoveryError("invalid_metadata", "Issuer is not verified")
+    resources = issuer_metadata.get("protected_resources")
+    grants = issuer_metadata.get("grant_types_supported")
+
+    def matches_resource(value: Any) -> bool:
+        if not isinstance(value, str):
+            return False
+        try:
+            return httpx.URL(value) == httpx.URL(resource)
+        except (httpx.InvalidURL, ValueError):
+            return False
+
+    if (issuer_metadata.get("issuer") != issuer or not isinstance(resources, list)
+            or not any(matches_resource(value) for value in resources) or not isinstance(grants, list)
+            or "refresh_token" not in grants):
+        raise DiscoveryError("invalid_metadata", "Issuer is not verified")
+    required = ["token_endpoint", "revocation_endpoint"]
+    if "authorization_code" in grants:
+        required.append("authorization_endpoint")
+    if "urn:ietf:params:oauth:grant-type:device_code" in grants:
+        required.append("device_authorization_endpoint")
+    for field in required:
+        if not _is_https_url(issuer_metadata.get(field)):
+            raise DiscoveryError("invalid_metadata", "Invalid issuer metadata")
+
+
+def _validate_signed_in_protocols(document: dict[str, Any], *, issuer: str | None) -> None:
+    auth = document.get("auth", {})
+    for protocol in document.get("agent", {}).get("protocols", []):
+        if protocol.get("access") == "signed_in" and (not issuer or auth.get("disabled") is True):
+            raise DiscoveryError("invalid_document", "Sign-in requires an enabled issuer")
+
+
+def _validate_discovery_result(company: DiscoveryResult, domain: str) -> DiscoveryResult | None:
+    """Validate and snapshot a caller-supplied ``DiscoveryResult`` before reusing it in a session.
+
+    Returns ``None`` when a structurally valid snapshot advertises multiple authorization servers,
+    signaling the caller to run fresh discovery so root-document issuer selection is verified.
+    """
+    if not isinstance(domain, str) or not domain or any(c in domain for c in "/?#@:"):
+        raise DiscoveryError("invalid_domain", "Domain must be a hostname")
+    if not isinstance(company, DiscoveryResult):
+        raise TypeError("company must be a DiscoveryResult")
+    snapshot = copy.deepcopy(company)
+    if not isinstance(snapshot.input_domain, str) or snapshot.input_domain.lower().rstrip(".") != domain.lower().rstrip("."):
+        raise ValueError("DiscoveryResult domain does not match requested domain")
+    if not _is_https_url(snapshot.source_url, allow_query=False):
+        raise DiscoveryError("invalid_url", "Expected a public HTTPS discovery URL")
+    parsed = urlsplit(snapshot.source_url)
+    host = parsed.hostname
+    if parsed.path != "/.well-known/poppy.json" or not host:
+        raise DiscoveryError("invalid_redirect", "Discovery must end at the well-known path")
+    if not isinstance(snapshot.document, dict):
+        raise DiscoveryError("invalid_document", "Invalid discovery document")
+    if not _is_compatible_version(snapshot.protocol_version):
+        raise DiscoveryError("version_unsupported", "No compatible protocol version")
+    _validate_document(snapshot.document, host)
+    if snapshot.document.get("protocol_version") != snapshot.protocol_version:
+        raise DiscoveryError("invalid_document", "Protocol version does not match document")
+    if snapshot.organization != snapshot.document.get("organization"):
+        raise DiscoveryError("invalid_document", "Organization does not match document")
+    expected_interfaces = {key: snapshot.document[key] for key in ("agent", "apis", "web") if key in snapshot.document}
+    if snapshot.interfaces != expected_interfaces:
+        raise DiscoveryError("invalid_document", "Interfaces do not match document")
+    doc_source = snapshot.document_source_url
+    if not isinstance(doc_source, str) or not _is_https_url(doc_source):
+        raise DiscoveryError("invalid_document", "Invalid document source URL")
+    from_version_doc = doc_source != snapshot.source_url
+    if not from_version_doc:
+        versions = snapshot.document.get("supported_versions", {})
+        if not isinstance(versions, dict) or any(not isinstance(url, str) for url in versions.values()):
+            raise DiscoveryError("invalid_document", "Invalid supported versions")
+        selected_ver = _version(snapshot.protocol_version)
+        for version in versions:
+            if _is_compatible_version(version) and _version(version) > selected_ver:
+                raise DiscoveryError("invalid_document", "Discovery result did not select highest compatible version")
+    else:
+        try:
+            same_host = urlsplit(doc_source).hostname == host
+        except ValueError:
+            same_host = False
+        if not same_host or "supported_versions" in snapshot.document:
+            raise DiscoveryError("invalid_document", "Version document does not match")
+    resource = f"https://{host.lower()}"
+    auth = snapshot.document.get("auth", {})
+    doc_issuer = auth.get("issuer")
+    issuer, _ = _resolve_verified_issuer(
+        snapshot.protected_resource_metadata,
+        resource=resource,
+        doc_issuer=doc_issuer,
+        initial_issuer=doc_issuer,
+    )
+    if issuer:
+        _validate_issuer_metadata(snapshot.issuer_metadata, issuer=issuer, resource=resource)
+    elif snapshot.issuer_metadata is not None:
+        raise DiscoveryError("invalid_metadata", "Issuer is not verified")
+    if snapshot.identifier != (issuer or resource):
+        raise DiscoveryError("invalid_metadata", "Discovery identifier does not match verified issuer or resource")
+    _validate_signed_in_protocols(snapshot.document, issuer=issuer)
+    # Multi-issuer protected resources depend on the root document's initial issuer selection;
+    # fall back to fresh discovery rather than trusting caller-supplied multi-issuer provenance.
+    if (isinstance(snapshot.protected_resource_metadata, dict)
+            and len(snapshot.protected_resource_metadata.get("authorization_servers", [])) > 1):
+        return None
+    return snapshot
 
 
 def _parse_json_strict(body: bytes | bytearray | str, *, reject_duplicates: bool = False) -> Any:
@@ -225,11 +451,11 @@ class _PublicBackend(httpcore.AsyncNetworkBackend):
             addresses = _interleave_addresses(await asyncio.wait_for(_resolve_addresses(host), timeout=timeout))
         except asyncio.TimeoutError as exc:
             raise httpcore.ConnectTimeout() from exc
-        pending = set()
-        tasks = set()
-        winner = None
+        pending: set[asyncio.Task[Any]] = set()
+        tasks: set[asyncio.Task[Any]] = set()
+        winner: Any = None
         succeeded = False
-        last_error = None
+        last_error: BaseException | None = None
         next_address = iter(addresses)
         delay = min(0.25, timeout / 2) if timeout is not None else 0.25
         try:
@@ -244,7 +470,7 @@ class _PublicBackend(httpcore.AsyncNetworkBackend):
                     pending.add(task)
                     tasks.add(task)
                 if not pending:
-                    raise last_error
+                    raise last_error if last_error is not None else httpcore.ConnectError("Connection failed")
                 wait = min(delay, remaining) if address is not None and remaining is not None else delay if address is not None else remaining
                 done, pending = await asyncio.wait(pending, timeout=wait, return_when=asyncio.FIRST_COMPLETED)
                 for task in done:
@@ -277,7 +503,7 @@ class _PublicBackend(httpcore.AsyncNetworkBackend):
                 try:
                     await cleanup_task
                 finally:
-                    if succeeded:
+                    if succeeded and winner is not None:
                         await winner.aclose()
                 raise
 
@@ -634,56 +860,19 @@ async def discover_async(domain: str, *, authorize_url: Callable[[str], bool] | 
         resource = f"https://{host.lower()}"
         metadata, _ = await _fetch(client, resource + "/.well-known/oauth-protected-resource", authorize_url, optional=True)
         auth = document.get("auth", {})
-        issuer = auth.get("issuer")
+        issuer, issuer_url = _resolve_verified_issuer(
+            metadata,
+            resource=resource,
+            doc_issuer=auth.get("issuer"),
+            initial_issuer=initial_issuer,
+        )
         issuer_metadata = None
-        if metadata is None:
-            if issuer is not None:
-                raise DiscoveryError("invalid_metadata", "Issuer is not verified")
-        else:
-            servers = metadata.get("authorization_servers", [])
-            if metadata.get("resource") != resource or not isinstance(servers, list) or any(not isinstance(x, str) for x in servers):
-                raise DiscoveryError("invalid_metadata", "Invalid protected resource metadata")
-            for server in servers:
-                if not _is_https_url(server, allow_query=False):
-                    raise DiscoveryError("invalid_metadata", "Invalid issuer")
-            if len(servers) > 1 and initial_issuer is None:
-                raise DiscoveryError("invalid_metadata", "Initial document must select an issuer")
-            if len(servers) == 1 and issuer is None:
-                issuer = servers[0]
-            if (servers and issuer not in servers) or (not servers and issuer is not None):
-                raise DiscoveryError("invalid_metadata", "Issuer is not verified")
-            if issuer:
-                try:
-                    issuer_url = _well_known_url(issuer, "oauth-authorization-server")
-                except ValueError as exc:
-                    raise DiscoveryError("invalid_metadata", "Invalid issuer") from exc
-                issuer_metadata, _ = await _fetch(client, issuer_url, authorize_url)
-                resources = issuer_metadata.get("protected_resources")
-                grants = issuer_metadata.get("grant_types_supported")
-                def matches_resource(value):
-                    if not isinstance(value, str):
-                        return False
-                    try:
-                        return httpx.URL(value) == httpx.URL(resource)
-                    except (httpx.InvalidURL, ValueError):
-                        return False
-                if (issuer_metadata.get("issuer") != issuer or not isinstance(resources, list)
-                        or not any(matches_resource(value) for value in resources) or not isinstance(grants, list)
-                        or "refresh_token" not in grants):
-                    raise DiscoveryError("invalid_metadata", "Issuer is not verified")
-                required = ["token_endpoint", "revocation_endpoint"]
-                if "authorization_code" in grants:
-                    required.append("authorization_endpoint")
-                if "urn:ietf:params:oauth:grant-type:device_code" in grants:
-                    required.append("device_authorization_endpoint")
-                for field in required:
-                    if not _is_https_url(issuer_metadata.get(field)):
-                        raise DiscoveryError("invalid_metadata", "Invalid issuer metadata")
+        if issuer and issuer_url:
+            issuer_metadata, _ = await _fetch(client, issuer_url, authorize_url)
+            _validate_issuer_metadata(issuer_metadata, issuer=issuer, resource=resource)
         if initial_issuer is not None and initial_issuer != issuer:
             raise DiscoveryError("invalid_metadata", "Version documents select different issuers")
-        for protocol in document.get("agent", {}).get("protocols", []):
-            if protocol.get("access") == "signed_in" and (not issuer or auth.get("disabled") is True):
-                raise DiscoveryError("invalid_document", "Sign-in requires an enabled issuer")
+        _validate_signed_in_protocols(document, issuer=issuer)
         return DiscoveryResult(domain, source, document["protocol_version"], document["organization"],
                                {key: document[key] for key in ("agent", "apis", "web") if key in document}, document,
                                selected_url or source, issuer or resource, issuer_metadata, metadata)

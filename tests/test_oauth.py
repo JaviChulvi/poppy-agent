@@ -243,6 +243,7 @@ def direct_setup(monkeypatch, handler, *, par=False, redirect_uri='https://agent
 def test_direct_sign_in_pkce_and_dpop_binding(monkeypatch, par):
     import hashlib
     from urllib.parse import urlencode, urlsplit
+
     from poppy_agent.conversation import _b64
     requests = []
     async def handler(request):

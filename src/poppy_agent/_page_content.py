@@ -1,8 +1,10 @@
 """Extract bounded static text without loading or executing page content."""
+from __future__ import annotations
 
-from html.parser import HTMLParser
 import re
 import unicodedata
+from html.parser import HTMLParser
+from typing import Any
 
 MAX_PAGE_BYTES = 262144
 MAX_PAGE_TEXT = 16000
@@ -146,7 +148,7 @@ class _VisibleText(HTMLParser):
             self.parts.append(data)
 
 
-def extract_page_content(content: bytes, content_type: str) -> dict:
+def extract_page_content(content: bytes, content_type: str) -> dict[str, Any]:
     """Return sanitized static text; do not infer missing JavaScript-rendered content."""
     if not isinstance(content, bytes) or len(content) > MAX_PAGE_BYTES:
         raise ValueError('Invalid or oversized page')

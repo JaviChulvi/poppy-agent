@@ -6,12 +6,13 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
+
+import poppy_agent.oauth as module
+import poppy_agent.session as session_module
 from poppy_agent.conversation import Signer
 from poppy_agent.oauth import Tokens
 from poppy_agent.openapi import OpenAPIError, ReadOnlyAPI
 from poppy_agent.session import SignedOutSession
-import poppy_agent.oauth as module
-import poppy_agent.session as session_module
 
 
 def claims(token):

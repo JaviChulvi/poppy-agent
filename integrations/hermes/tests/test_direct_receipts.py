@@ -1,8 +1,15 @@
 import sqlite3
-import pytest
 
-from poppy_hermes.continuation import (save, claim, save_direct, get_direct, claim_direct,
-                                       confirm_direct_closed, cancel_expired_direct)
+import pytest
+from poppy_hermes.continuation import (
+    cancel_expired_direct,
+    claim,
+    claim_direct,
+    confirm_direct_closed,
+    get_direct,
+    save,
+    save_direct,
+)
 
 
 @pytest.fixture
@@ -121,6 +128,7 @@ def test_expired_never_dispatched_compacts_and_settled_is_retained(state):
 def test_terminal_lock_is_process_exclusive_but_not_global(state):
     import subprocess
     import sys
+
     from poppy_hermes.continuation import direct_terminal_lock
     first, second = save_direct('example.com', PARENT, None), save_direct('example.com', PARENT, None)
     script = ('import sys; from poppy_hermes.continuation import direct_terminal_lock; '
@@ -144,9 +152,11 @@ def test_terminal_lock_is_process_exclusive_but_not_global(state):
 def test_real_sdk_checkpoint_and_read_only_closing_checkpoint(state, monkeypatch):
     import asyncio
     from types import SimpleNamespace
+
     import httpx
-    import poppy_agent
     from cryptography.hazmat.primitives.asymmetric import ec
+
+    import poppy_agent
     from poppy_agent.conversation import SignedOutConversation, Signer
     async def discover(_):
         return SimpleNamespace(identifier='https://example.com', protocol_version='1.0', document={

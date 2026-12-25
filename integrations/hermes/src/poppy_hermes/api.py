@@ -1,16 +1,31 @@
 """Hermes host for advertised signed-out OpenAPI GET operations."""
+from __future__ import annotations
+
 import asyncio
 import json
 import secrets
 import threading
 from typing import Any
 
-from poppy_agent.openapi import OpenAPIError, ReadOnlyAPI
 from poppy_agent import DiscoveryError
 from poppy_agent.conversation import ProtocolError, RetryLater
+from poppy_agent.openapi import OpenAPIError, ReadOnlyAPI
 from poppy_agent.session import SignedOutSession
-from .host import (_LoopHost, _current_scope_key, _domain_policy_lookup, _get_config, _identity,
-                   _no_duplicate_keys, _remote_policy_key, _scope_matches, identity_configured, identity_error)
+
+from .host import (
+    _current_scope_key,
+    _domain_policy_lookup,
+    _get_config,
+    _identity,
+    _LoopHost,
+    _no_duplicate_keys,
+    _remote_policy_key,
+    _scope_matches,
+    identity_configured,
+    identity_error,
+)
+
+__all__ = ["APIHost", "call_api", "close_host"]
 
 
 def _bounded(value, *, items=4, chars=600, depth=0):
@@ -48,6 +63,7 @@ class APIHost(_LoopHost):
                             or (operation_id is not None and (not isinstance(operation_id, str) or not operation_id or len(operation_id) > 200))):
                         return {"success": False, "error": "invalid_input"}
                     from poppy_agent import discover_async
+
                     from . import _sign_in_capabilities
                     company = await discover_async(domain)
                     result = await ReadOnlyAPI.inspect(company, api_index=api_index, operation_id=operation_id)
@@ -63,6 +79,7 @@ class APIHost(_LoopHost):
                     if not identity_configured():
                         if action in ('prepare_skills', 'prepare_page'):
                             from poppy_agent import discover_async
+
                             from . import _task_route_status
                             try:
                                 company = await discover_async(domain)
@@ -80,13 +97,19 @@ class APIHost(_LoopHost):
                                 return {'success': False, 'error': status, 'message': messages[status]}
                         return identity_error()
                     client_id, signer, pairwise, authorize = _identity(domain, destinations_env="POPPY_API_DESTINATIONS")
-                    current = SignedOutSession(domain, client_id=client_id, pairwise_user_id=pairwise, signer=signer, authorize_destination=authorize,
-                                               **({"allow_legacy_openapi": True} if action == "prepare" else {}))
+                    current = SignedOutSession(
+                        domain,
+                        client_id=client_id,
+                        pairwise_user_id=pairwise,
+                        signer=signer,
+                        authorize_destination=authorize,
+                        allow_legacy_openapi=(action == "prepare"),
+                    )
                     try:
                         await current.__aenter__()
                     except ValueError:
-                        company = getattr(current, 'company', None)
-                        version = getattr(company, 'protocol_version', None)
+                        loaded_company = getattr(current, 'company', None)
+                        version = getattr(loaded_company, 'protocol_version', None)
                         if action in ('prepare_skills', 'prepare_page') and isinstance(version, str) and not version.startswith('1.'):
                             current = None
                             return {'success': False, 'error': 'unsupported_protocol', 'message': 'Session preparation supports Poppy 1.x only.'}
@@ -100,7 +123,7 @@ class APIHost(_LoopHost):
                             raise
                         coverage, coverage_state = None, "unavailable"
                     api = await ReadOnlyAPI.load(current, api_index=api_index, authorize_destination=authorize) if action == "prepare" else None
-                    payload = {"success": True, "task_coverage": coverage, "coverage_state": coverage_state}
+                    payload: dict[str, Any] = {"success": True, "task_coverage": coverage, "coverage_state": coverage_state}
                     if api is not None:
                         payload["operations"] = api.operations()
                     handle = secrets.token_urlsafe(24)
@@ -234,11 +257,11 @@ class APIHost(_LoopHost):
                         pass
 
 
-_host = None
+_host: APIHost | None = None
 _guard = threading.Lock()
 
 
-def close_host(*, timeout=5.0):
+def close_host(*, timeout: float = 5.0) -> None:
     global _host
     with _guard:
         host, _host = _host, None
@@ -246,7 +269,7 @@ def close_host(*, timeout=5.0):
         host.close(timeout=timeout)
 
 
-def call_api(action, **params):
+def call_api(action: str, **params: Any) -> dict[str, Any]:
     global _host
     with _guard:
         if _host is None:

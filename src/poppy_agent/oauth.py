@@ -2,34 +2,89 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Mapping, Sequence
 import hashlib
 import ipaddress
 import re
 import secrets
 import time
-from typing import TYPE_CHECKING, Any, TypeAlias
+from collections.abc import Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias, TypedDict
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import httpx
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 
-from . import (_assert_safe_url, _authorize_url, _fetch, _is_https_url,
-               _parse_json_strict, _rate_limited, _read_identity_body, _retry_delay,
-               _safe_client, _well_known_url)
-from .conversation import _b64, _jwt
+from . import (
+    PoppyError,
+    _assert_safe_url,
+    _authorize_url,
+    _fetch,
+    _is_https_url,
+    _parse_json_strict,
+    _rate_limited,
+    _read_identity_body,
+    _retry_delay,
+    _safe_client,
+    _well_known_url,
+)
+from .conversation import _b64, _jwt, _p256_jwk
 
 if TYPE_CHECKING:
     from . import DiscoveryResult
     from .conversation import Signer
 
+__all__ = [
+    "CompanyScopeInfo",
+    "DeviceAuthorizationDetails",
+    "DeviceSignIn",
+    "DirectAuthorizationDetails",
+    "DirectSignIn",
+    "OAuthError",
+    "ScopeHint",
+    "ScopeInput",
+    "Tokens",
+    "company_scopes",
+    "fetch_client_metadata",
+    "is_valid_scope",
+    "parse_scopes",
+]
+
 _DEVICE_GRANT = 'urn:ietf:params:oauth:grant-type:device_code'
 _ASSERTION = 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer'
-_SCOPE = re.compile(r'^[\x21\x23-\x5b\x5d-\x7e]+$')
+_SCOPE_TOKEN = r'[\x21\x23-\x5b\x5d-\x7e]+'
+_SCOPE = re.compile(rf'^{_SCOPE_TOKEN}$')
+_SCOPE_LIST = re.compile(rf'^{_SCOPE_TOKEN}(?: {_SCOPE_TOKEN})*$')
+_DPOP_NONCE = re.compile(r'^[\x21-\x7e]{1,1024}$')
+_MCP_SESSION_ID = re.compile(r'^[\x21-\x7e]{1,256}$')
 ScopeInput: TypeAlias = list[str] | tuple[str, ...] | set[str] | frozenset[str]
 
 
-class OAuthError(Exception):
+class DeviceAuthorizationDetails(TypedDict):
+    organization: str
+    domain: str
+    user_code: str
+    verification_uri: str
+    verification_uri_complete: str | None
+    expires_in: int
+    interval: int
+
+
+class DirectAuthorizationDetails(TypedDict):
+    authorization_url: str
+    expires_in: int | None
+
+
+class ScopeHint(TypedDict):
+    changes: Literal["none", "reversible", "irreversible"]
+    personal_data: bool
+
+
+class CompanyScopeInfo(TypedDict):
+    description: str | None
+    hint: ScopeHint | None
+
+
+class OAuthError(PoppyError):
     """A sanitized authorization error. The code never contains server text."""
     def __init__(self, code: str, *, retry_after: int | None = None) -> None:
         super().__init__(code)
@@ -37,9 +92,18 @@ class OAuthError(Exception):
         self.retry_after = retry_after
 
 
+def is_valid_scope(name: Any, *, max_length: int | None = None) -> bool:
+    """Return True if *name* is a syntactically valid RFC 6749 OAuth scope token."""
+    if not isinstance(name, str) or not name:
+        return False
+    if max_length is not None and len(name) > max_length:
+        return False
+    return _SCOPE.fullmatch(name) is not None
+
+
 def parse_scopes(value: ScopeInput) -> frozenset[str]:
     """Validate and return a non-empty frozenset of RFC 6749 OAuth scope tokens."""
-    if not isinstance(value, (list, tuple, set, frozenset)) or not value or any(not isinstance(s, str) or not _SCOPE.fullmatch(s) for s in value):
+    if not isinstance(value, (list, tuple, set, frozenset)) or not value or any(not is_valid_scope(s) for s in value):
         raise ValueError('At least one valid scope is required')
     return frozenset(value)
 
@@ -132,7 +196,7 @@ class Tokens:
 
     def set_dpop_nonce(self, url: str, nonce: str) -> None:
         """Cache a validated DPoP nonce for the URL's origin."""
-        if not isinstance(nonce, str) or not re.fullmatch(r'[\x21-\x7e]{1,1024}', nonce):
+        if not isinstance(nonce, str) or not _DPOP_NONCE.fullmatch(nonce):
             return
         try:
             parts = urlsplit(url)
@@ -175,8 +239,7 @@ def _token_binding(tokens: Tokens, session: Any, *extra: Any) -> tuple[Any, ...]
 def _proof(key, method, url, nonce=None, access_token=None):
     _url(url)
     p = urlsplit(str(httpx.URL(url)))
-    numbers = key.public_key().public_numbers()
-    jwk = {'kty': 'EC', 'crv': 'P-256', 'x': _b64(numbers.x.to_bytes(32, 'big')), 'y': _b64(numbers.y.to_bytes(32, 'big'))}
+    jwk = _p256_jwk(key)
     claims = {'jti': secrets.token_urlsafe(24), 'htm': method.upper(), 'htu': urlunsplit((p.scheme, p.netloc, p.path or '/', '', '')), 'iat': int(time.time())}
     if nonce:
         claims['nonce'] = nonce
@@ -266,7 +329,7 @@ class _OAuthClient:
                 raise OAuthError('request_failed') from None
             if not isinstance(parsed, dict):
                 raise OAuthError('invalid_response')
-            if dpop_key and nonce and re.fullmatch(r'[\x21-\x7e]{1,1024}', nonce):
+            if dpop_key and nonce and _DPOP_NONCE.fullmatch(nonce):
                 self._nonce = active_nonce = nonce
                 if tokens is not None:
                     tokens.set_dpop_nonce(endpoint, nonce)
@@ -399,7 +462,7 @@ class _OAuthClient:
 
 class DeviceSignIn(_OAuthClient):
     """One user and one company; host displays the safe verification details."""
-    async def start(self, scopes: ScopeInput) -> dict[str, Any]:
+    async def start(self, scopes: ScopeInput) -> DeviceAuthorizationDetails:
         async with self._lock:
             if self.company.document.get('auth', {}).get('disabled') is True:
                 raise OAuthError('sign_in_disabled')
@@ -412,9 +475,16 @@ class DeviceSignIn(_OAuthClient):
             expires, interval = data.get('expires_in'), data.get('interval', 5)
             if any(not isinstance(v, str) or not v for v in (device, user, uri)) or any(isinstance(v, bool) or not isinstance(v, int) or v <= 0 for v in (expires, interval)):
                 raise OAuthError('invalid_response')
-            def valid_link(link):
-                host = _url(link).hostname.lower().rstrip('.')
-                allowed = (urlsplit(self.company.identifier).hostname.lower().rstrip('.'), self.company.organization['domain'].lower().rstrip('.'))
+            identifier = self.company.identifier
+            issuer_host = urlsplit(identifier).hostname if isinstance(identifier, str) else None
+            if not issuer_host:
+                raise OAuthError('invalid_issuer')
+            allowed = (issuer_host.lower().rstrip('.'), self.company.organization['domain'].lower().rstrip('.'))
+            def valid_link(link: Any) -> bool:
+                raw_host = _url(link).hostname
+                if not raw_host:
+                    return False
+                host = raw_host.lower().rstrip('.')
                 return any(host == base or host.endswith('.' + base) for base in allowed)
             if not valid_link(uri) or (data.get('verification_uri_complete') is not None and not valid_link(data['verification_uri_complete'])):
                 raise OAuthError('invalid_verification_uri')
@@ -485,16 +555,16 @@ class DirectSignIn(_OAuthClient):
             if (not parts.hostname or parts.username is not None or parts.password is not None or parts.fragment
                     or not (parts.scheme == 'https' or (parts.scheme == 'http' and loopback))):
                 raise ValueError
-            parts.port
+            _ = parts.port
             client_host = _url(client_id).hostname
-            if parts.scheme == 'https' and parts.hostname.lower() != client_host.lower():
+            if not client_host or (parts.scheme == 'https' and parts.hostname.lower() != client_host.lower()):
                 raise ValueError
             registered = redirect_uri in registered_redirect_uris
             if not registered and parts.scheme == 'http' and loopback:
                 for candidate in registered_redirect_uris:
                     try:
                         original = urlsplit(candidate)
-                        original.port
+                        _ = original.port
                         if (original.scheme == 'http' and original.hostname == parts.hostname
                                 and original.username is None and original.password is None and not original.fragment
                                 and original.path == parts.path and original.query == parts.query):
@@ -529,7 +599,7 @@ class DirectSignIn(_OAuthClient):
             raise OAuthError('direct_sign_in_unavailable')
         return self._business_scopes(scopes, validate_browser_sign_in=True)
 
-    async def start(self, scopes: ScopeInput) -> dict[str, Any]:
+    async def start(self, scopes: ScopeInput) -> DirectAuthorizationDetails:
         async with self._lock:
             requested = self.preflight(scopes)
             offline_requested = self._needs_offline_access()
@@ -619,12 +689,12 @@ def company_scopes(
     company: DiscoveryResult,
     *,
     openapi_documents: Sequence[Mapping[str, Any]] = (),
-) -> dict[str, dict[str, Any]]:
+) -> dict[str, CompanyScopeInfo]:
     """Merge advertised scope names, descriptions, and normalized scope_hints per Poppy 1.0 §4.7."""
-    scopes: dict[str, dict[str, Any]] = {}
+    scopes: dict[str, CompanyScopeInfo] = {}
 
-    def ensure(name: str) -> dict[str, Any] | None:
-        if not isinstance(name, str) or name == 'offline_access' or not _SCOPE.fullmatch(name):
+    def ensure(name: str) -> CompanyScopeInfo | None:
+        if name == 'offline_access' or not is_valid_scope(name):
             return None
         return scopes.setdefault(name, {'description': None, 'hint': None})
 
@@ -675,8 +745,11 @@ def company_scopes(
                     continue
                 entry = ensure(name)
                 if entry is not None:
+                    normalized_changes: Literal["none", "reversible", "irreversible"] = (
+                        "none" if changes == "none" else ("reversible" if changes == "reversible" else "irreversible")
+                    )
                     entry['hint'] = {
-                        'changes': changes if changes in ('none', 'reversible', 'irreversible') else 'irreversible',
+                        'changes': normalized_changes,
                         'personal_data': personal_data,
                     }
     return scopes

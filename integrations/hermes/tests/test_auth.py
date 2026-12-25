@@ -4,8 +4,9 @@ from types import SimpleNamespace
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
-from poppy_agent.oauth import Tokens, OAuthError
 from poppy_hermes import auth
+
+from poppy_agent.oauth import OAuthError, Tokens
 
 
 @pytest.mark.parametrize('action', ['sign-in', 'direct-sign-in'])
@@ -307,7 +308,7 @@ def test_selected_disconnect_verifies_every_issuer_and_destination(monkeypatch, 
         if problem == 'revoked_anchor_issuer' and domain == 'a.example':
             data = {'refresh_status': 'revoked', 'issuer': 'https://other.example'}
         auth._write(root, path, data)
-    with pytest.raises(Exception):
+    with pytest.raises((ValueError, auth.DiscoveryError)):
         asyncio.run(auth.run('disconnect', 'a.example', [], same_account=['b.example']))
     assert auth._read(auth._state('b.example')[1])['refresh_status'] == 'ready'
 
@@ -364,7 +365,7 @@ def test_operator_flow_and_persistent_ownership(monkeypatch, tmp_path, capsys):
     asyncio.run(auth.run('sign-in', 'example.com', ['read']))
     output = capsys.readouterr().out
     assert 'USER-CODE' in output and 'ACCESS-SECRET' not in output and 'REFRESH-SECRET' not in output
-    root, path = auth._state('example.com')
+    _, path = auth._state('example.com')
     assert path.stat().st_mode & 0o077 == 0
     with pytest.raises(ValueError): asyncio.run(auth.run('sign-in', 'example.com', ['read']))
     asyncio.run(auth.run('refresh', 'example.com', []))
@@ -622,9 +623,9 @@ def test_feedback_429_releases_reference(monkeypatch, tmp_path, capsys):
 
 
 def test_feedback_concurrent_reservation_and_no_oauth_lock(monkeypatch, tmp_path):
-    from concurrent.futures import ThreadPoolExecutor
     import fcntl
     import threading
+    from concurrent.futures import ThreadPoolExecutor
     monkeypatch.setenv('POPPY_STATE_DIR', str(tmp_path))
     monkeypatch.setenv('POPPY_USER_ID', 'operator')
     monkeypatch.setenv('POPPY_CLIENT_ID', 'client')
@@ -642,7 +643,7 @@ def test_feedback_concurrent_reservation_and_no_oauth_lock(monkeypatch, tmp_path
             if not authorize_report('https://example.com/feedback', task, description, {}):
                 raise ValueError('not approved')
             calls.append(task)
-            return None
+            return
     monkeypatch.setattr(auth, 'SignedOutSession', Session)
     def answer(prompt):
         with probe_lock:
@@ -667,6 +668,7 @@ def test_feedback_concurrent_reservation_and_no_oauth_lock(monkeypatch, tmp_path
 
 def test_feedback_real_sdk_denied_destination_then_approved(monkeypatch, tmp_path, capsys):
     import httpx
+
     import poppy_agent.session as sdk_session
     from poppy_agent.conversation import Signer
     monkeypatch.setenv('POPPY_STATE_DIR', str(tmp_path))
@@ -708,6 +710,7 @@ def test_feedback_real_sdk_denied_destination_then_approved(monkeypatch, tmp_pat
 @pytest.mark.parametrize('rejection', ['session_ended', 'version_unsupported'])
 def test_feedback_rejected_session_allows_same_reference(monkeypatch, tmp_path, rejection):
     import httpx
+
     import poppy_agent.session as sdk_session
     from poppy_agent.conversation import ProtocolError, Signer
     monkeypatch.setenv('POPPY_STATE_DIR', str(tmp_path))
@@ -785,8 +788,10 @@ def test_feedback_main_uses_safe_operation_label(monkeypatch, capsys):
 @pytest.mark.parametrize('mode', ['missing', 'success', 'decline', 'wrong_account', 'cursor_expired', 'reduced_scope', 'new_scope', 'changed_grant', 'unknown_error', 'bound_missing_scope'])
 def test_private_conversation_continuation(monkeypatch, tmp_path, capsys, mode):
     from contextlib import contextmanager
-    import poppy_agent.conversation as sdk
+
     import poppy_hermes.continuation as receipts
+
+    import poppy_agent.conversation as sdk
     monkeypatch.setenv('POPPY_STATE_DIR', str(tmp_path))
     monkeypatch.setenv('POPPY_USER_ID', 'user')
     monkeypatch.setenv('POPPY_CLIENT_ID', 'client')
@@ -906,7 +911,9 @@ def test_continuation_guidance_uses_verified_grants(capsys, grants, disabled, ex
 @pytest.mark.parametrize('state', ['unbound', 'not_ready', 'pending', 'closed'])
 def test_private_follow_up_requires_prior_completed_bound_read(monkeypatch, tmp_path, state):
     from contextlib import contextmanager
+
     import poppy_hermes.continuation as receipts
+
     import poppy_agent.conversation as sdk
 
     monkeypatch.setenv('POPPY_STATE_DIR', str(tmp_path))
@@ -944,12 +951,14 @@ def test_private_follow_up_requires_prior_completed_bound_read(monkeypatch, tmp_
 
 @pytest.mark.parametrize('mode', ['success', 'decline', 'uncertain', 'original', 'original_with_newline', 'rejected', 'preflight_rate_limit'])
 def test_private_follow_up_reviews_and_pins_exact_agent_request(monkeypatch, tmp_path, capsys, mode):
-    from contextlib import contextmanager
-    from copy import deepcopy
     import io
     import sys
-    import poppy_agent.conversation as sdk
+    from contextlib import contextmanager
+    from copy import deepcopy
+
     import poppy_hermes.continuation as receipts
+
+    import poppy_agent.conversation as sdk
 
     monkeypatch.setattr(sys, 'stdin', io.StringIO('find order\n' if mode.startswith('original') else 'Please check the order again.\nThank you.\n'))
     monkeypatch.setenv('POPPY_STATE_DIR', str(tmp_path))
@@ -1089,8 +1098,10 @@ def test_private_read_reconciles_only_matching_agent_message(monkeypatch, tmp_pa
 def _private_read_fixture(monkeypatch, tmp_path, pages):
     from contextlib import contextmanager
     from copy import deepcopy
-    import poppy_agent.conversation as sdk
+
     import poppy_hermes.continuation as receipts
+
+    import poppy_agent.conversation as sdk
 
     monkeypatch.setenv('POPPY_STATE_DIR', str(tmp_path))
     monkeypatch.setenv('POPPY_USER_ID', 'user')
@@ -1215,8 +1226,9 @@ def test_challenge_read_requires_discovery_and_separate_send_approval(monkeypatc
 ])
 def test_direct_open_requires_settled_parent_except_opening_retry(monkeypatch, tmp_path, ready, pending, closed, child, allowed):
     from contextlib import contextmanager
-    import poppy_hermes.continuation as receipts
+
     import poppy_hermes.account_direct as account_direct
+    import poppy_hermes.continuation as receipts
 
     data = {'follow_up_ready': ready, 'follow_up_pending': pending, 'closed_observed': closed, 'direct': child}
     receipt = SimpleNamespace(data=data)
@@ -1312,12 +1324,13 @@ def test_read_rejects_unready_or_mismatched_grant_before_network_or_prompts(monk
     elif mutation == 'user_id':
         stored['user_id'] = 'other-user'
     auth._write(root, path, stored)
-    with pytest.raises(ValueError, match='matching ready grant|Company issuer changed'):
+    with pytest.raises(ValueError, match=r'matching ready grant|Company issuer changed'):
         asyncio.run(auth.run('read', 'example.com', [], operation='activity'))
 
 
 def test_continue_normalizes_scope_hints_in_review_details(monkeypatch, tmp_path, capsys):
     from contextlib import contextmanager
+
     from poppy_hermes import continuation as receipts
     monkeypatch.setenv('POPPY_STATE_DIR', str(tmp_path))
     monkeypatch.setenv('POPPY_USER_ID', 'user')

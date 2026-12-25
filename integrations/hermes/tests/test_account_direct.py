@@ -9,9 +9,9 @@ from poppy_hermes import account_direct as console
 
 @pytest.fixture
 def env(monkeypatch, tmp_path):
-    parent = dict(version=1, domain='example.com', client_id='client', issuer='issuer',
-                  endpoint='https://example.com/conversations', user_id='user', account_key='grant',
-                  conversation_id='parent', cursor='p1', protocol_version='1.0')
+    parent = {'version': 1, 'domain': 'example.com', 'client_id': 'client', 'issuer': 'issuer',
+              'endpoint': 'https://example.com/conversations', 'user_id': 'user', 'account_key': 'grant',
+              'conversation_id': 'parent', 'cursor': 'p1', 'protocol_version': '1.0'}
     checkpoint = dict(parent, conversation_id='child', cursor='c1')
     class Receipt:
         reference = 'ref'

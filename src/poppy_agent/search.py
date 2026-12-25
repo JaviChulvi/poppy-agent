@@ -8,17 +8,35 @@ import queue
 import subprocess
 import sys
 import threading
-from typing import Any, Literal
+from typing import Any, Literal, TypedDict, cast
 from urllib.parse import urlsplit
 
 import httpx
+
+from . import PoppyError
+
+__all__ = [
+    "SearchError",
+    "SearchResponse",
+    "search",
+]
 
 
 _WORKERS = threading.BoundedSemaphore(4)
 _TOTAL_TIMEOUT = 10.0
 
 
-class SearchError(Exception):
+class _SearchResponseRequired(TypedDict):
+    results: list[dict[str, Any]]
+
+
+class SearchResponse(_SearchResponseRequired, total=False):
+    applied_filters: dict[str, str]
+    truncated: bool
+    next_offset: int
+
+
+class SearchError(PoppyError):
     """A search request failed without exposing service details."""
 
 
@@ -77,7 +95,7 @@ def search(
     agent_protocol: str | None = None,
     view: Literal["compact", "simple"] = "compact",
     transport: httpx.BaseTransport | None = None,
-) -> dict[str, Any]:
+) -> SearchResponse:
     """Search the configured index. Returned fields are untrusted data."""
     if query is not None and (not isinstance(query, str) or not query.strip() or len(query) > 200):
         raise SearchError("Query must contain 1 to 200 characters")
@@ -165,14 +183,14 @@ def _fetch(endpoint, query, limit, offset, agent_protocol, transport, view="comp
             raise ValueError
         if agent_protocol is not None and (not isinstance(data.get("applied_filters"), dict) or data["applied_filters"].get("agent_protocol") != agent_protocol):
             raise ValueError
-        result = {"results": [_clean(item) for item in data["results"][:limit] if isinstance(item, dict)]}
+        result: dict[str, Any] = {"results": [_clean(item) for item in data["results"][:limit] if isinstance(item, dict)]}
         if agent_protocol is not None:
             result["applied_filters"] = {"agent_protocol": agent_protocol}
         if data.get("truncated") is True:
             result["truncated"] = True
         if isinstance(data.get("next_offset"), int) and not isinstance(data["next_offset"], bool) and data["next_offset"] >= 0:
             result["next_offset"] = data["next_offset"]
-        return result
+        return cast(SearchResponse, result)
     except (httpx.HTTPError, httpx.InvalidURL, ValueError, UnicodeDecodeError, RecursionError):
         raise SearchError("Search service request failed or returned invalid data") from None
 

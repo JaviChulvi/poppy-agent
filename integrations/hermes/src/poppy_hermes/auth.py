@@ -1,27 +1,50 @@
 """Operator-only device authorization; never registered as an agent tool."""
+from __future__ import annotations
+
 import argparse
 import asyncio
-from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
 import os
 import secrets
 import shlex
-import stat
-import tempfile
 import time
 import unicodedata
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
 
 from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+
 from poppy_agent import DiscoveryError, discover_async, validate_public_https_url
-from poppy_agent.oauth import (DeviceSignIn, DirectSignIn, OAuthError, Tokens,
-                               fetch_client_metadata, parse_scopes)
+from poppy_agent.oauth import (
+    DeviceSignIn,
+    DirectSignIn,
+    OAuthError,
+    ScopeInput,
+    Tokens,
+    fetch_client_metadata,
+    parse_scopes,
+)
 from poppy_agent.openapi import ReadOnlyAPI
 from poppy_agent.session import SignedOutSession
+
 from .continuation import DirectConsoleError
-from .host import _identity, _identity_ids, _private_state_dir
+from .host import (
+    _atomic_write_json,
+    _fsync_dir,
+    _identity,
+    _identity_ids,
+    _is_private_regular,
+    _private_lock_fd,
+    _private_state_dir,
+)
 from .loopback import DirectLoopback
+
+__all__ = ["main", "run"]
 
 
 def _display(value):
@@ -38,51 +61,26 @@ def _state(domain):
     return root, root / ('oauth-' + key + '.json')
 
 
-def _read(path):
+def _read(path: Path) -> dict[str, Any] | None:
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
     except FileNotFoundError:
         return None
     with os.fdopen(fd) as source:
-        info = os.fstat(source.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        if not _is_private_regular(os.fstat(source.fileno())):
             raise ValueError('Credential file is not private')
         return json.load(source)
 
 
-def _fsync_dir(root):
-    directory = os.open(root, os.O_RDONLY)
-    try:
-        os.fsync(directory)
-    finally:
-        os.close(directory)
-
-
 @contextmanager
-def _oauth_lock(root):
-    lock_fd = os.open(root / '.oauth.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    try:
-        info = os.fstat(lock_fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-            raise ValueError('Credential lock is not private')
+def _oauth_lock(root: Path) -> Iterator[int]:
+    with _private_lock_fd(root / '.oauth.lock', error_message='Credential lock is not private') as lock_fd:
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
         yield lock_fd
-    finally:
-        os.close(lock_fd)
 
 
-def _write(root, path, data):
-    fd, temporary = tempfile.mkstemp(prefix='.oauth-', dir=root)
-    try:
-        with os.fdopen(fd, 'w') as out:
-            json.dump(data, out)
-            out.flush()
-            os.fsync(out.fileno())
-        os.replace(temporary, path)
-        _fsync_dir(root)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
+def _write(root: Path, path: Path, data: Any) -> None:
+    _atomic_write_json(root, path, data, prefix='.oauth-')
 
 
 def _pack(tokens, domain, *, issued_at=None):
@@ -100,11 +98,16 @@ def _pack(tokens, domain, *, issued_at=None):
                                          serialization.NoEncryption()).decode() if key else None}
 
 
-def _unpack(data):
+def _unpack(data: dict[str, Any]) -> Tokens:
     offline = data.get('offline_access_granted', False)
     if not isinstance(offline, bool):
         raise ValueError('Invalid offline_access_granted field')
-    key = serialization.load_pem_private_key(data['dpop_key'].encode(), password=None) if data['dpop_key'] else None
+    key: ec.EllipticCurvePrivateKey | None = None
+    if data['dpop_key']:
+        loaded_key = serialization.load_pem_private_key(data['dpop_key'].encode(), password=None)
+        if not (isinstance(loaded_key, ec.EllipticCurvePrivateKey) and isinstance(loaded_key.curve, ec.SECP256R1)):
+            raise ValueError('Invalid DPoP key')
+        key = loaded_key
     return Tokens(data['access_token'], data['token_type'], data['refresh_token'],
                   frozenset(data['scopes']), key, data['expires_in'], frozenset(data['grant_scopes']),
                   data['issuer'], data['client_id'], data['refresh_status'], resource=data.get('resource'),
@@ -127,7 +130,7 @@ async def _direct_sign_in(company, client_id, signer, authorize, scopes, port):
         print('Requested scopes:', ', '.join(_display(scope) for scope in scopes))
         if input('Start direct sign-in in your own browser? Type OPEN: ') != 'OPEN':
             print('Sign-in cancelled')
-            return
+            return None
         async def start_browser():
             details = await flow.start(scopes)
             return details['authorization_url']
@@ -212,7 +215,7 @@ async def _cleanup(root, path, stored, flow, domain, pairwise):
 
 
 async def _disconnect_selected(root, domains):
-    selected = []
+    selected: list[tuple[str, Path, dict[str, Any], Tokens | None]] = []
     client_id, signer, pairwise, authorize = _identity(domains[0], destinations_env='POPPY_AUTH_DESTINATIONS')
     anchor = await discover_async(domains[0])
     issuer = anchor.identifier
@@ -255,32 +258,32 @@ async def _disconnect_selected(root, domains):
                 raise ValueError('Selected credential cannot be revoked')
             selected.append((domain, path, stored, tokens))
 
-        if any(tokens is not None or stored.get('cleanup_pending') is not None for _, _, stored, tokens in selected):
+        if any(item_tokens is not None or stored.get('cleanup_pending') is not None for _, _, stored, item_tokens in selected):
             flow = DeviceSignIn(anchor, client_id, signer, authorize_destination=authorize)
         failed = False
-        for domain, path, stored, tokens in selected:
+        for domain, path, stored, item_tokens in selected:
             if stored.get('cleanup_pending') is not None:
                 try:
                     await _cleanup(root, path, stored, flow, domain, pairwise)
                 except _CleanupFailed:
                     failed = True
                     print(_display(domain) + ': pending credential cleanup failed; attempting current credential')
-            if tokens is None:
+            if item_tokens is None or flow is None:
                 print(_display(domain) + ': already revoked locally')
                 continue
             stored['refresh_status'] = 'unknown'
             _write(root, path, stored)
             try:
-                await flow.revoke(tokens)
+                await flow.revoke(item_tokens)
             except Exception:
                 failed = True
                 print(_display(domain) + ': revocation failed or outcome unknown; credential retained')
             finally:
-                saved = {'refresh_status': 'revoked', 'issuer': issuer} if tokens.refresh_status == 'revoked' else _pack(tokens, domain)
-                if tokens.refresh_status != 'revoked':
+                saved = {'refresh_status': 'revoked', 'issuer': issuer} if item_tokens.refresh_status == 'revoked' else _pack(item_tokens, domain)
+                if item_tokens.refresh_status != 'revoked':
                     saved['access_expires_at'] = stored.get('access_expires_at')
                 _write(root, path, _keep_cleanup(saved, stored))
-            if tokens.refresh_status == 'revoked':
+            if item_tokens.refresh_status == 'revoked':
                 print(_display(domain) + ': revocation accepted')
         print('Only selected credentials were processed; account-wide revocation is not confirmed.')
         if failed:
@@ -342,6 +345,8 @@ async def _run_sign_in(action, company, client_id, signer, pairwise_user_id, aut
         else:
             from .continuation import claim
             authorization = fresh_receipt['authorization']
+            if not isinstance(reference, str):
+                raise ValueError('Continuation reference is required')
             try:
                 with claim(domain, reference) as current:
                     if json.dumps(current.data, sort_keys=True, ensure_ascii=True) != fresh_snapshot:
@@ -369,6 +374,7 @@ async def _run_sign_in(action, company, client_id, signer, pairwise_user_id, aut
 
 async def _run_mcp_read(company, client_id, signer, pairwise_user_id, flow, domain, scopes, api_index, root, path, stored):
     from poppy_agent.mcp import MCPClient
+
     from .mcp import _bound_tools
     required = parse_scopes(scopes)
     if not required:
@@ -465,7 +471,7 @@ async def _run_api_read(company, client_id, signer, pairwise_user_id, flow, doma
             raise ValueError('Company issuer changed; existing credential retained')
         coverage = await session.task_coverage()
         api = await ReadOnlyAPI.load(session, api_index=api_index, authorize_destination=api_authorize)
-        selected = next((item for item in api.account_operations() if item['operation_id'] == operation), None)
+        selected: Any = next((item for item in api.account_operations() if item['operation_id'] == operation), None)
         challenge = False
         if selected is None:
             selected = next((item for item in api.operations() if item['operation_id'] == operation
@@ -555,7 +561,21 @@ async def _run_refresh_or_disconnect(action, company, client_id, pairwise_user_i
         raise ValueError('Pending credential cleanup failed')
 
 
-async def run(action, domain, scopes, *, operation=None, api_index=0, port=None, same_account=(), replace=False, reference=None, complete=False, send_follow_up=False, direct=None):
+async def run(
+    action: str,
+    domain: str,
+    scopes: ScopeInput,
+    *,
+    operation: str | None = None,
+    api_index: int = 0,
+    port: int | None = None,
+    same_account: Sequence[str] = (),
+    replace: bool = False,
+    reference: str | None = None,
+    complete: bool = False,
+    send_follow_up: bool = False,
+    direct: str | None = None,
+) -> None:
     if direct and (action != 'continue-conversation' or complete or send_follow_up or not reference):
         raise ValueError('Direct action requires a continuation reference and cannot be combined with another action')
     if direct not in (None, 'open', 'read', 'send', 'close'):
@@ -593,7 +613,7 @@ async def run(action, domain, scopes, *, operation=None, api_index=0, port=None,
         stored = _read(path)
         fresh = old = None
         if reference and action in ('sign-in', 'direct-sign-in'):
-            from .continuation import claim, _signed_out_checkpoint
+            from .continuation import _signed_out_checkpoint, claim
             with claim(domain, reference) as current:
                 fresh_receipt = current.data
             checkpoint = fresh_receipt.get('checkpoint')
@@ -649,6 +669,7 @@ async def run(action, domain, scopes, *, operation=None, api_index=0, port=None,
         if stored is not None and stored['refresh_status'] != 'revoked' and stored['issuer'] != company.identifier:
             raise ValueError('Company issuer changed; existing credential retained')
         if replace:
+            assert stored is not None
             if (stored.get('domain', '').lower().rstrip('.') != domain.lower().rstrip('.') or stored.get('client_id') != client_id
                     or stored.get('issuer') != company.identifier or stored.get('user_id') != await pairwise_user_id(company.identifier)):
                 raise ValueError('Existing credential identity does not match')
@@ -819,7 +840,12 @@ def _finalize_continuation_page(page, conversation, receipt, data, authorization
 
 
 async def _continue_locked(root, path, domain, reference, complete, lock_fd, send_follow_up=False, direct=None):
-    from poppy_agent.conversation import ProtocolError, RetryLater, SignedOutConversation
+    from poppy_agent.conversation import (
+        ProtocolError,
+        RetryLater,
+        SignedOutConversation,
+    )
+
     from .continuation import claim
 
     if not reference:
@@ -870,9 +896,12 @@ async def _continue_locked(root, path, domain, reference, complete, lock_fd, sen
         async with SignedOutConversation(domain, client_id=client_id, pairwise_user_id=pairwise,
                                          signer=signer, authorize_destination=conversation_authorize) as conversation:
             conversation.resume_checkpoint(data['checkpoint'])
+            conv_id = conversation.conversation_id
+            if conv_id is None:
+                raise ValueError('Conversation ID missing')
             coverage = await conversation.task_coverage()
             resource = await conversation.account_resource()
-            target = conversation.endpoint.rstrip('/') + '/' + conversation.conversation_id + '/events'
+            target = conversation.endpoint.rstrip('/') + '/' + conv_id + '/events'
             from . import _normalize_scope_hints
             company_auth = getattr(conversation.company, 'document', {}).get('auth', {})
             descriptions = company_auth.get('scopes', {}) if isinstance(company_auth, dict) else {}
@@ -892,25 +921,27 @@ async def _continue_locked(root, path, domain, reference, complete, lock_fd, sen
             message_id = draft = payload = None
             if send_follow_up:
                 from urllib.parse import urlencode
+
                 from .direct import _words
                 fcntl.flock(lock_fd, fcntl.LOCK_UN)
                 print('Paste a NEW, unchanged message drafted by your personal agent. You will review and approve it before it is sent.')
                 draft = _words()
                 receipt = recheck()
                 original_task = authorization.get('task')
-                if (not draft.strip() or isinstance(original_task, str) and draft.rstrip('\n') == original_task.rstrip('\n')
+                if (not draft.strip()
+                        or (isinstance(original_task, str) and draft.rstrip('\n') == original_task.rstrip('\n'))
                         or len(draft) > 10000
                         or any((ord(c) < 32 and c not in '\n\t') or ord(c) == 127 for c in draft)):
                     raise ValueError('Invalid follow-up message')
                 message_id = secrets.token_urlsafe(24)
-                message = {'author': {'type': 'agent'}, 'text': draft}
+                message: dict[str, Any] = {'author': {'type': 'agent'}, 'text': draft}
                 if conversation.cursor:
                     message['as_of_cursor'] = conversation.cursor
                 payload = {'id': message_id, 'message': message}
-                query = {'wait': 10}
+                query: dict[str, Any] = {'wait': 10}
                 if conversation.cursor:
                     query['cursor'] = conversation.cursor
-                target = conversation.endpoint.rstrip('/') + '/' + conversation.conversation_id + '/messages'
+                target = conversation.endpoint.rstrip('/') + '/' + conv_id + '/messages'
                 details.update(method='POST', destination=target + '?' + urlencode(query), payload=payload)
             rendered = json.dumps(details, ensure_ascii=True)
             if len(rendered) > 30000:
@@ -1162,7 +1193,7 @@ def _build_parser():
     return parser
 
 
-def main():
+def main() -> None:
     parser = _build_parser()
     args = parser.parse_args()
     if not os.isatty(0) or not os.isatty(1):
@@ -1176,4 +1207,4 @@ def main():
                  'Conversation continuation failed:' if args.action in ('continue-conversation', 'direct-conversation') else 'Sign-in operation failed:')
         print(label, exc.code if isinstance(exc, OAuthError) else 'configuration or state error')
         print('Check the command arguments and private configuration. For credential recovery, run poppy-hermes-auth status DOMAIN with the same domain in this terminal.')
-        raise SystemExit(1)
+        raise SystemExit(1) from None

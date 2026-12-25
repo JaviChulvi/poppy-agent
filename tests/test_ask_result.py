@@ -4,7 +4,6 @@ import pytest
 
 from poppy_agent._ask_result import parse_ask_response
 
-
 BINDING = ("company", "endpoint", "platform", "client", "user")
 
 

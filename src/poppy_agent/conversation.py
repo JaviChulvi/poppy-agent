@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 import copy
 import hashlib
 import json
@@ -11,22 +10,91 @@ import math
 import re
 import secrets
 import time
+import warnings
 import zoneinfo
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Literal, TypeAlias
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias, TypedDict, TypeGuard, cast
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
-
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 
+from . import (
+    DiscoveryResult,
+    OutcomeUnknownError,
+    PoppyError,
+    _authorize_cross_host,
+    _is_https_url,
+    _validate_discovery_result,
+)
+
 if TYPE_CHECKING:
     from .oauth import ScopeInput, Tokens
 
+__all__ = [
+    "CloseOutcomeUnknown",
+    "ConversationCheckpoint",
+    "ConversationEvent",
+    "EventPage",
+    "HandoffOutcomeUnknown",
+    "OutcomeUnknown",
+    "ProtocolError",
+    "Response",
+    "RetryLater",
+    "RetryableMessagePreview",
+    "SignedOutConversation",
+    "Signer",
+    "UnsupportedConversation",
+]
+
 _OperationKey: TypeAlias = tuple[str, str]
 _SendKind: TypeAlias = tuple[str, str | None, str | None] | tuple[str, str | None, str | None, dict[str, Any]]
+
+
+class ConversationCheckpoint(TypedDict):
+    version: Literal[1, 2]
+    domain: str
+    client_id: str
+    issuer: str
+    endpoint: str
+    user_id: str
+    account_key: str | None
+    conversation_id: str
+    cursor: str | None
+    protocol_version: str
+
+
+class _RetryableMessagePreviewRequired(TypedDict):
+    id: str
+    text: str | None
+    destination: str
+    cursor: str | None
+    wait: int | None
+
+
+class RetryableMessagePreview(_RetryableMessagePreviewRequired, total=False):
+    data: dict[str, Any]
+    context: dict[str, Any]
+
+
+class _ConversationEventRequired(TypedDict):
+    id: str
+    type: str
+    created_at: str
+
+
+class ConversationEvent(_ConversationEventRequired, total=False):
+    message: dict[str, Any]
+    handoff: Literal["none", "pending"]
+    responder: Literal["agent", "human"]
+    closed: bool
+    error: str
+    scope: str
+    reason: str
+    conversation_id: str
 
 _MAX_OPERATION_REVISIONS = 1024
 
@@ -50,11 +118,29 @@ def _json(value):
     return json.dumps(value, separators=(",", ":"), ensure_ascii=True).encode()
 
 
+def _is_p256_key(key: Any) -> TypeGuard[ec.EllipticCurvePrivateKey]:
+    return isinstance(key, ec.EllipticCurvePrivateKey) and isinstance(key.curve, ec.SECP256R1)
+
+
+def _p256_jwk(key: ec.EllipticCurvePrivateKey) -> dict[str, str]:
+    public = key.public_key().public_numbers()
+    return {
+        "crv": "P-256",
+        "kty": "EC",
+        "x": _b64(public.x.to_bytes(32, "big")),
+        "y": _b64(public.y.to_bytes(32, "big")),
+    }
+
+
+def _sign_p256(key: ec.EllipticCurvePrivateKey, data: bytes) -> bytes:
+    r, s = decode_dss_signature(key.sign(data, ec.ECDSA(hashes.SHA256())))
+    return r.to_bytes(32, "big") + s.to_bytes(32, "big")
+
+
 def _jwt(header, claims, key):
     data = (_b64(_json(header)) + "." + _b64(_json(claims))).encode()
-    if isinstance(key, ec.EllipticCurvePrivateKey) and isinstance(key.curve, ec.SECP256R1):
-        r, s = decode_dss_signature(key.sign(data, ec.ECDSA(hashes.SHA256())))
-        signature = r.to_bytes(32, "big") + s.to_bytes(32, "big")
+    if _is_p256_key(key):
+        signature = _sign_p256(key, data)
     elif isinstance(key, rsa.RSAPrivateKey):
         signature = key.sign(data, padding.PSS(mgf=padding.MGF1(hashes.SHA384()), salt_length=48), hashes.SHA384())
     else:
@@ -62,7 +148,7 @@ def _jwt(header, claims, key):
     return data.decode() + "." + _b64(signature)
 
 
-class UnsupportedConversation(ValueError):
+class UnsupportedConversation(PoppyError, ValueError):
     """The company does not advertise a supported signed-out conversation."""
 
 
@@ -80,9 +166,7 @@ class Signer:
 class _Delegation:
     def __init__(self, key, key_id, client_id):
         self.key = ec.generate_private_key(ec.SECP256R1())
-        public = self.key.public_key().public_numbers()
-        jwk = {"crv": "P-256", "kty": "EC", "x": _b64(public.x.to_bytes(32, "big")),
-               "y": _b64(public.y.to_bytes(32, "big"))}
+        jwk = _p256_jwk(self.key)
         self.thumbprint = _b64(hashlib.sha256(_json(jwk)).digest())
         now = int(time.time())
         self.expires = now + 3600
@@ -109,28 +193,28 @@ class _ApprovalExpired(ValueError):
     pass
 
 
-class OutcomeUnknown(Exception):
+class OutcomeUnknown(OutcomeUnknownError):
     """A send may have reached the company; retry only with this same message ID."""
     def __init__(self, message_id: str) -> None:
         super().__init__("The message outcome is unknown; retry with the same message_id")
         self.message_id = message_id
 
 
-class CloseOutcomeUnknown(Exception):
+class CloseOutcomeUnknown(OutcomeUnknownError):
     """A close may have reached the company; retry with the same request ID."""
     def __init__(self, request_id: str) -> None:
         super().__init__("The close outcome is unknown; retry with the same request_id")
         self.request_id = request_id
 
 
-class HandoffOutcomeUnknown(Exception):
+class HandoffOutcomeUnknown(OutcomeUnknownError):
     """A handoff request may have reached the company; retry the same action and ID."""
     def __init__(self, action: str, request_id: str) -> None:
         super().__init__("The handoff outcome is unknown; retry the same action and request_id")
         self.action, self.request_id = action, request_id
 
 
-class ProtocolError(Exception):
+class ProtocolError(PoppyError):
     def __init__(
         self,
         message: str,
@@ -177,7 +261,7 @@ class Response:
 
 class EventPage(Response):
     cursor: str | None
-    events: list[dict[str, Any]]
+    events: list[ConversationEvent]
     working: bool
     has_more: bool
     closed: bool
@@ -304,7 +388,8 @@ class SignedOutConversation:
         client_id: str,
         pairwise_user_id: str | Callable[[str], Awaitable[str]],
         signer: Signer,
-        tenant_id: str = "poppy-agent",
+        company: DiscoveryResult | None = None,
+        tenant_id: str | None = None,
         authorize_destination: Callable[[str], bool] | None = None,
         allow_signed_in_only: bool = False,
         enable_operations: bool = False,
@@ -313,13 +398,21 @@ class SignedOutConversation:
         enable_disclosures: bool = False,
         operator_signer: Callable[[str, str, dict[str, str], bytes], Mapping[str, str]] | None = None,
     ) -> None:
-        from . import _is_https_url
         if not _is_https_url(client_id):
             raise ValueError("client_id must be an HTTPS URL")
         if isinstance(protocol_index, bool) or not isinstance(protocol_index, int) or protocol_index < 0:
             raise ValueError("protocol_index must be a non-negative integer")
         if operator_signer is not None and not callable(operator_signer):
             raise ValueError("operator_signer must be callable")
+        if tenant_id is not None:
+            warnings.warn(
+                "tenant_id is unused and deprecated; it will be removed in a future release",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+        self._initial_company: DiscoveryResult | None = (
+            _validate_discovery_result(company, domain) if company is not None else None
+        )
         self.allow_signed_in_only = allow_signed_in_only is True
         self._enable_operations = enable_operations is True
         self._enable_links = enable_links is True
@@ -365,16 +458,22 @@ class SignedOutConversation:
         self._active = False
         self._sid_used = False
         self._sid_extensions: str | None = None
+        self._coverage_sid: str | None = None
+        self._coverage_approved_sid: str | None = None
+        self._coverage_unavailable_sid: str | None = None
+        self._coverage_approved_task: str | None = None
+        self._coverage_approved_data: str | None = None
+        self._coverage_data: dict[str, Any] | None = None
         from .session import _OperationState
         self._ops = _OperationState()
         self._task_context: Any = None
         self._approval_context: Any = None
-        self._approval_expiry = None
+        self._approval_expiry: datetime | None = None
         self._direct_mode = False
         self._operation_page_ready = False
         self._operation_authorization_pending = False
         self._operation_delivered = False
-        self._operation_before_page = None
+        self._operation_before_page: tuple[tuple[Any, ...], bool] | None = None
 
     @property
     def _operation_revisions(self) -> dict[_OperationKey, tuple[bytes, bytes]]:
@@ -390,8 +489,12 @@ class SignedOutConversation:
 
     async def __aenter__(self) -> SignedOutConversation:
         # Discovery and transport are shared with the public discovery entry point.
-        from . import discover_async, _safe_client
-        company = await discover_async(self.domain)
+        from . import _safe_client, discover_async
+        company = (
+            copy.deepcopy(self._initial_company)
+            if self._initial_company is not None
+            else await discover_async(self.domain)
+        )
         self.http = _safe_client()
         try:
             await self._select_company(company)
@@ -418,13 +521,16 @@ class SignedOutConversation:
             raise
 
     async def _select_company(self, company, *, expected_endpoint=None):
-        from . import _authorize_url
         document = company.document
         company_host = document["organization"]["domain"].lower().rstrip(".")
-        if company_host != self.domain.lower().rstrip("."):
-            if self.authorize_destination is None:
-                raise ValueError("Company discovery redirected to a different domain")
-            await _authorize_url(company.source_url, self.authorize_destination)
+        await _authorize_cross_host(
+            lambda: company.source_url,
+            self.domain,
+            self.authorize_destination,
+            ValueError("Company discovery redirected to a different domain"),
+            target_host=company_host,
+            strip_trailing_dot=True,
+        )
         protocols = [p for p in document.get("agent", {}).get("protocols", []) if isinstance(p, dict) and p.get("type") == "poppy"]
         if expected_endpoint is not None:
             protocol = None
@@ -445,10 +551,13 @@ class SignedOutConversation:
         target = urlsplit(endpoint)
         if target.scheme != "https" or not target.hostname or target.port not in (None, 443) or target.username or target.password or target.query or target.fragment:
             raise ValueError("Conversation endpoint is not on the company domain")
-        if target.hostname != company_host:
-            if self.authorize_destination is None:
-                raise ValueError("Conversation endpoint is not on the company domain")
-            await _authorize_url(endpoint, self.authorize_destination)
+        await _authorize_cross_host(
+            endpoint,
+            company_host,
+            self.authorize_destination,
+            ValueError("Conversation endpoint is not on the company domain"),
+            target_host=target.hostname,
+        )
         if not company.protocol_version.startswith("1."):
             raise UnsupportedConversation("Signed-out conversations require Poppy 1.x")
         if self._resume_version is not None:
@@ -510,17 +619,17 @@ class SignedOutConversation:
             raise ValueError("Event page cursor was changed before delivery")
         self._commit_events(acknowledged=True)
 
-    def export_checkpoint(self) -> dict[str, Any]:
+    def export_checkpoint(self) -> ConversationCheckpoint:
         """Export private owner-bound state only after the host has delivered the page."""
         return self._export_checkpoint(allow_accepted_close=False)
 
-    def export_read_checkpoint(self) -> dict[str, Any]:
+    def export_read_checkpoint(self) -> ConversationCheckpoint:
         """Export a delivered cursor after close for strict read-only resumption."""
         if not self._close_accepted:
             raise ValueError("Close has not been accepted")
         return self._export_checkpoint(allow_accepted_close=True)
 
-    def _export_checkpoint(self, *, allow_accepted_close):
+    def _export_checkpoint(self, *, allow_accepted_close: bool) -> ConversationCheckpoint:
         if (self._lock.locked() or not self._active or not getattr(self, 'sid', None) or not isinstance(self.conversation_id, str)
                 or not _ID.fullmatch(self.conversation_id) or not self._checkpoint_complete
                 or self._pending_events is not None
@@ -534,16 +643,23 @@ class SignedOutConversation:
                 or any(not isinstance(value, str) or not value or len(value) > 2048
                        for value in (self.domain, self.client_id, self.issuer, self.endpoint, self.user_id, self.selected_version))):
             raise ValueError("Conversation is not ready for a checkpoint")
-        data = {'version': 1, 'domain': self.domain, 'client_id': self.client_id, 'issuer': self.issuer,
-                'endpoint': self.endpoint, 'user_id': self.user_id, 'account_key': self._account_key,
-                'conversation_id': self.conversation_id, 'cursor': self.cursor, 'protocol_version': self.selected_version}
-        if allow_accepted_close:
-            data['version'] = 2
+        data: ConversationCheckpoint = {
+            'version': 2 if allow_accepted_close else 1,
+            'domain': self.domain,
+            'client_id': self.client_id,
+            'issuer': self.issuer,
+            'endpoint': self.endpoint,
+            'user_id': self.user_id,
+            'account_key': self._account_key,
+            'conversation_id': self.conversation_id,
+            'cursor': self.cursor,
+            'protocol_version': self.selected_version,
+        }
         if len(json.dumps(data, ensure_ascii=True)) > 8192:
             raise ValueError("Checkpoint is too large")
         return data
 
-    def resume_checkpoint(self, checkpoint: dict[str, Any]) -> None:
+    def resume_checkpoint(self, checkpoint: Mapping[str, Any]) -> None:
         """Restore a trusted host checkpoint in this freshly entered Session without sending requests."""
         keys = {'version', 'domain', 'client_id', 'issuer', 'endpoint', 'user_id', 'account_key', 'conversation_id', 'cursor', 'protocol_version'}
         if (self._lock.locked() or not self._active or not getattr(self, 'sid', None) or self._resume_attempted or self.conversation_id is not None
@@ -584,7 +700,7 @@ class SignedOutConversation:
         if checkpoint['version'] == 2:
             self._read_only = self._close_accepted = True
 
-    def bind_direct_parent(self, checkpoint: dict[str, Any]) -> str:
+    def bind_direct_parent(self, checkpoint: Mapping[str, Any]) -> str:
         """Bind a fresh child to a trusted parent checkpoint without sending a request."""
         if not isinstance(checkpoint, dict) or checkpoint.get('version') != 1:
             raise ValueError("Direct conversation requires an active parent checkpoint")
@@ -627,7 +743,7 @@ class SignedOutConversation:
     async def _load_coverage(self):
         self._check_resume_owner()
         from . import _AddressLookupFailed
-        from .session import SignedOutSession, _validate_task_coverage
+        from .session import _signed_request, _validate_task_coverage
         tasks = self.company.document.get('tasks')
         self._coverage_approved_sid = self._coverage_approved_task = self._coverage_approved_data = None
         self._coverage_unavailable_sid = None
@@ -639,7 +755,7 @@ class SignedOutConversation:
         endpoint = str(httpx.URL(tasks['endpoint']))
         self._mark_sid_used()
         try:
-            result = await SignedOutSession._request_locked(self, 'GET', endpoint, lambda url: url == endpoint, False)
+            result = await _signed_request(self, 'GET', endpoint, lambda url: url == endpoint, False)
         except _AddressLookupFailed as exc:
             self._coverage_unavailable_sid = self.sid
             raise ProtocolError('Task coverage unavailable', code='coverage_unavailable') from exc
@@ -667,11 +783,11 @@ class SignedOutConversation:
                 self._coverage_sid, self._coverage_data = self.sid, None
                 return None
             if not isinstance(tasks, dict) or not isinstance(tasks.get('endpoint'), str):
-                raise ProtocolError('Invalid task coverage')
+                raise ProtocolError('Invalid task coverage') from None
             endpoint = str(httpx.URL(tasks['endpoint']))
             self._mark_sid_used()
             try:
-                result = await SignedOutSession._request_locked(self, 'GET', endpoint, lambda url: url == endpoint, False)
+                result = await _signed_request(self, 'GET', endpoint, lambda url: url == endpoint, False)
             except _AddressLookupFailed as retry_exc:
                 self._coverage_unavailable_sid = self.sid
                 raise ProtocolError('Task coverage unavailable', code='coverage_unavailable') from retry_exc
@@ -771,7 +887,13 @@ class SignedOutConversation:
 
     async def _request_once_inner(self, method, path, *, params, body, tokens):
         from . import _assert_safe_url, _parse_json_strict, _read_identity_body
-        from .session import _build_signed_headers, _check_rate_limit, _extract_auth_challenge, _raise_rate_limit
+        from .oauth import _DPOP_NONCE
+        from .session import (
+            _build_signed_headers,
+            _check_rate_limit,
+            _extract_auth_challenge,
+            _raise_rate_limit,
+        )
         if method == "GET" and path.endswith("/events"):
             self._operation_delivered = False
         url = str(httpx.URL(self.endpoint.rstrip("/") + path if path else self.endpoint))
@@ -786,14 +908,16 @@ class SignedOutConversation:
         if tokens is not None:
             try:
                 from .oauth import _resource_for_server
-                if (tokens.refresh_status != "ready" or tokens.issuer != self.issuer or tokens.client_id != self.client_id
+                authorize_account = self._authorize_account
+                if (authorize_account is None or tokens.refresh_status != "ready"
+                        or tokens.issuer != self.issuer or tokens.client_id != self.client_id
                         or tokens.user_id != self.user_id or not self._account_scopes <= tokens.scopes):
                     raise ValueError
                 resource = await _resource_for_server(self.endpoint, self.company_host, self.issuer)
                 if tokens.resource != resource:
                     raise ValueError
                 target = str(httpx.URL(url, params=params))
-                approved = await asyncio.to_thread(self._authorize_account, method, target,
+                approved = await asyncio.to_thread(authorize_account, method, target,
                                                    json.loads(json.dumps(body)) if body is not None else None)
                 if approved is not True:
                     raise ValueError
@@ -816,14 +940,15 @@ class SignedOutConversation:
             from .session import _is_dpop_nonce_challenge
             if (body and isinstance(body.get("message"), dict)
                     and "operations" in body["message"].get("extensions", {})
-                    and not self.uncertain_message_id and self._approval_expiry <= datetime.now(timezone.utc)):
+                    and not self.uncertain_message_id
+                    and (self._approval_expiry is None or self._approval_expiry <= datetime.now(timezone.utc))):
                 raise _ApprovalExpired("Approval expired; reconcile the outcome")
             self._mark_sid_used()
             async with self.http.stream(method, url, params=params, content=body_bytes if body is not None else None, headers=request_headers(nonce), follow_redirects=False, timeout=20) as response:
                 status = response.status_code
                 if tokens and tokens.token_type.lower() == "dpop":
                     resp_nonce = response.headers.get("dpop-nonce", "")
-                    if re.fullmatch(r"[\x21-\x7e]{1,1024}", resp_nonce):
+                    if _DPOP_NONCE.fullmatch(resp_nonce):
                         tokens.set_dpop_nonce(origin, resp_nonce)
                         if status == 401 and _is_dpop_nonce_challenge(response.headers):
                             return status, b"", dict(response.headers), resp_nonce
@@ -1235,16 +1360,16 @@ class SignedOutConversation:
         if path != self._uncertain_path:
             raise ProtocolError("Cannot retry after conversation path changed", status_code=400, code="retry_identity_changed")
         self._check_resume_owner()
-        preview = {'id': self.uncertain_message_id, 'text': self.uncertain_text,
+        preview: dict[str, Any] = {'id': self.uncertain_message_id, 'text': self.uncertain_text,
                    'destination': self.uncertain_endpoint.rstrip('/') + path if path else self.uncertain_endpoint,
                    'cursor': self.uncertain_cursor, 'wait': self.uncertain_wait}
         if self._uncertain_data_json is not None:
             preview['data'] = json.loads(self._uncertain_data_json)
         if self._uncertain_context_json is not None:
             preview['context'] = json.loads(self._uncertain_context_json)
-        return preview
+        return cast(RetryableMessagePreview, preview)
 
-    def retryable_message(self) -> dict[str, Any] | None:
+    def retryable_message(self) -> RetryableMessagePreview | None:
         """Return a detached preview of an eligible uncertain signed-out message, if any."""
         if not self._active or self._lock.locked():
             return None
@@ -1330,7 +1455,8 @@ class SignedOutConversation:
             was_uncertain = bool(self.uncertain_message_id)
             request_cursor = self.uncertain_cursor if was_uncertain else self.cursor
             latest_cursor = self.cursor
-            body = {"id": message_id}
+            body: dict[str, Any] = {"id": message_id}
+            message: dict[str, Any] | None = None
             if text is not None or data is not None or context is not None:
                 message = {"author": {"type": kind[0]}}
                 if text is not None:
@@ -1353,13 +1479,14 @@ class SignedOutConversation:
                     approval = kind[3]
                 else:
                     if (not self._operation_page_ready or not self._operation_delivered or self._read_only
-                            or operation_preview is None
+                            or operation_preview is None or approval_spec is None
                             or not self._ops.is_current(operation_preview, owner=self._operation_owner())):
                         raise ValueError("Operation changed or expired")
                     op_id, op_rev, input_type, reference = approval_spec
                     self._approval_expiry = _parse_operation_expiry(operation_preview["expires_at"])
                     approval = _build_user_approval(op_id, op_rev, input_type=input_type, reference=reference)
                     kind = ("agent", None, None, approval)
+                assert message is not None
                 message["extensions"] = {"operations": {"approval": copy.deepcopy(approval)}}
             if kind[1]:
                 body["parent_conversation_id"] = kind[1]

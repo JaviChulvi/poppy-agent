@@ -1,15 +1,25 @@
 """Private operator commands for the hosted agent identity."""
+from __future__ import annotations
+
 import argparse
 import getpass
 import json
 import sys
+from typing import Any
 
 from poppy_agent.identity import HostedIdentityClient, IdentityError
 
-from .host import _IDENTITY_VARIABLES, _get_config, _hosted_identity, identity_configured
+from .host import (
+    _IDENTITY_VARIABLES,
+    _get_config,
+    _hosted_identity,
+    identity_configured,
+)
+
+__all__ = ["main"]
 
 
-def main():
+def main() -> int:
     parser = argparse.ArgumentParser(description="Manage the local Hermes hosted identity in a private terminal")
     sub = parser.add_subparsers(dest="action", required=True)
     enroll = sub.add_parser("enroll")
@@ -32,7 +42,7 @@ def main():
             elif args.action == "retire":
                 client.retire()
         try:
-            status = client.status()
+            status: dict[str, Any] = dict(client.status())
         except IdentityError as exc:
             if args.action != "status" or str(exc) != "identity_not_found":
                 raise

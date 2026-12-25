@@ -22,7 +22,7 @@ classifiers = [
     "Programming Language :: Python :: 3.14",
     "Typing :: Typed",
 ]
-dependencies = ["poppy-agent>=0.1.0,<0.2"]
+dependencies = ["poppy-agent>=0.1.0,<0.2", "cryptography>=42"]
 
 [project.scripts]
 poppy-hermes-auth = "poppy_hermes.auth:main"
