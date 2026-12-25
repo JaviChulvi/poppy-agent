@@ -1,13 +1,17 @@
 import asyncio
 import base64
+import gc
 import hashlib
 import json
+from types import SimpleNamespace
+from typing import Any
 
 import httpx
 import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
 from referencing import Registry, Resource
 
+import poppy_agent.catalog as catalog_module
 from poppy_agent import catalog, session
 from poppy_agent.conversation import ProtocolError, Signer
 
@@ -335,7 +339,6 @@ def test_schema_load_is_shared_across_event_loops(monkeypatch):
 
 
 def test_poppy_04_rejects_rsa_identity(monkeypatch, rsa_identity_key):
-    from types import SimpleNamespace
     async def discover(_):
         return SimpleNamespace(protocol_version='0.4')
     monkeypatch.setattr(session, 'discover_async', discover)
@@ -352,7 +355,6 @@ def test_poppy_04_rejects_rsa_identity(monkeypatch, rsa_identity_key):
     'https://example.com/foo/%252e%252e/mcp',
 ])
 def test_invalid_catalog_endpoint_is_rejected_before_any_mcp_call(monkeypatch, endpoint):
-    from types import SimpleNamespace
     business, platform, _ = _catalog_fixture(endpoint=endpoint)
     company = SimpleNamespace(
         protocol_version='1.0', identifier='https://example.com',
@@ -389,7 +391,6 @@ def test_invalid_catalog_endpoint_is_rejected_before_any_mcp_call(monkeypatch, e
 ])
 @pytest.mark.parametrize('server_version', ['2025-11-25', '2025-06-18', '2025-03-26'])
 def test_poppy_listed_mcp_endpoint_negotiates_modern_mcp(monkeypatch, listed_url, server_version):
-    from types import SimpleNamespace
 
     import poppy_agent
     monkeypatch.setattr(poppy_agent, '_rate_limits', {})
@@ -582,7 +583,6 @@ def test_catalog_ucp_supported_versions_lookup(monkeypatch, mode):
     ('https://example.com/other%23tool', 'https://example.com/mcp', False),
 ])
 def test_is_listed_mcp_endpoint_classification(listed_url, endpoint, expected):
-    from types import SimpleNamespace
     company = SimpleNamespace(document={'apis': [{'type': 'mcp', 'url': listed_url}]})
     assert catalog._is_listed_mcp_endpoint(endpoint, company) is expected
 
@@ -684,3 +684,179 @@ def test_catalog_rejects_unsafe_platform_profile_url(url):
     with pytest.raises(ValueError, match='Platform profile'):
         asyncio.run(catalog.search_catalog('example.com', 'shoes', platform_profile_url=url,
             client_id='https://agent.example', pairwise_user_id='user', signer=None))
+
+
+def test_cached_schema_registry_cancelled_waiter_emits_no_unretrieved_exception(monkeypatch):
+    """A cancelled waiter on _cached_schema_registry never triggers 'Future exception was never retrieved'."""
+    owner_started = asyncio.Event()
+    release_owner = asyncio.Event()
+    unhandled: list[dict[str, Any]] = []
+
+    async def failing_schema_registry(_client, _key):
+        owner_started.set()
+        await release_owner.wait()
+        raise RuntimeError("upstream schema load failed")
+
+    monkeypatch.setattr(catalog_module, "_schema_registry", failing_schema_registry)
+    monkeypatch.setattr(catalog_module, "_registry_cache", {})
+    monkeypatch.setattr(catalog_module, "_registry_pending", {})
+
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        prev_handler = loop.get_exception_handler()
+        loop.set_exception_handler(lambda _loop, ctx: unhandled.append(ctx))
+        try:
+            owner_task = asyncio.create_task(catalog_module._cached_schema_registry(object(), ("https://schema.example/a.json",)))
+            await owner_started.wait()
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(
+                    catalog_module._cached_schema_registry(object(), ("https://schema.example/a.json",)),
+                    timeout=0.02,
+                )
+            release_owner.set()
+            with pytest.raises(RuntimeError, match="upstream schema load failed"):
+                await owner_task
+            gc.collect()
+            await asyncio.sleep(0)
+        finally:
+            loop.set_exception_handler(prev_handler)
+
+    asyncio.run(exercise())
+    assert unhandled == [], f"Unexpected unhandled loop exceptions: {unhandled}"
+
+
+def test_catalog_schema_registry_resolution_cycles_and_bounds(monkeypatch):
+    """_schema_registry follows allowed relative/absolute $refs, stops on cycles, and rejects bad hosts/ids/counts."""
+    ver = catalog_module.VERSION
+    root_url = f"https://ucp.dev/{ver}/schemas/shopping/catalog_search.json"
+    nested_url = f"https://ucp.dev/{ver}/schemas/common/item.json"
+    shopify_url = f"https://shopify.dev/ucp/schemas/{ver}/shopify_catalog.json"
+
+    schema_draft = "https://json-schema.org/draft/2020-12/schema"
+    docs = {
+        root_url: {
+            "$schema": schema_draft,
+            "$id": root_url,
+            "type": "object",
+            "properties": {"item": {"$ref": "../common/item.json#/$defs/item"}},
+        },
+        nested_url: {
+            "$schema": schema_draft,
+            "$id": nested_url,
+            "$defs": {"item": {"$ref": shopify_url}, "self": {"$ref": root_url}},
+        },
+        shopify_url: {
+            "$schema": schema_draft,
+            "$id": shopify_url,
+            "type": "object",
+        },
+    }
+
+    async def fake_fetch(_client, url, _auth):
+        if url in docs:
+            return docs[url], url
+        raise AssertionError(f"Unexpected fetch {url}")
+
+    monkeypatch.setattr(catalog_module, "_fetch", fake_fetch)
+
+    registry, seen = asyncio.run(catalog_module._schema_registry(None, [root_url]))
+    assert set(seen) == {root_url, nested_url, shopify_url}
+    assert registry.get(root_url) is not None
+
+    # Rejects disallowed host, query string, wrong version, and $id mismatch.
+    for bad_root in (
+        "https://evil.example/schemas/a.json",
+        f"https://ucp.dev/{ver}/schemas/a.json?x=1",
+        "https://ucp.dev/1999-01-01/schemas/a.json",
+    ):
+        with pytest.raises(ProtocolError, match="Unsupported catalog schema reference"):
+            asyncio.run(catalog_module._schema_registry(None, [bad_root]))
+
+    bad_id_url = f"https://ucp.dev/{ver}/schemas/bad_id.json"
+    docs[bad_id_url] = {"$schema": schema_draft, "$id": "https://ucp.dev/other.json"}
+    with pytest.raises(ProtocolError, match="Unexpected catalog schema identity"):
+        asyncio.run(catalog_module._schema_registry(None, [bad_id_url]))
+
+    # Rejects >100 schemas in one registry graph.
+    chain_docs = {}
+    for i in range(102):
+        u = f"https://ucp.dev/{ver}/schemas/chain/{i}.json"
+        nxt = f"https://ucp.dev/{ver}/schemas/chain/{i + 1}.json"
+        chain_docs[u] = {"$schema": schema_draft, "$id": u, "properties": {"n": {"$ref": nxt}}}
+
+    async def chain_fetch(_client, url, _auth):
+        return chain_docs[url], url
+
+    monkeypatch.setattr(catalog_module, "_fetch", chain_fetch)
+    with pytest.raises(ProtocolError, match="Unsupported catalog schema reference"):
+        asyncio.run(catalog_module._schema_registry(None, [f"https://ucp.dev/{ver}/schemas/chain/0.json"]))
+
+
+def test_catalog_mcp_call_refreshes_expiring_delegation(monkeypatch, p256_key):
+    signer = Signer(p256_key, "k")
+    old_dlg = signer.delegate("https://agent.example/c")
+    old_dlg.expires = 0  # Force expired delegation
+    company = SimpleNamespace(identifier="https://example.com", document={})
+    sess = SimpleNamespace(signer=signer, delegation=old_dlg)
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.method == "DELETE":
+            return httpx.Response(204)
+        body = json.loads(req.content)
+        method = body.get("method")
+        if method == "initialize":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}}}})
+        if method == "notifications/initialized":
+            return httpx.Response(202)
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {"structuredContent": {"ok": True}}})
+    monkeypatch.setattr(catalog_module, "_rate_limited", lambda *_: 0)
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await catalog_module._mcp_call(
+                client, url="https://example.com/mcp", poppy_version="1.0", delegation=old_dlg,
+                client_id="https://agent.example/c", company=company, sid="sid-1", user_id="u",
+                platform_profile_url="https://p.example/ucp.json", tool="search_catalog", arguments={},
+                validate=lambda _v: None, session=sess,
+            )
+    assert asyncio.run(run()) == {"ok": True}
+    assert sess.delegation is not old_dlg and sess.delegation.expires > 0
+
+
+def test_ucp_schema_registry_ttl_refresh_and_malformed_extends(monkeypatch):
+    monkeypatch.setattr(catalog_module, "_registry_cache", {})
+    monkeypatch.setattr(catalog_module, "_registry_pending", {})
+    loads = 0
+
+    async def fake_load(_client, _roots):
+        nonlocal loads
+        loads += 1
+        return (f"reg-{loads}", {})
+
+    monkeypatch.setattr(catalog_module, "_schema_registry", fake_load)
+
+    async def run_cache():
+        r1 = await catalog_module._cached_schema_registry(object(), [catalog_module.SCHEMA])
+        assert r1 == ("reg-1", {})
+        assert not catalog_module._registry_pending
+        catalog_module._registry_cache[(catalog_module.SCHEMA,)] = (0.0, r1)
+        r2 = await catalog_module._cached_schema_registry(object(), [catalog_module.SCHEMA])
+        assert r2 == ("reg-2", {})
+        assert not catalog_module._registry_pending
+
+    asyncio.run(run_cache())
+    assert loads == 2
+
+    for bad_extends in (None, 1, catalog_module.CAPABILITY):
+        profile = {"ucp": {"capabilities": {catalog_module.EXTENSION: [{
+            "version": catalog_module.VERSION,
+            "spec": catalog_module.EXTENSION_SPEC,
+            "schema": "https://shopify.dev/ucp/schemas/2026-08-25/shopify_catalog.json",
+            "extends": bad_extends,
+        }]}}}
+        with pytest.raises(ProtocolError, match="Shopify catalog extension"):
+            catalog_module._require_ucp_capability(
+                profile, catalog_module.EXTENSION, version=catalog_module.VERSION,
+                spec=catalog_module.EXTENSION_SPEC,
+                schema="https://shopify.dev/ucp/schemas/2026-08-25/shopify_catalog.json",
+                business=True, extension=True, extends=catalog_module.CAPABILITY,
+                error_message="Shopify catalog extension is not supported",
+            )

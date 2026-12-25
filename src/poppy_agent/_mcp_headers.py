@@ -4,6 +4,7 @@ import re
 from typing import Any
 
 _TOKEN = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
+_MCP_SESSION_ID = re.compile(r'^[\x21-\x7e]{1,256}$')
 
 
 def encode_value(value):

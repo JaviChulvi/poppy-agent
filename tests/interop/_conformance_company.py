@@ -287,11 +287,9 @@ class ConformanceOracle:
         seen_dpop_jtis: set[str] = set()
         seen_assertion_jtis: set[str] = set()
         sid_extensions: dict[str, set[str | None]] = {}
-        sid_versions: dict[str, set[str | None]] = {}
         company_subs: dict[str, set[str]] = {}
         company_delegated_kids: dict[str, set[str]] = {}
         user_req_ids: dict[tuple[str, str], dict[str, bytes]] = {}
-        seen_dpop_nonces: dict[str, str] = {}
 
         jwks_by_kid = {k["kid"]: public_key_from_jwk(k) for k in self.agent_jwks.get("keys", [])}
         now = time.time()
@@ -383,7 +381,6 @@ class ConformanceOracle:
                     # Version & Extension constancy per sid
                     pv = rec.headers.get("poppy-version")
                     assert pv == "1.0"
-                    sid_versions.setdefault(sc["sid"], set()).add(pv)
                     sid_extensions.setdefault(sc["sid"], set()).add(rec.headers.get("poppy-extensions"))
                     if len(sid_extensions[sc["sid"]]) > 1:
                         self._fail("session.extensions-constant", f"sid={sc['sid']} changed Poppy-Extensions: {sid_extensions[sc['sid']]}")
@@ -420,8 +417,6 @@ class ConformanceOracle:
                     if has_auth:
                         _, _, tok = rec.headers["authorization"].partition(" ")
                         assert dc["ath"] == b64u_encode(hashlib.sha256(tok.encode()).digest())
-                    if "nonce" in dc:
-                        seen_dpop_nonces[rec.host] = dc["nonce"]
                     verdicts["dpop.valid"] = "PASS"
                 except Exception as exc:
                     verdicts["dpop.valid"] = "FAIL"
@@ -916,15 +911,10 @@ class ConformanceTLSServer:
 
         # Conversations with wait=None, cursor="", Operations v3 + session_ended recovery
         if path == "/conversations" and method == "POST":
+            assert isinstance(json.loads(body), dict)
             qdict = dict(query)
             if "wait" not in qdict:
                 return jresp(201, {"conversation_id": "cnv_nowait"})
-            payload = json.loads(body)
-            if payload.get("parent_conversation_id"):
-                return jresp(201, {
-                    "conversation_id": "cnv_direct_1", "cursor": "cur_d1", "events": [],
-                    "has_more": False, "working": False, "closed": False, "handoff": "none", "responder": "human",
-                })
             return jresp(201, {
                 "conversation_id": "cnv_a1", "cursor": "cur_1",
                 "events": [{

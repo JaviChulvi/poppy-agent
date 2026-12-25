@@ -1,4 +1,5 @@
 import asyncio
+import importlib.metadata
 import json
 from types import SimpleNamespace
 
@@ -7,18 +8,17 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
 
 import poppy_agent.session as module
+from poppy_agent import __version__
 from poppy_agent.conversation import ProtocolError, Signer
 from poppy_agent.mcp import MCPClient
 from poppy_agent.session import SignedOutSession
 
+from .conftest import make_company, patch_sdk_http
+
 
 def test_lifecycle_pagination_and_authorized_read(monkeypatch):
-    company = SimpleNamespace(protocol_version='1.0', organization={'domain': 'example.com'}, source_url='https://example.com/.well-known/poppy.json', identifier='https://example.com', document={'apis': [{'type': 'mcp', 'url': 'https://example.com/mcp'}]})
-    async def discover(_): return company
-    async def safe(_): pass
-    monkeypatch.setattr(module, 'discover_async', discover)
-    monkeypatch.setattr(module, '_assert_safe_url', safe)
-    monkeypatch.setattr(module, '_rate_limited', lambda *args: 0)
+    company = make_company(with_conversation=False)
+    patch_sdk_http(monkeypatch, modules=(module,), company=company)
     seen = []
     def handler(req):
         if req.method == 'DELETE':
@@ -151,12 +151,8 @@ def test_failed_initialization_retains_session_when_cleanup_fails(failure):
 
 
 def test_sse_chunks_are_processed_once_and_bounded(monkeypatch):
-    company = SimpleNamespace(protocol_version='1.0', organization={'domain': 'example.com'}, source_url='https://example.com/.well-known/poppy.json', identifier='https://example.com', document={})
-    async def discover(_): return company
-    async def safe(_): pass
-    monkeypatch.setattr(module, 'discover_async', discover)
-    monkeypatch.setattr(module, '_assert_safe_url', safe)
-    monkeypatch.setattr(module, '_rate_limited', lambda *args: 0)
+    company = make_company(with_conversation=False, with_mcp=False)
+    patch_sdk_http(monkeypatch, modules=(module,), company=company)
     original = json.loads
     parsed = []
     def loads(value, *a, **kw):
@@ -227,12 +223,8 @@ def test_concurrent_close_waits_for_failed_connect_cleanup():
 
 @pytest.mark.parametrize('separator', [b'\r', b'\n', b'\r\n'])
 def test_sse_bom_and_line_endings_split_across_chunks(monkeypatch, separator):
-    company = SimpleNamespace(protocol_version='1.0', organization={'domain': 'example.com'}, source_url='https://example.com/.well-known/poppy.json', identifier='https://example.com', document={})
-    async def discover(_): return company
-    async def safe(_): pass
-    monkeypatch.setattr(module, 'discover_async', discover)
-    monkeypatch.setattr(module, '_assert_safe_url', safe)
-    monkeypatch.setattr(module, '_rate_limited', lambda *args: 0)
+    company = make_company(with_conversation=False, with_mcp=False)
+    patch_sdk_http(monkeypatch, modules=(module,), company=company)
     class SingleBytes(httpx.AsyncByteStream):
         async def __aiter__(self):
             data = b'\xef\xbb\xbfdata: {"jsonrpc":"2.0","id":"id","result":{}}' + separator * 2
@@ -249,12 +241,8 @@ def test_sse_bom_and_line_endings_split_across_chunks(monkeypatch, separator):
 
 @pytest.mark.parametrize('failure', ['malformed', 'timeout', 'cancelled'])
 def test_initialize_failure_after_headers_closes_remote_session(monkeypatch, failure):
-    company = SimpleNamespace(protocol_version='1.0', organization={'domain': 'example.com'}, source_url='https://example.com/.well-known/poppy.json', identifier='https://example.com', document={'apis': [{'type': 'mcp', 'url': 'https://example.com/mcp'}]})
-    async def discover(_): return company
-    async def safe(_): pass
-    monkeypatch.setattr(module, 'discover_async', discover)
-    monkeypatch.setattr(module, '_assert_safe_url', safe)
-    monkeypatch.setattr(module, '_rate_limited', lambda *args: 0)
+    company = make_company(with_conversation=False)
+    patch_sdk_http(monkeypatch, modules=(module,), company=company)
     seen = []
     class Broken(httpx.AsyncByteStream):
         async def __aiter__(self):
@@ -283,12 +271,8 @@ def test_initialize_failure_after_headers_closes_remote_session(monkeypatch, fai
 
 @pytest.mark.parametrize('separator', [b'\n', b'\r'])
 def test_sse_single_large_chunk_scans_forward_once(monkeypatch, separator):
-    company = SimpleNamespace(protocol_version='1.0', organization={'domain': 'example.com'}, source_url='https://example.com/.well-known/poppy.json', identifier='https://example.com', document={})
-    async def discover(_): return company
-    async def safe(_): pass
-    monkeypatch.setattr(module, 'discover_async', discover)
-    monkeypatch.setattr(module, '_assert_safe_url', safe)
-    monkeypatch.setattr(module, '_rate_limited', lambda *args: 0)
+    company = make_company(with_conversation=False, with_mcp=False)
+    patch_sdk_http(monkeypatch, modules=(module,), company=company)
     compiled = module._SSE_LINE_END
     class CountingPattern:
         inspected = 0
@@ -324,11 +308,7 @@ def test_local_release_forgets_state_without_network():
 def test_modern_stateless_negotiation_annotated_headers_and_cancel(monkeypatch):
     endpoint = 'https://example.com/mcp'
     company = SimpleNamespace(protocol_version='1.0', organization={'domain': 'example.com'}, source_url='https://example.com/.well-known/poppy.json', identifier='https://example.com', document={'apis': [{'type': 'mcp', 'url': endpoint}]})
-    async def discover(_): return company
-    async def safe(_): pass
-    monkeypatch.setattr(module, 'discover_async', discover)
-    monkeypatch.setattr(module, '_assert_safe_url', safe)
-    monkeypatch.setattr(module, '_rate_limited', lambda *args: 0)
+    patch_sdk_http(monkeypatch, modules=(module,), company=company)
     methods = []
     def handler(req):
         body = json.loads(req.content)
@@ -391,12 +371,8 @@ def test_modern_negotiation_errors_do_not_downgrade(code):
 
 @pytest.mark.parametrize('status', [400, 404, 405])
 def test_legacy_probe_can_fall_back_on_non_json_error(monkeypatch, status):
-    company = SimpleNamespace(protocol_version='1.0', organization={'domain': 'example.com'}, source_url='https://example.com/.well-known/poppy.json', identifier='https://example.com', document={'apis': [{'type': 'mcp', 'url': 'https://example.com/mcp'}]})
-    async def discover(_): return company
-    async def safe(_): pass
-    monkeypatch.setattr(module, 'discover_async', discover)
-    monkeypatch.setattr(module, '_assert_safe_url', safe)
-    monkeypatch.setattr(module, '_rate_limited', lambda *args: 0)
+    company = make_company(with_conversation=False)
+    patch_sdk_http(monkeypatch, modules=(module,), company=company)
     def handler(req):
         body = json.loads(req.content)
         if body['method'] == 'server/discover': return httpx.Response(status, text='legacy server')
@@ -633,7 +609,7 @@ def test_dpop_nonce_is_reused_across_mcp_requests_without_replaying_tools(monkey
             assert state['tools'] == 2
             await client.close()
             await client.detach_account()
-            assert client._dpop_nonce is None
+            assert client._account is None
     asyncio.run(run())
     assert state['seen'] == ['server/discover', 'server/discover', 'initialize', 'notifications/initialized', 'tools/list', 'tools/call', 'tools/call', 'close']
 
@@ -769,11 +745,7 @@ def test_mcp_surfaces_auth_challenges_and_extension_required(monkeypatch, status
     company = SimpleNamespace(protocol_version='1.0', organization={'domain': 'example.com'},
         source_url='https://example.com/.well-known/poppy.json', identifier='https://example.com',
         document={'apis': [{'type': 'mcp', 'url': endpoint}]})
-    async def discover(_): return company
-    async def safe(_): pass
-    monkeypatch.setattr(module, 'discover_async', discover)
-    monkeypatch.setattr(module, '_assert_safe_url', safe)
-    monkeypatch.setattr(module, '_rate_limited', lambda *args: 0)
+    patch_sdk_http(monkeypatch, modules=(module,), company=company)
     def handler(req):
         return httpx.Response(status, headers=headers, content=body)
     monkeypatch.setattr(module, '_safe_client', lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
@@ -789,3 +761,74 @@ def test_mcp_surfaces_auth_challenges_and_extension_required(monkeypatch, status
             assert exc.value.required_scope == expected_scope
             assert exc.value.resource_metadata == expected_meta
     asyncio.run(run())
+
+
+def test_version_export_and_mcp_client_info_version(monkeypatch):
+    """__version__ matches distribution metadata and is sent in MCP clientInfo.version."""
+    assert __version__ == importlib.metadata.version("poppy-agent")
+
+    seen_versions: list[str] = []
+    company = make_company()
+
+    async def safe(_url):
+        return None
+
+    def make_transport(modern: bool):
+        def handle(req: httpx.Request) -> httpx.Response:
+            if req.url.path == "/tasks":
+                return httpx.Response(200, json={"excluded_tasks": []})
+            if req.method == "DELETE":
+                return httpx.Response(204)
+            msg = json.loads(req.content)
+            method = msg.get("method")
+            if method == "server/discover":
+                meta = msg.get("params", {}).get("_meta", {})
+                seen_versions.append(meta["io.modelcontextprotocol/clientInfo"]["version"])
+                if modern:
+                    return httpx.Response(
+                        200,
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": msg["id"],
+                            "result": {"supportedVersions": ["2026-07-28"], "capabilities": {"tools": {}}},
+                        },
+                    )
+                return httpx.Response(404, json={})
+            if method == "initialize":
+                seen_versions.append(msg["params"]["clientInfo"]["version"])
+                return httpx.Response(
+                    200,
+                    headers={"Mcp-Session-Id": "sess-1"},
+                    json={"jsonrpc": "2.0", "id": msg["id"], "result": {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}}}},
+                )
+            if method == "notifications/initialized":
+                return httpx.Response(202)
+            raise AssertionError(f"Unexpected method {method}")
+
+        return httpx.MockTransport(handle)
+
+    monkeypatch.setattr(module, "_assert_safe_url", safe)
+    monkeypatch.setattr(module, "_rate_limited", lambda *_: 0)
+    signer = Signer(ec.generate_private_key(ec.SECP256R1()), "kid")
+
+    async def run():
+        for modern in (True, False):
+            monkeypatch.setattr(
+                module,
+                "_safe_client",
+                lambda modern=modern: httpx.AsyncClient(transport=make_transport(modern)),
+            )
+            async with SignedOutSession(
+                "example.com",
+                client_id="https://agent.example/client",
+                pairwise_user_id="user",
+                signer=signer,
+                company=company,
+            ) as sess:
+                await sess.task_coverage()
+                client = MCPClient(sess, "https://example.com/mcp", authorize_tool=lambda *_: True)
+                await client.connect()
+                await client.close()
+
+    asyncio.run(run())
+    assert seen_versions == [__version__, __version__, __version__]

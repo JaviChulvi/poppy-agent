@@ -1,6 +1,5 @@
 """Exercise the owned SDK against a small local company over verified TLS."""
 import asyncio
-import base64
 import json
 import ssl
 from datetime import datetime, timedelta, timezone
@@ -13,24 +12,12 @@ from cryptography import x509
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 from cryptography.x509.oid import NameOID
 
 import poppy_agent
 from poppy_agent.conversation import ProtocolError, SignedOutConversation, Signer
 
-
-def decode(value):
-    return base64.urlsafe_b64decode(value + '=' * (-len(value) % 4))
-
-
-def verify(token, key):
-    header, claims, signature = token.split('.')
-    raw = decode(signature)
-    assert len(raw) == 64
-    key.verify(encode_dss_signature(int.from_bytes(raw[:32], 'big'), int.from_bytes(raw[32:], 'big')),
-               (header + '.' + claims).encode(), ec.ECDSA(hashes.SHA256()))
-    return json.loads(decode(header)), json.loads(decode(claims))
+from ._conformance_company import b64u_decode, public_key_from_jwk, verify_jwt
 
 
 @pytest.mark.parametrize('wait', [0, 1])
@@ -82,12 +69,10 @@ def test_signed_out_conversation_over_tls(monkeypatch, tmp_path, wait):
                 assert sorted(query) == sorted(expected[2].items())
                 try:
                     token = headers['poppy-session']
-                    session_header = json.loads(decode(token.split('.')[0]))
-                    dlg_header, delegation = verify(session_header['poppy_dlg'], identity.public_key())
-                    jwk = delegation['cnf']['jwk']
-                    number = lambda v: int.from_bytes(decode(v), 'big')
-                    delegated = ec.EllipticCurvePublicNumbers(number(jwk['x']), number(jwk['y']), ec.SECP256R1()).public_key()
-                    _, session = verify(token, delegated)
+                    session_header = json.loads(b64u_decode(token.split('.')[0]))
+                    dlg_header, delegation = verify_jwt(session_header['poppy_dlg'], identity.public_key())
+                    delegated = public_key_from_jwk(delegation['cnf']['jwk'])
+                    _, session = verify_jwt(token, delegated)
                     assert dlg_header['kid'] == 'identity-key'
                     assert delegation['iss'] == session['iss'] == 'https://agent.example/agent.json'
                     assert delegation['iat'] <= datetime.now(timezone.utc).timestamp() < delegation['exp']

@@ -7,10 +7,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Literal, TypedDict, cast
 
-from . import (
-    _parse_rfc3339,
-)
-from .conversation import _is_https_link
+from . import _parse_rfc3339
+from ._core import _is_https_link
 
 _TOKEN = object()
 
@@ -95,8 +93,7 @@ def parse_ask_response(data, *, binding):
         raise ValueError("Invalid Ask answer")
     answer = data["answer"]
     if not isinstance(answer.get("plain"), str) or any(
-        key in answer and not isinstance(answer[key], str) for key in ("markdown", "html")
-    ):
+        key in answer and not isinstance(answer[key], str) for key in ("markdown", "html")):
         raise ValueError("Invalid Ask answer")
 
     messages = data.get("messages", [])
@@ -110,8 +107,7 @@ def parse_ask_response(data, *, binding):
         if message["type"] != "info" and not isinstance(message.get("code"), str):
             raise ValueError("Invalid Ask message")
         if message["type"] == "error" and message.get("severity") not in (
-            "recoverable", "requires_buyer_input", "requires_buyer_review", "unrecoverable"
-        ):
+            "recoverable", "requires_buyer_input", "requires_buyer_review", "unrecoverable"):
             raise ValueError("Invalid Ask message")
         if "content_type" in message and message["content_type"] not in ("plain", "markdown"):
             raise ValueError("Invalid Ask message")

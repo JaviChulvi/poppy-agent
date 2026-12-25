@@ -3,15 +3,19 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import ipaddress
 import re
 import secrets
 import time
-from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Literal, TypeAlias, TypedDict
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from itertools import islice
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias, TypedDict, cast
+from urllib.parse import SplitResult, parse_qsl, urlencode, urlsplit, urlunsplit
 
 import httpx
+from cryptography.exceptions import UnsupportedAlgorithm
+from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 
 from . import (
@@ -27,26 +31,36 @@ from . import (
     _safe_client,
     _well_known_url,
 )
-from .conversation import _b64, _jwt, _p256_jwk
+from ._core import _b64, _is_p256_key, _jwt, _p256_jwk
 
 if TYPE_CHECKING:
     from . import DiscoveryResult
-    from .conversation import Signer
+    from ._core import Signer
 
 __all__ = [
     "CompanyScopeInfo",
     "DeviceAuthorizationDetails",
     "DeviceSignIn",
     "DirectAuthorizationDetails",
+    "DirectLoopback",
     "DirectSignIn",
     "OAuthError",
+    "RefreshStatus",
     "ScopeHint",
     "ScopeInput",
+    "SignInCapabilities",
+    "SignInFlowSupport",
+    "TokenRecord",
     "Tokens",
+    "available_sign_in_flows",
     "company_scopes",
     "fetch_client_metadata",
     "is_valid_scope",
+    "normalize_scope_hints",
     "parse_scopes",
+    "refresh_persisted",
+    "revoke_persisted",
+    "sign_in_capabilities",
 ]
 
 _DEVICE_GRANT = 'urn:ietf:params:oauth:grant-type:device_code'
@@ -55,8 +69,11 @@ _SCOPE_TOKEN = r'[\x21\x23-\x5b\x5d-\x7e]+'
 _SCOPE = re.compile(rf'^{_SCOPE_TOKEN}$')
 _SCOPE_LIST = re.compile(rf'^{_SCOPE_TOKEN}(?: {_SCOPE_TOKEN})*$')
 _DPOP_NONCE = re.compile(r'^[\x21-\x7e]{1,1024}$')
-_MCP_SESSION_ID = re.compile(r'^[\x21-\x7e]{1,256}$')
+_HEADER_NAME = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+_RESERVED_REDIRECT_PARAMS = frozenset({'state', 'iss', 'code', 'error'})
 ScopeInput: TypeAlias = list[str] | tuple[str, ...] | set[str] | frozenset[str]
+RefreshStatus: TypeAlias = Literal["ready", "unknown", "replaced", "revoked"]
+_REFRESH_STATUSES = frozenset({"ready", "unknown", "replaced", "revoked"})
 
 
 class DeviceAuthorizationDetails(TypedDict):
@@ -84,6 +101,50 @@ class CompanyScopeInfo(TypedDict):
     hint: ScopeHint | None
 
 
+class TokenRecord(TypedDict):
+    access_token: str
+    token_type: str
+    refresh_token: str | None
+    scopes: list[str]
+    grant_scopes: list[str]
+    expires_in: int | None
+    issuer: str | None
+    client_id: str | None
+    resource: str | None
+    user_id: str | None
+    refresh_status: RefreshStatus
+    offline_access_granted: bool
+    dpop_key: str | None
+
+
+class SignInFlowSupport(TypedDict):
+    """Per-flow sign-in support: ``enabled`` reflects auth/DPoP/PAR policy; ``endpoint_advertised`` confirms the flow endpoint is present."""
+
+    advertised: bool | None
+    enabled: bool | None
+    endpoint_advertised: bool
+    sdk_flow_implemented: bool
+
+
+class SignInCapabilities(TypedDict):
+    scope_descriptions: list[dict[str, Any]] | None
+    scope_descriptions_incomplete: bool
+    scope_hints: dict[str, ScopeHint] | None
+    scope_hints_incomplete: bool
+    issuer_scopes_supported: list[str] | None
+    issuer_scopes_incomplete: bool
+    resource_scopes_supported: list[str] | None
+    resource_scopes_incomplete: bool
+    sign_in_disabled: bool
+    issuer_metadata_verified: bool
+    dpop_supported: bool
+    par_advertised: bool
+    par_required: bool
+    direct: SignInFlowSupport
+    device: SignInFlowSupport
+    poppy_1x: bool
+
+
 class OAuthError(PoppyError):
     """A sanitized authorization error. The code never contains server text."""
     def __init__(self, code: str, *, retry_after: int | None = None) -> None:
@@ -101,6 +162,12 @@ def is_valid_scope(name: Any, *, max_length: int | None = None) -> bool:
     return _SCOPE.fullmatch(name) is not None
 
 
+def _validate_refresh_status(status: Any) -> RefreshStatus:
+    if not isinstance(status, str) or status not in _REFRESH_STATUSES:
+        raise ValueError('Invalid refresh_status field')
+    return cast(RefreshStatus, status)
+
+
 def parse_scopes(value: ScopeInput) -> frozenset[str]:
     """Validate and return a non-empty frozenset of RFC 6749 OAuth scope tokens."""
     if not isinstance(value, (list, tuple, set, frozenset)) or not value or any(not is_valid_scope(s) for s in value):
@@ -108,14 +175,45 @@ def parse_scopes(value: ScopeInput) -> frozenset[str]:
     return frozenset(value)
 
 
-_scopes = parse_scopes
+def _validate_redirect_uri(uri: Any, client_host: str) -> tuple[SplitResult, list[tuple[str, str]], bool]:
+    """Validate an OAuth redirect URI per RFC 6749 / RFC 8252 and Poppy 1.0."""
+    if (not isinstance(uri, str) or not uri or not uri.isascii() or '#' in uri or '\\' in uri
+        or any(ord(c) < 0x21 or ord(c) >= 0x7f for c in uri)):
+        raise ValueError('Invalid redirect URI')
+    try:
+        parts = urlsplit(uri)
+        _ = parts.port
+        loopback = False
+        if parts.hostname:
+            try:
+                loopback = ipaddress.ip_address(parts.hostname).is_loopback
+            except ValueError:
+                pass
+        if (not parts.hostname or parts.username is not None or parts.password is not None or parts.fragment
+            or not (parts.scheme == 'https' or (parts.scheme == 'http' and loopback))):
+            raise ValueError('Invalid redirect URI')
+        if parts.scheme == 'https' and parts.hostname.lower() != client_host.lower():
+            raise ValueError('Invalid redirect URI: HTTPS host must match client_id host')
+        static = parse_qsl(parts.query, keep_blank_values=True, max_num_fields=100)
+        if any(key in _RESERVED_REDIRECT_PARAMS for key, _ in static):
+            raise ValueError('Invalid redirect URI: must not include reserved OAuth parameters')
+    except ValueError as exc:
+        raise ValueError(str(exc) or 'Invalid redirect URI') from None
+    return parts, static, loopback
 
 
-async def fetch_client_metadata(
-    client_id: str,
-    *,
-    authorize_url: Callable[[str], bool] | None = None,
-) -> dict[str, Any]:
+def _url_origin(url: str) -> str | None:
+    try:
+        parts = urlsplit(url)
+        if not parts.scheme or not parts.netloc:
+            return None
+        return f'{parts.scheme}://{parts.netloc}'
+    except ValueError:
+        return None
+
+
+async def fetch_client_metadata(client_id: str, *,
+    authorize_url: Callable[[str], bool] | None = None) -> dict[str, Any]:
     """Fetch and validate a published Poppy client metadata document."""
     async with _safe_client() as http:
         metadata, _ = await _fetch(http, client_id, authorize_url)
@@ -155,22 +253,11 @@ async def _resource_for_server(server, company_host, identifier, *, require_issu
 
 class Tokens:
     """Credentials for one user. Persist securely together with the DPoP key."""
-    def __init__(
-        self,
-        access_token: str,
-        token_type: str,
-        refresh_token: str | None,
-        scopes: set[str] | frozenset[str],
-        dpop_key: ec.EllipticCurvePrivateKey | None,
-        expires_in: int | None = None,
-        grant_scopes: set[str] | frozenset[str] | None = None,
-        issuer: str | None = None,
-        client_id: str | None = None,
-        refresh_status: str = "ready",
-        resource: str | None = None,
-        user_id: str | None = None,
-        offline_access_granted: bool = False,
-    ) -> None:
+    def __init__(self, access_token: str, token_type: str, refresh_token: str | None,
+        scopes: set[str] | frozenset[str], dpop_key: ec.EllipticCurvePrivateKey | None,
+        expires_in: int | None = None, grant_scopes: set[str] | frozenset[str] | None = None,
+        issuer: str | None = None, client_id: str | None = None, refresh_status: str = "ready",
+        resource: str | None = None, user_id: str | None = None, offline_access_granted: bool = False) -> None:
         self.access_token, self.token_type, self.refresh_token = access_token, token_type, refresh_token
         self.scopes, self.dpop_key, self.expires_in = scopes, dpop_key, expires_in
         self.grant_scopes = grant_scopes if grant_scopes is not None else scopes
@@ -186,28 +273,91 @@ class Tokens:
 
     def dpop_nonce(self, url: str) -> str | None:
         """Return the last cached DPoP nonce for the URL's origin, if any."""
-        try:
-            parts = urlsplit(url)
-            if not parts.scheme or not parts.netloc:
-                return None
-            return self._dpop_nonces.get(f'{parts.scheme}://{parts.netloc}')
-        except ValueError:
-            return None
+        origin = _url_origin(url)
+        return self._dpop_nonces.get(origin) if origin is not None else None
 
     def set_dpop_nonce(self, url: str, nonce: str) -> None:
         """Cache a validated DPoP nonce for the URL's origin."""
         if not isinstance(nonce, str) or not _DPOP_NONCE.fullmatch(nonce):
             return
-        try:
-            parts = urlsplit(url)
-            if not parts.scheme or not parts.netloc:
-                return
-            origin = f'{parts.scheme}://{parts.netloc}'
-        except ValueError:
+        origin = _url_origin(url)
+        if origin is None:
             return
         if origin not in self._dpop_nonces and len(self._dpop_nonces) >= 64:
             self._dpop_nonces.pop(next(iter(self._dpop_nonces)))
         self._dpop_nonces[origin] = nonce
+
+    def to_dict(self) -> TokenRecord:
+        """Serialize credentials and any DPoP private key into a JSON-safe dictionary."""
+        key = self.dpop_key
+        if key is not None and not _is_p256_key(key):
+            raise ValueError('Invalid DPoP key')
+        if self.token_type.lower() == 'dpop' and key is None:
+            raise ValueError('DPoP tokens require a P-256 DPoP key')
+        if not isinstance(self.offline_access_granted, bool):
+            raise ValueError('Invalid offline_access_granted field')
+        status = _validate_refresh_status(self.refresh_status)
+        return {
+            'access_token': self.access_token,
+            'token_type': self.token_type,
+            'refresh_token': self.refresh_token,
+            'scopes': sorted(self.scopes),
+            'grant_scopes': sorted(self.grant_scopes),
+            'expires_in': self.expires_in,
+            'issuer': self.issuer,
+            'client_id': self.client_id,
+            'resource': self.resource,
+            'user_id': self.user_id,
+            'refresh_status': status,
+            'offline_access_granted': self.offline_access_granted,
+            'dpop_key': (
+                key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                    serialization.NoEncryption()).decode('ascii')
+                if key is not None
+                else None
+            ),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> Tokens:
+        """Deserialize credentials produced by :meth:`to_dict`, validating P-256 DPoP keys."""
+        if not isinstance(data, Mapping):
+            raise ValueError('Token record must be a mapping')
+        offline = data.get('offline_access_granted', False)
+        if not isinstance(offline, bool):
+            raise ValueError('Invalid offline_access_granted field')
+        raw_scopes = data['scopes']
+        raw_grant_scopes = data['grant_scopes']
+        if (isinstance(raw_scopes, (str, bytes)) or not isinstance(raw_scopes, Sequence)
+                or any(not is_valid_scope(s) for s in raw_scopes)):
+            raise ValueError('Invalid scopes field')
+        if (isinstance(raw_grant_scopes, (str, bytes)) or not isinstance(raw_grant_scopes, Sequence)
+                or any(not is_valid_scope(s) for s in raw_grant_scopes)):
+            raise ValueError('Invalid grant_scopes field')
+        expires_in = data['expires_in']
+        if expires_in is not None and (isinstance(expires_in, bool) or not isinstance(expires_in, int)):
+            raise ValueError('Invalid expires_in field')
+        refresh_status = _validate_refresh_status(data['refresh_status'])
+        token_type = data['token_type']
+        if not isinstance(token_type, str) or not token_type:
+            raise ValueError('Invalid token_type field')
+        key: ec.EllipticCurvePrivateKey | None = None
+        raw_key = data['dpop_key']
+        if raw_key is not None:
+            if not isinstance(raw_key, str) or not raw_key:
+                raise ValueError('Invalid DPoP key')
+            try:
+                loaded_key = serialization.load_pem_private_key(raw_key.encode(), password=None)
+            except (TypeError, ValueError, UnsupportedAlgorithm) as exc:
+                raise ValueError('Invalid DPoP key') from exc
+            if not _is_p256_key(loaded_key):
+                raise ValueError('Invalid DPoP key')
+            key = loaded_key
+        if token_type.lower() == 'dpop' and key is None:
+            raise ValueError('DPoP tokens require a P-256 DPoP key')
+        return cls(data['access_token'], token_type, data['refresh_token'], frozenset(raw_scopes), key,
+            expires_in, frozenset(raw_grant_scopes), data['issuer'], data['client_id'], refresh_status,
+            resource=data.get('resource'), user_id=data.get('user_id'), offline_access_granted=offline)
 
     def bind_user(self, user_id: str) -> None:
         """Bind credentials to the host-verified pairwise user for this company."""
@@ -250,15 +400,8 @@ def _proof(key, method, url, nonce=None, access_token=None):
 
 class _OAuthClient:
     """Shared issuer, credential and transport handling for one user."""
-    def __init__(
-        self,
-        company: DiscoveryResult,
-        client_id: str,
-        signer: Signer,
-        *,
-        authorize_destination: Callable[[str], bool] | None = None,
-        http: httpx.AsyncClient | None = None,
-    ) -> None:
+    def __init__(self, company: DiscoveryResult, client_id: str, signer: Signer, *,
+        authorize_destination: Callable[[str], bool] | None = None, http: httpx.AsyncClient | None = None) -> None:
         metadata = company.issuer_metadata
         if not isinstance(metadata, dict) or metadata.get('issuer') != company.identifier:
             raise OAuthError('invalid_issuer')
@@ -272,9 +415,8 @@ class _OAuthClient:
             if not isinstance(metadata['dpop_signing_alg_values_supported'], list) or 'ES256' not in metadata['dpop_signing_alg_values_supported']:
                 raise OAuthError('dpop_unavailable')
             self.dpop_key = ec.generate_private_key(ec.SECP256R1())
-        self._device_code = None
         self._requested_offline_access = False
-        self._nonce = None
+        self._nonce: str | None = None
         self._lock = asyncio.Lock()
 
     async def aclose(self) -> None:
@@ -304,7 +446,7 @@ class _OAuthClient:
             active_nonce = self._nonce
         for attempt in range(2):
             remaining = _rate_limited(rate_key)
-            if remaining is None or remaining > 0:
+            if remaining > 0:
                 raise OAuthError("retry_later", retry_after=remaining)
             headers = {'Accept-Encoding': 'identity'}
             if dpop_key:
@@ -316,8 +458,8 @@ class _OAuthClient:
                 async with self.http.stream('POST', endpoint, data=form, headers=headers, follow_redirects=False, timeout=20) as response:
                     if response.status_code == 429:
                         delay = _retry_delay(response.headers.get('retry-after', ''))
-                        remaining = _rate_limited(rate_key, delay) if delay is not None else None
-                        raise OAuthError('retry_later', retry_after=remaining)
+                        retry_after = _rate_limited(rate_key, delay) if delay is not None else None
+                        raise OAuthError('retry_later', retry_after=retry_after)
                     raw = await asyncio.wait_for(
                         _read_identity_body(response, 65536, OAuthError('invalid_response'), OAuthError('invalid_response'), strip=False),
                         timeout=20)
@@ -349,7 +491,7 @@ class _OAuthClient:
         return isinstance(supported, list) and 'offline_access' in supported
 
     def _business_scopes(self, scopes, *, validate_browser_sign_in: bool = False):
-        requested = _scopes(scopes) - {'offline_access'}
+        requested = parse_scopes(scopes) - {'offline_access'}
         if not requested:
             raise ValueError('At least one valid scope is required')
         if validate_browser_sign_in and 'poppy:browser-sign-in' in requested:
@@ -373,7 +515,7 @@ class _OAuthClient:
             granted = requested
         else:
             try:
-                raw_granted = _scopes(scope.split(' ') if isinstance(scope, str) else [])
+                raw_granted = parse_scopes(scope.split(' ') if isinstance(scope, str) else [])
             except ValueError:
                 raise OAuthError('invalid_response') from None
             granted = raw_granted - {'offline_access'}
@@ -388,13 +530,15 @@ class _OAuthClient:
         return Tokens(access, kind, refresh, granted, key, expiry, grant_scopes, self.company.identifier, self.client_id,
                       resource=resource, user_id=user_id, offline_access_granted=grant_offline)
 
-    async def refresh(
-        self,
-        tokens: Tokens,
-        *,
-        scopes: ScopeInput | None = None,
-        resource: str | None = None,
-    ) -> Tokens:
+    def _finish_token_issue(self, data: dict[str, Any], requested: frozenset[str] | None) -> Tokens:
+        issued = self._tokens(data, requested, None, self.dpop_key,
+                              offline_access_requested=self._requested_offline_access)
+        if self._nonce:
+            issued.set_dpop_nonce(self.metadata['token_endpoint'], self._nonce)
+        return issued
+
+    async def refresh(self, tokens: Tokens, *, scopes: ScopeInput | None = None,
+        resource: str | None = None) -> Tokens:
         self._check_tokens(tokens)
         requested = tokens.grant_scopes if scopes is None else self._business_scopes(scopes)
         if not requested <= tokens.grant_scopes:
@@ -462,6 +606,12 @@ class _OAuthClient:
 
 class DeviceSignIn(_OAuthClient):
     """One user and one company; host displays the safe verification details."""
+
+    def __init__(self, company: DiscoveryResult, client_id: str, signer: Signer, *,
+        authorize_destination: Callable[[str], bool] | None = None, http: httpx.AsyncClient | None = None) -> None:
+        super().__init__(company, client_id, signer, authorize_destination=authorize_destination, http=http)
+        self._device_code: str | None = None
+
     async def start(self, scopes: ScopeInput) -> DeviceAuthorizationDetails:
         async with self._lock:
             if self.company.document.get('auth', {}).get('disabled') is True:
@@ -518,67 +668,35 @@ class DeviceSignIn(_OAuthClient):
                     self._device_code = None
                 raise
             self._device_code = None
-            issued = self._tokens(data, self.requested_scopes, None, self.dpop_key,
-                                  offline_access_requested=self._requested_offline_access)
-            if self._nonce:
-                issued.set_dpop_nonce(self.metadata['token_endpoint'], self._nonce)
-            return issued
-
+            return self._finish_token_issue(data, self.requested_scopes)
 
 
 class DirectSignIn(_OAuthClient):
     """One pending authorization request, held by the host for one user."""
-    def __init__(
-        self,
-        company: DiscoveryResult,
-        client_id: str,
-        signer: Signer,
-        *,
-        redirect_uri: str,
-        registered_redirect_uris: ScopeInput,
-        authorize_callback: Callable[[Any], bool],
-        authorize_destination: Callable[[str], bool] | None = None,
-        http: httpx.AsyncClient | None = None,
-    ) -> None:
+    def __init__(self, company: DiscoveryResult, client_id: str, signer: Signer, *, redirect_uri: str,
+        registered_redirect_uris: ScopeInput, authorize_callback: Callable[[Any], bool],
+        authorize_destination: Callable[[str], bool] | None = None, http: httpx.AsyncClient | None = None) -> None:
         if not callable(authorize_callback):
             raise ValueError('Trusted callback authorization is required')
         if not isinstance(registered_redirect_uris, (list, tuple, set, frozenset)):
             raise ValueError('Redirect URI must match a registered URI')
-        try:
-            parts = urlsplit(redirect_uri)
-            loopback = False
-            if parts.hostname:
+        client_host = _url(client_id).hostname
+        if not client_host:
+            raise ValueError('Invalid redirect URI')
+        parts, static, loopback = _validate_redirect_uri(redirect_uri, client_host)
+        registered = redirect_uri in registered_redirect_uris
+        if not registered and parts.scheme == 'http' and loopback:
+            for candidate in registered_redirect_uris:
                 try:
-                    loopback = ipaddress.ip_address(parts.hostname).is_loopback
+                    original, _, cand_loopback = _validate_redirect_uri(candidate, client_host)
                 except ValueError:
-                    pass
-            if (not parts.hostname or parts.username is not None or parts.password is not None or parts.fragment
-                    or not (parts.scheme == 'https' or (parts.scheme == 'http' and loopback))):
-                raise ValueError
-            _ = parts.port
-            client_host = _url(client_id).hostname
-            if not client_host or (parts.scheme == 'https' and parts.hostname.lower() != client_host.lower()):
-                raise ValueError
-            registered = redirect_uri in registered_redirect_uris
-            if not registered and parts.scheme == 'http' and loopback:
-                for candidate in registered_redirect_uris:
-                    try:
-                        original = urlsplit(candidate)
-                        _ = original.port
-                        if (original.scheme == 'http' and original.hostname == parts.hostname
-                                and original.username is None and original.password is None and not original.fragment
-                                and original.path == parts.path and original.query == parts.query):
-                            registered = True
-                            break
-                    except (TypeError, ValueError):
-                        continue
-            if not registered:
-                raise ValueError('Redirect URI must match a registered URI')
-            static = parse_qsl(parts.query, keep_blank_values=True, max_num_fields=100)
-            if any(k in {'state', 'iss', 'code', 'error'} for k, _ in static):
-                raise ValueError
-        except (ValueError, TypeError):
-            raise ValueError('Invalid redirect URI') from None
+                    continue
+                if (original.scheme == 'http' and cand_loopback and original.hostname == parts.hostname
+                        and original.path == parts.path and original.query == parts.query):
+                    registered = True
+                    break
+        if not registered:
+            raise ValueError('Invalid redirect URI: must match a registered URI')
         super().__init__(company, client_id, signer, authorize_destination=authorize_destination, http=http)
         self.authorize_callback = authorize_callback
         self.redirect_uri = redirect_uri
@@ -678,18 +796,430 @@ class DirectSignIn(_OAuthClient):
                 raise OAuthError('access_denied' if values['error'] == 'access_denied' else 'authorization_failed')
             data = await self._post(self.metadata['token_endpoint'], {'grant_type': 'authorization_code', 'code': values['code'],
                                     'redirect_uri': self.redirect_uri, 'code_verifier': verifier}, dpop_key=self.dpop_key)
-            issued = self._tokens(data, requested, None, self.dpop_key,
-                                  offline_access_requested=self._requested_offline_access)
-            if self._nonce:
-                issued.set_dpop_nonce(self.metadata['token_endpoint'], self._nonce)
-            return issued
+            return self._finish_token_issue(data, requested)
 
 
-def company_scopes(
-    company: DiscoveryResult,
+def _cookie_value(header: str, name: str) -> str | None:
+    """Extract a single RFC 6265 cookie by exact name, ignoring unrelated cookies and rejecting duplicates."""
+    found: str | None = None
+    for part in header.split(';'):
+        key, sep, val = part.partition('=')
+        if not sep:
+            continue
+        if key.strip(' \t') != name:
+            continue
+        if found is not None:
+            return None
+        found = val.strip(' \t')
+    return found
+
+
+class DirectLoopback:
+    """Single-use RFC 8252 loopback HTTP callback receiver for Direct Sign-In."""
+
+    def __init__(self) -> None:
+        self.ticket = secrets.token_urlsafe(32)
+        self.cookie_name = 'poppy_' + secrets.token_hex(12)
+        self.cookie = secrets.token_urlsafe(32)
+        self.authorization_url: str | None = None
+        self.start: Callable[[], Awaitable[str]] | None = None
+        self.server: asyncio.AbstractServer | None = None
+        self.port: int = 0
+        self.redirect_uri: str = ''
+        self._has_opened = False
+        self._closed = False
+        self.opened = False
+        self.claimed = False
+        self.complete: Callable[[str], Awaitable[Any]] | None = None
+        self.handlers: set[asyncio.Task[None]] = set()
+        loop = asyncio.get_running_loop()
+        self.launched: asyncio.Future[None] = loop.create_future()
+        self.callback: asyncio.Future[Any] = loop.create_future()
+
+    async def open(self, port: int) -> DirectLoopback:
+        if self._closed:
+            raise RuntimeError('DirectLoopback is already closed')
+        if self._has_opened or self.server is not None:
+            raise RuntimeError('DirectLoopback is single-use and already opened')
+        self._has_opened = True
+        server = await asyncio.start_server(self._accept, '127.0.0.1', port, limit=16384)
+        if self._closed:
+            server.close()
+            await server.wait_closed()
+            raise RuntimeError('DirectLoopback was closed during startup')
+        self.server = server
+        self.port = server.sockets[0].getsockname()[1]
+        self.redirect_uri = f'http://127.0.0.1:{self.port}/callback'
+        return self
+
+    @property
+    def launch_url(self) -> str:
+        return f'http://127.0.0.1:{self.port}/start/{self.ticket}'
+
+    async def close(self) -> None:
+        self._closed = True
+        server = self.server
+        self.server = None
+        if server is not None:
+            server.close()
+        handlers = list(self.handlers)
+        for handler in handlers:
+            handler.cancel()
+        if handlers:
+            await asyncio.gather(*handlers, return_exceptions=True)
+        if server is not None:
+            await server.wait_closed()
+        if not self.launched.done():
+            self.launched.cancel()
+        if not self.callback.done():
+            self.callback.cancel()
+
+    def _accept(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        task = asyncio.create_task(self._handle(reader, writer))
+        self.handlers.add(task)
+
+        def finished(done: asyncio.Task[None]) -> None:
+            writer.close()
+            self.handlers.discard(done)
+            if (not done.cancelled() and (error := done.exception()) is not None
+                    and not isinstance(error, ConnectionError) and not self.callback.done()):
+                self.callback.set_exception(error)
+
+        task.add_done_callback(finished)
+
+    async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        completion: tuple[bool, Any] | None = None
+        launch_consumed = False
+        status: str | None = None
+        response_bytes: bytes | None = None
+
+        def fail_launch(exc: BaseException) -> None:
+            nonlocal completion
+            if launch_consumed and completion is None and not self.launched.done():
+                completion = (False, exc)
+
+        try:
+            raw = await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), 5)
+            lines = raw.decode('iso-8859-1').split('\r\n')
+            method, target, version = lines[0].split(' ')
+            headers: dict[str, str] = {}
+            for line in lines[1:]:
+                if not line:
+                    continue
+                name, value = line.split(':', 1)
+                name = name.lower()
+                if not _HEADER_NAME.fullmatch(name):
+                    raise ValueError('invalid header')
+                if name == 'transfer-encoding':
+                    raise ValueError('unexpected transfer-encoding')
+                if name == 'content-length':
+                    if name in headers or value.strip(' \t') != '0':
+                        raise ValueError('invalid content-length')
+                    headers[name] = '0'
+                elif name in ('host', 'cookie'):
+                    if name in headers:
+                        raise ValueError('duplicate header')
+                    headers[name] = value.strip(' \t')
+            if (method != 'GET' or version not in ('HTTP/1.0', 'HTTP/1.1')
+                    or headers.get('host') != f'127.0.0.1:{self.port}' or not target.startswith('/')
+                    or target.startswith('//') or len(target) > 8192):
+                raise ValueError('invalid request')
+            path = urlsplit(target)
+            extra: list[tuple[str, str]] = []
+            content_type = 'text/plain; charset=utf-8'
+            policy = "default-src 'none'"
+            if (secrets.compare_digest(path.path.encode('utf-8'), ('/start/' + self.ticket).encode('ascii'))
+                    and not path.query and not self.opened and (self.authorization_url or self.start)):
+                self.opened = launch_consumed = True
+                location: Any
+                if self.authorization_url is None and self.start is not None:
+                    try:
+                        location = await self.start()
+                    except Exception as exc:
+                        completion = (False, exc)
+                        raise ValueError('start failed') from None
+                else:
+                    location = self.authorization_url
+                if not isinstance(location, str) or not location or not location.isascii() or '\r' in location or '\n' in location:
+                    completion = (False, ValueError('Invalid authorization URL'))
+                    raise ValueError('invalid authorization URL')
+                self.authorization_url = location
+                extra = [('Location', location), ('Set-Cookie', f'{self.cookie_name}={self.cookie}; HttpOnly; SameSite=Lax; Path=/; Max-Age=180')]
+                status, body = '302 Found', b'Continue in your browser.'
+            elif path.path == '/callback' and self.opened and not self.claimed and not self.callback.done() and self.complete:
+                proof = _cookie_value(headers.get('cookie', ''), self.cookie_name)
+                if proof is None or not secrets.compare_digest(proof.encode('utf-8'), self.cookie.encode('ascii')):
+                    raise ValueError('browser binding missing')
+                self.claimed = True
+                callback_url = self.redirect_uri + ('?' + path.query if path.query else '')
+                try:
+                    result = await self.complete(callback_url)
+                except OAuthError as exc:
+                    if exc.code == 'invalid_authorization_response':
+                        self.claimed = False
+                        raise ValueError('invalid callback') from None
+                    completion = (False, exc)
+                except Exception as exc:
+                    completion = (False, exc)
+                else:
+                    completion = (True, result)
+                extra = [('Set-Cookie', f'{self.cookie_name}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0')]
+                nonce = secrets.token_urlsafe(24)
+                content_type = 'text/html; charset=utf-8'
+                policy = f"default-src 'none'; script-src 'nonce-{nonce}'"
+                status = '200 OK'
+                body = (f'<!doctype html><meta charset="utf-8"><title>Return to terminal</title>'
+                        f'<script nonce="{nonce}">history.replaceState(null,"","/done")</script>'
+                        '<p>Return to your terminal for the result.</p>').encode('ascii')
+            else:
+                raise ValueError('unknown request')
+            resp_lines = [f'HTTP/1.1 {status}', 'Content-Type: ' + content_type, 'Cache-Control: no-store',
+                'Referrer-Policy: no-referrer', 'Content-Security-Policy: ' + policy, 'Connection: close',
+                f'Content-Length: {len(body)}']
+            resp_lines.extend(f'{key}: {value}' for key, value in extra)
+            response_bytes = ('\r\n'.join(resp_lines) + '\r\n\r\n').encode('ascii') + body
+        except (asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, UnicodeError, ValueError) as exc:
+            fail_launch(exc)
+            try:
+                writer.write(b'HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+                await asyncio.wait_for(writer.drain(), 5)
+            except (OSError, asyncio.TimeoutError):
+                pass
+        except Exception as exc:
+            fail_launch(exc)
+            raise
+        else:
+            try:
+                assert response_bytes is not None
+                writer.write(response_bytes)
+                await asyncio.wait_for(writer.drain(), 5)
+            except asyncio.TimeoutError as exc:
+                fail_launch(exc)
+            except Exception as exc:
+                fail_launch(exc)
+                raise
+            else:
+                if status == '302 Found' and not self.launched.done():
+                    self.launched.set_result(None)
+        finally:
+            if completion is not None:
+                if not self.launched.done():
+                    self.launched.set_result(None)
+                if not self.callback.done():
+                    (self.callback.set_result if completion[0] else self.callback.set_exception)(completion[1])
+            writer.close()
+            try:
+                await asyncio.wait_for(writer.wait_closed(), 2)
+            except asyncio.TimeoutError:
+                if writer.transport is not None:
+                    writer.transport.abort()
+            except OSError:
+                pass
+            except BaseException:
+                if writer.transport is not None:
+                    writer.transport.abort()
+                raise
+
+
+def _call_persist(persist: Callable[[Tokens, str | None], None], tokens: Tokens, status: str | None) -> None:
+    fn: Callable[[Tokens, str | None], Any] = persist
+    result = fn(tokens, status)
+    if inspect.isawaitable(result):
+        if inspect.iscoroutine(result):
+            result.close()
+        raise TypeError('persist callback must be synchronous')
+
+
+async def refresh_persisted(
+    client: Any,
+    tokens: Tokens,
     *,
-    openapi_documents: Sequence[Mapping[str, Any]] = (),
-) -> dict[str, CompanyScopeInfo]:
+    persist: Callable[[Tokens, str | None], None],
+    scopes: ScopeInput | None = None,
+    resource: str | None = None,
+) -> Tokens:
+    """Refresh *tokens* with crash-safe durability, persisting ``'unknown'`` synchronously before dispatch."""
+    if inspect.iscoroutinefunction(persist):
+        raise TypeError('persist callback must be synchronous')
+    if isinstance(tokens, Tokens):
+        status = _validate_refresh_status(tokens.refresh_status)
+        if status != 'ready':
+            raise OAuthError(
+                {'unknown': 'refresh_outcome_unknown', 'replaced': 'refresh_token_replaced', 'revoked': 'refresh_token_revoked'}[status])
+        if scopes is not None:
+            needed = parse_scopes(scopes) - {'offline_access'}
+            if not needed:
+                raise ValueError('At least one valid scope is required')
+            if not needed <= tokens.grant_scopes:
+                raise ValueError('Refresh scopes exceed the grant')
+    _call_persist(persist, tokens, 'unknown')
+    try:
+        if scopes is None and resource is None:
+            refreshed = await client.refresh(tokens)
+        else:
+            refreshed = await client.refresh(tokens, scopes=scopes, resource=resource)
+    except BaseException:
+        _call_persist(persist, tokens, getattr(tokens, 'refresh_status', 'unknown'))
+        raise
+    _call_persist(persist, refreshed, None)
+    return refreshed
+
+
+async def revoke_persisted(
+    client: Any,
+    tokens: Tokens,
+    *,
+    persist: Callable[[Tokens, str | None], None],
+) -> None:
+    """Revoke *tokens* with crash-safe durability, persisting ``'unknown'`` synchronously before dispatch."""
+    if inspect.iscoroutinefunction(persist):
+        raise TypeError('persist callback must be synchronous')
+    if isinstance(tokens, Tokens):
+        status = _validate_refresh_status(tokens.refresh_status)
+        if status in ('replaced', 'revoked'):
+            raise OAuthError('refresh_token_' + status)
+    _call_persist(persist, tokens, 'unknown')
+    try:
+        await client.revoke(tokens)
+    finally:
+        _call_persist(persist, tokens, getattr(tokens, 'refresh_status', 'unknown'))
+
+
+def _normalize_scope_hint(value: Any) -> ScopeHint | None:
+    if not isinstance(value, Mapping):
+        return None
+    changes, personal_data = value.get('changes'), value.get('personal_data')
+    if not isinstance(changes, str) or not isinstance(personal_data, bool):
+        return None
+    normalized: Literal['none', 'reversible', 'irreversible'] = (
+        'none' if changes == 'none' else ('reversible' if changes == 'reversible' else 'irreversible'))
+    return {'changes': normalized, 'personal_data': personal_data}
+
+
+def normalize_scope_hints(
+    raw: Any,
+    *,
+    max_scopes: int = 20,
+    max_scope_length: int | None = 200,
+) -> tuple[dict[str, ScopeHint] | None, bool]:
+    """Normalize and bound a Poppy ``auth.scope_hints`` mapping, returning ``(hints, incomplete)``."""
+    if not isinstance(raw, Mapping):
+        return None, False
+    entries = list(islice(raw.items(), max_scopes))
+    hints: dict[str, ScopeHint] = {}
+    for name, value in entries:
+        normalized = _normalize_scope_hint(value) if is_valid_scope(name, max_length=max_scope_length) else None
+        if normalized is not None:
+            hints[name] = normalized
+    return hints, len(raw) > max_scopes or len(hints) != len(entries)
+
+
+def sign_in_capabilities(
+    company: Any,
+    *,
+    max_scopes: int = 20,
+    max_scope_length: int | None = 200,
+    max_description_length: int = 500,
+) -> SignInCapabilities:
+    """Summarize public OAuth sign-in grants and bounded scope metadata without exposing URLs."""
+    document = getattr(company, 'document', None)
+    auth = document.get('auth', {}) if isinstance(document, dict) else {}
+    disabled = isinstance(auth, dict) and auth.get('disabled') is True
+    metadata = getattr(company, 'issuer_metadata', None)
+    identifier = getattr(company, 'identifier', None)
+    verified = isinstance(metadata, dict) and isinstance(identifier, str) and metadata.get('issuer') == identifier
+    grants = metadata.get('grant_types_supported') if verified and isinstance(metadata, dict) else None
+    known = isinstance(grants, list) and all(isinstance(grant, str) for grant in grants)
+
+    def advertised(grant: str) -> bool | None:
+        return grant in grants if known and isinstance(grants, list) else None
+
+    dpop_supported = True
+    par_advertised = False
+    par_required = False
+    if verified and isinstance(metadata, dict):
+        if 'dpop_signing_alg_values_supported' in metadata:
+            dpop_algs = metadata['dpop_signing_alg_values_supported']
+            dpop_supported = isinstance(dpop_algs, list) and 'ES256' in dpop_algs
+        par_advertised = bool(metadata.get('pushed_authorization_request_endpoint'))
+        par_required = metadata.get('require_pushed_authorization_requests') is True
+
+    descriptions = auth.get('scopes') if isinstance(auth, dict) else None
+    desc_entries = list(islice(descriptions.items(), max_scopes)) if isinstance(descriptions, dict) else []
+    scope_descriptions = [
+        {'name': name, 'description': desc[:max_description_length], 'description_truncated': len(desc) > max_description_length}
+        for name, desc in desc_entries
+        if is_valid_scope(name, max_length=max_scope_length) and isinstance(desc, str)]
+
+    hints, hints_incomplete = normalize_scope_hints(
+        auth.get('scope_hints') if isinstance(auth, dict) else None,
+        max_scopes=max_scopes,
+        max_scope_length=max_scope_length,
+    )
+
+    supported = metadata.get('scopes_supported') if verified and isinstance(metadata, dict) else None
+    issuer_names = [name for name in supported[:max_scopes] if is_valid_scope(name, max_length=max_scope_length)] if isinstance(supported, list) else []
+
+    prm = getattr(company, 'protected_resource_metadata', None)
+    organization = getattr(company, 'organization', None)
+    domain = organization.get('domain') if isinstance(organization, dict) else None
+    prm_verified = isinstance(prm, dict) and isinstance(domain, str) and prm.get('resource') == f'https://{domain.lower()}'
+    resource_supported = prm.get('scopes_supported') if prm_verified and isinstance(prm, dict) else None
+    resource_names = (
+        [name for name in resource_supported[:max_scopes] if is_valid_scope(name, max_length=max_scope_length)]
+        if isinstance(resource_supported, list) else [])
+    direct_adv = advertised('authorization_code')
+    device_adv = advertised(_DEVICE_GRANT)
+    direct_endpoint = bool(verified and isinstance(metadata, dict) and metadata.get('authorization_endpoint'))
+    device_endpoint = bool(verified and isinstance(metadata, dict) and metadata.get('device_authorization_endpoint'))
+    direct_enabled = False if (disabled or not dpop_supported or (par_required and not par_advertised)) else direct_adv
+    device_enabled = False if (disabled or not dpop_supported) else device_adv
+    version = getattr(company, 'protocol_version', None)
+    return {
+        'scope_descriptions': scope_descriptions if isinstance(descriptions, dict) else None,
+        'scope_descriptions_incomplete': isinstance(descriptions, dict) and (len(descriptions) > max_scopes or len(scope_descriptions) != len(desc_entries)),
+        'scope_hints': hints,
+        'scope_hints_incomplete': hints_incomplete,
+        'issuer_scopes_supported': issuer_names if isinstance(supported, list) else None,
+        'issuer_scopes_incomplete': isinstance(supported, list) and (len(supported) > max_scopes or len(issuer_names) != len(supported)),
+        'resource_scopes_supported': resource_names if isinstance(resource_supported, list) else None,
+        'resource_scopes_incomplete': isinstance(resource_supported, list) and (len(resource_supported) > max_scopes or len(resource_names) != len(resource_supported)),
+        'sign_in_disabled': disabled,
+        'issuer_metadata_verified': verified,
+        'dpop_supported': dpop_supported,
+        'par_advertised': par_advertised,
+        'par_required': par_required,
+        'direct': {
+            'advertised': direct_adv,
+            'enabled': direct_enabled,
+            'endpoint_advertised': direct_endpoint,
+            'sdk_flow_implemented': True,
+        },
+        'device': {
+            'advertised': device_adv,
+            'enabled': device_enabled,
+            'endpoint_advertised': device_endpoint,
+            'sdk_flow_implemented': True,
+        },
+        'poppy_1x': isinstance(version, str) and version.startswith('1.'),
+    }
+
+
+def available_sign_in_flows(company: Any) -> list[str]:
+    """Return human-readable OAuth sign-in flow labels usable against *company*."""
+    caps = sign_in_capabilities(company)
+    if not caps['issuer_metadata_verified']:
+        return []
+    flows: list[str] = []
+    if caps['direct']['enabled'] is True and caps['direct']['endpoint_advertised']:
+        flows.append('direct' + (' (PAR)' if caps['par_advertised'] else ''))
+    if caps['device']['enabled'] is True and caps['device']['endpoint_advertised']:
+        flows.append('device')
+    return flows
+
+
+def company_scopes(company: DiscoveryResult, *,
+    openapi_documents: Sequence[Mapping[str, Any]] = ()) -> dict[str, CompanyScopeInfo]:
     """Merge advertised scope names, descriptions, and normalized scope_hints per Poppy 1.0 §4.7."""
     scopes: dict[str, CompanyScopeInfo] = {}
 
@@ -737,19 +1267,8 @@ def company_scopes(
         raw_hints = auth.get('scope_hints')
         if isinstance(raw_hints, Mapping):
             for name, hint in raw_hints.items():
-                if not isinstance(hint, Mapping):
-                    continue
-                changes = hint.get('changes')
-                personal_data = hint.get('personal_data')
-                if not isinstance(changes, str) or not isinstance(personal_data, bool):
-                    continue
-                entry = ensure(name)
-                if entry is not None:
-                    normalized_changes: Literal["none", "reversible", "irreversible"] = (
-                        "none" if changes == "none" else ("reversible" if changes == "reversible" else "irreversible")
-                    )
-                    entry['hint'] = {
-                        'changes': normalized_changes,
-                        'personal_data': personal_data,
-                    }
+                normalized = _normalize_scope_hint(hint)
+                entry = ensure(name) if normalized is not None else None
+                if entry is not None and normalized is not None:
+                    entry['hint'] = normalized
     return scopes

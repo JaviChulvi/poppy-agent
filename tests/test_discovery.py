@@ -1,12 +1,21 @@
 import asyncio
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 import httpcore
 import httpx
 import pytest
 
-from poppy_agent import DiscoveryError, discover, discover_async, discover_ucp_async
+import poppy_agent
+from poppy_agent import (
+    DiscoveryError,
+    _parse_rfc3339,
+    discover,
+    discover_async,
+    discover_ucp_async,
+)
 from poppy_agent import _resolve_addresses as _real_resolver
+from poppy_agent._ask_result import parse_ask_response
 
 
 async def public_resolver(host):
@@ -126,10 +135,8 @@ def test_429_untrusted_retry_after_is_safe(monkeypatch, header, expected):
 
 def test_429_http_date_and_expired_entry(monkeypatch):
     import time
-    from datetime import datetime, timedelta, timezone
     from email.utils import format_datetime
 
-    import poppy_agent
     monkeypatch.setattr('poppy_agent._rate_limits', {})
     date = format_datetime(datetime.now(timezone.utc) + timedelta(seconds=120), usegmt=True)
     monkeypatch.setattr('poppy_agent._safe_client', client_for(lambda request: httpx.Response(429, headers={'Retry-After': date})))
@@ -142,7 +149,6 @@ def test_429_http_date_and_expired_entry(monkeypatch):
 
 
 def test_rate_limit_arriving_during_authorization_blocks_send(monkeypatch):
-    import poppy_agent
     monkeypatch.setattr('poppy_agent._rate_limits', {})
     seen = []
     monkeypatch.setattr('poppy_agent._safe_client', client_for(lambda request: seen.append(request.url) or httpx.Response(200)))
@@ -233,7 +239,6 @@ def test_policy_runs_before_redirect_and_resource_fetch(monkeypatch):
 
 
 def test_policy_rejects_private_before_callback(monkeypatch):
-    import poppy_agent
     monkeypatch.setattr(poppy_agent, "_resolve_addresses", poppy_agent._original_resolver if hasattr(poppy_agent, "_original_resolver") else _real_resolver)
     seen = []
     with pytest.raises(DiscoveryError) as error:
@@ -492,7 +497,6 @@ def test_authorization_receives_actual_normalized_url(monkeypatch):
 
 
 def test_discovery_total_timeout(monkeypatch):
-    import poppy_agent
     async def slow(*args, **kwargs):
         await asyncio.sleep(1)
     monkeypatch.setattr(poppy_agent, "_fetch_response", slow)
@@ -510,7 +514,6 @@ def test_discovery_total_timeout(monkeypatch):
 def test_authorization_delay_is_outside_network_timeout(monkeypatch):
     import time
 
-    import poppy_agent
     original_wait_for = asyncio.wait_for
     async def short_wait(awaitable, timeout):
         return await original_wait_for(awaitable, timeout=0.02)
@@ -525,7 +528,6 @@ def test_authorization_delay_is_outside_network_timeout(monkeypatch):
 
 
 def test_transport_tries_next_address_within_timeout(monkeypatch):
-    import httpcore
 
     from poppy_agent import _PublicBackend
 
@@ -547,7 +549,6 @@ def test_transport_tries_next_address_within_timeout(monkeypatch):
 
 
 def test_transport_all_fail_and_cancellation(monkeypatch):
-    import httpcore
 
     from poppy_agent import _PublicBackend
 
@@ -598,7 +599,6 @@ def test_rate_limit_url_after_redirect(monkeypatch):
 
 
 def test_many_addresses_allow_realistic_first_connection(monkeypatch):
-    import httpcore
 
     from poppy_agent import _PublicBackend
 
@@ -615,7 +615,6 @@ def test_many_addresses_allow_realistic_first_connection(monkeypatch):
 
 
 def test_transport_keeps_slow_viable_address_and_cleans_up(monkeypatch):
-    import httpcore
 
     from poppy_agent import _PublicBackend
 
@@ -640,8 +639,10 @@ def test_transport_keeps_slow_viable_address_and_cleans_up(monkeypatch):
         assert len(calls) == 2 and calls[0][2:] == ('local', ['option'])
 
         cancelled = asyncio.Event()
+        race_started = asyncio.Event()
         async def race(host, *args):
             if host == '8.8.8.8':
+                race_started.set()
                 try:
                     await asyncio.sleep(10)
                 finally:
@@ -652,15 +653,25 @@ def test_transport_keeps_slow_viable_address_and_cleans_up(monkeypatch):
         assert cancelled.is_set() and not stream.closed
 
         release = asyncio.Event()
+        both_arrived = asyncio.Event()
+        arrived: set[str] = set()
         streams = [Stream(), Stream()]
         async def simultaneous(host, *args):
+            arrived.add(host)
+            if len(arrived) == 2:
+                both_arrived.set()
             await release.wait()
             return streams[host == '1.1.1.1']
         monkeypatch.setattr(backend.backend, 'connect_tcp', simultaneous)
         task = asyncio.create_task(backend.connect_tcp('example.com', 443, 1))
-        await asyncio.sleep(0.3)
-        release.set()
-        result = await task
+        try:
+            await asyncio.wait_for(both_arrived.wait(), timeout=2)
+            release.set()
+            result = await task
+        except BaseException:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            raise
         assert sum(item.closed for item in streams) == 1
         assert not result.closed
 
@@ -670,17 +681,30 @@ def test_transport_keeps_slow_viable_address_and_cleans_up(monkeypatch):
                 raise RuntimeError('close failed')
         streams = [FailingStream(), FailingStream()]
         release.clear()
+        arrived.clear()
+        both_arrived.clear()
         task = asyncio.create_task(backend.connect_tcp('example.com', 443, 1))
-        await asyncio.sleep(0.3)
-        release.set()
-        with pytest.raises(RuntimeError, match='close failed'):
-            await task
+        try:
+            await asyncio.wait_for(both_arrived.wait(), timeout=2)
+            release.set()
+            with pytest.raises(RuntimeError, match='close failed'):
+                await task
+        except BaseException:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            raise
         assert all(item.closed for item in streams)
 
         cancelled.clear()
+        race_started.clear()
         monkeypatch.setattr(backend.backend, 'connect_tcp', race)
         task = asyncio.create_task(backend.connect_tcp('example.com', 443, 1))
-        await asyncio.sleep(0.01)
+        try:
+            await asyncio.wait_for(race_started.wait(), timeout=2)
+        except BaseException:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            raise
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
@@ -698,7 +722,13 @@ def test_transport_keeps_slow_viable_address_and_cleans_up(monkeypatch):
             return stream
         monkeypatch.setattr(backend.backend, 'connect_tcp', slow_cleanup)
         task = asyncio.create_task(backend.connect_tcp('example.com', 443, 1))
-        await cleanup_started.wait()
+        try:
+            await asyncio.wait_for(cleanup_started.wait(), timeout=2)
+        except BaseException:
+            finish_cleanup.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            raise
         task.cancel()
         finish_cleanup.set()
         with pytest.raises(asyncio.CancelledError):
@@ -860,7 +890,6 @@ def test_interleave_addresses_happy_eyeballs_order():
 
 
 def test_public_backend_connect_tcp_interleaves_address_families(monkeypatch):
-    import httpcore
 
     from poppy_agent import _PublicBackend
 
@@ -885,3 +914,150 @@ def test_public_backend_connect_tcp_interleaves_address_families(monkeypatch):
         assert attempts == ["2606:2800:220:1::1", "93.184.216.34"]
 
     asyncio.run(run())
+
+
+def test_rfc3339_fractional_seconds_and_lowercase_tz():
+    """Python 3.10–3.14 RFC 3339 parser handles 1–9 fractional digits and lowercase t/z."""
+    for raw in (
+        "2026-10-08T19:03:00Z",
+        "2026-10-08t19:03:00z",
+        "2026-10-08T19:03:00.5Z",
+        "2026-10-08T19:03:00.12z",
+        "2026-10-08T19:03:00.1234Z",
+        "2026-10-08T19:03:00.12345Z",
+        "2026-10-08T19:03:00.1234567Z",
+        "2026-10-08T19:03:00.123456789Z",
+        "2026-10-08t19:03:00.987654321+02:30",
+        "2026-10-08T19:03:00-05:00",
+    ):
+        dt = _parse_rfc3339(raw)
+        assert dt.tzinfo is not None
+
+    assert _parse_rfc3339("2026-10-08T19:03:00.5Z").microsecond == 500000
+    assert _parse_rfc3339("2026-10-08T19:03:00.123456789Z").microsecond == 123456
+
+    for bad in (
+        "2026-10-08T19:03:00",
+        "2026-10-08 19:03:00Z",
+        "2026-10-08T19:03:00+25:00",
+        "2026-10-08T19:03:00+00:60",
+        "2026-02-30T19:03:00Z",
+        "2026-10-08T19:03:00.Z",
+        "\uff12\uff10\uff12\uff16-10-08T19:03:00Z",
+        "",
+        123,
+    ):
+        with pytest.raises(ValueError):
+            _parse_rfc3339(bad)
+
+    # Verify Ask continuation expiry parses Go-style RFC3339Nano and lowercase z
+    future_nano = (datetime.now(timezone.utc) + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%S.123456789z")
+    ask_res = parse_ask_response(
+        {"answer": {"plain": "Yes"}, "conversation": {"id": "c-1", "expires_at": future_nano}},
+        binding=("b",),
+    )
+    assert ask_res.continuation is not None
+
+
+def test_well_known_traversal_and_trailing_slash_hardening():
+    """P0: Prevent /.well-known/ path traversal and strip trailing slashes per RFC 8414/9728 §3.1."""
+    from poppy_agent import _well_known_url
+
+    assert _well_known_url("https://auth.example.com/", "oauth-authorization-server") == (
+        "https://auth.example.com/.well-known/oauth-authorization-server"
+    )
+    assert _well_known_url("https://auth.example.com/tenant/", "oauth-authorization-server") == (
+        "https://auth.example.com/.well-known/oauth-authorization-server/tenant"
+    )
+    for bad in (
+        "https://shared.example/../../user/evil-as.json",
+        "https://shared.example/%2e%2e/evil.json",
+        "https://shared.example/%252e%252e/evil.json",
+        "https://shared.example/a//b",
+        "https://shared.example/a\\b",
+        "https://shared.example/a\r\nb",
+        "https://shared.example/\x00bad",
+    ):
+        with pytest.raises(ValueError):
+            _well_known_url(bad, "oauth-authorization-server")
+
+
+def test_discovery_validates_logo_tasks_extensions_urls(monkeypatch):
+    async def resolve(_host):
+        return ["93.184.216.34"]
+
+    monkeypatch.setattr(poppy_agent, "_rate_limits", {})
+    monkeypatch.setattr(poppy_agent, "_resolve_addresses", resolve)
+
+    for bad_doc in (
+        {"protocol_version": "1.0", "organization": {"name": "X", "domain": "example.com", "logo_uri": "http://example.com/a.png"}, "web": {}},
+        {"protocol_version": "1.0", "organization": {"name": "X", "domain": "example.com"}, "web": {}, "tasks": {"endpoint": "javascript:alert(1)"}},
+        {"protocol_version": "1.0", "organization": {"name": "X", "domain": "example.com"}, "web": {}, "extensions": {"operations": [{"version": "3", "endpoint": "http://example.com/ops"}]}},
+    ):
+        monkeypatch.setattr(
+            poppy_agent, "_safe_client",
+            lambda doc=bad_doc, **kw: httpx.AsyncClient(transport=httpx.MockTransport(lambda req: httpx.Response(200, json=doc))),
+        )
+        with pytest.raises(DiscoveryError) as err:
+            asyncio.run(discover_async("example.com"))
+        assert err.value.code == "invalid_document"
+
+
+def test_strict_remote_json_rejects_nan_and_deep_nesting():
+    """P1: Reject NaN/Infinity and overly nested JSON before RecursionError or deepcopy crash."""
+    from poppy_agent import _parse_json_strict
+
+    with pytest.raises(ValueError):
+        _parse_json_strict(b'{"x": NaN}')
+    with pytest.raises(ValueError):
+        _parse_json_strict(b'{"x": Infinity}')
+    with pytest.raises(ValueError, match="nesting"):
+        _parse_json_strict(b"[" * 100 + b"]" * 100)
+    with pytest.raises(ValueError, match="nesting"):
+        _parse_json_strict(b"[" * 5000 + b"]" * 5000)
+
+
+def test_strict_json_nonfinite_depth_and_rfc3339_high_precision():
+    """Verify strict JSON float/depth limits and RFC 3339 arbitrary fractional-second digits."""
+    from poppy_agent import _parse_json_strict, _parse_rfc3339
+
+    with pytest.raises(ValueError, match="Non-finite"):
+        _parse_json_strict(b'{"amount": 1e9999}')
+    with pytest.raises(ValueError, match="Non-finite"):
+        _parse_json_strict(b'{"amount": -1e9999}')
+    assert _parse_json_strict(b"[" * 64 + b"]" * 64) is not None
+    with pytest.raises(ValueError, match="nesting"):
+        _parse_json_strict(b"[" * 65 + b"]" * 65)
+
+    parsed = _parse_rfc3339("2026-01-01T12:00:00.1234567890Z")
+    assert parsed.year == 2026 and parsed.microsecond == 123456
+
+
+def test_public_domain_and_capability_helpers():
+    from types import SimpleNamespace
+
+    assert poppy_agent.validate_domain("Shop.EXAMPLE.") == "shop.example"
+    for bad in ("", "example.com..", "bad host", "https://example.com", "ex\u00e9.com", 123):
+        with pytest.raises(ValueError):
+            poppy_agent.validate_domain(bad)
+    c_ok = SimpleNamespace(
+        protocol_version="1.0",
+        document={"tasks": {"endpoint": "https://example.com/tasks"}},
+        interfaces={"agent": {"protocols": [{"type": "poppy", "access": "session"}]}},
+    )
+    assert poppy_agent.tasks_endpoint_status(c_ok) == "available"
+    assert poppy_agent.supports_signed_out_conversation(c_ok) is True
+    c_multi = SimpleNamespace(
+        protocol_version="1.0",
+        document={},
+        interfaces={"agent": {"protocols": [
+            {"type": "poppy", "access": "signed_in"},
+            {"type": "poppy", "access": "signed_out"},
+        ]}},
+    )
+    assert poppy_agent.supports_signed_out_conversation(c_multi) is True
+    c_signed_in = SimpleNamespace(
+        protocol_version="1.0", document={}, interfaces={"agent": {"protocols": [{"type": "poppy", "access": "signed_in"}]}},
+    )
+    assert poppy_agent.tasks_endpoint_status(c_signed_in) == "coverage_not_advertised"
+    assert poppy_agent.supports_signed_out_conversation(c_signed_in) is False

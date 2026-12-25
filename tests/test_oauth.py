@@ -1,15 +1,17 @@
 import asyncio
 import base64
 import json
+from types import SimpleNamespace
 from urllib.parse import parse_qs
 
 import httpx
 import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
 
-from poppy_agent import DiscoveryResult
+import poppy_agent.oauth as oauth_module
+from poppy_agent import DiscoveryError, DiscoveryResult
 from poppy_agent.conversation import Signer
-from poppy_agent.oauth import DeviceSignIn, OAuthError
+from poppy_agent.oauth import DeviceSignIn, DirectSignIn, OAuthError, Tokens
 
 
 def claims(jwt):
@@ -116,7 +118,6 @@ def test_reject_token_cross_issuer_and_preserve_scope(monkeypatch):
 
 
 def test_rate_limit_shared_across_flows_and_endpoints(monkeypatch):
-    from poppy_agent.oauth import Tokens
     monkeypatch.setattr('poppy_agent._rate_limits', {})
     calls = []
     async def handler(request):
@@ -142,7 +143,6 @@ def test_rate_limit_shared_across_flows_and_endpoints(monkeypatch):
 
 @pytest.mark.parametrize('case', ['timeout', 'server_error', 'server_error_with_oauth_code', 'invalid_response', 'cancelled'])
 def test_refresh_uncertain_outcome_prevents_reuse(monkeypatch, case):
-    from poppy_agent.oauth import Tokens
     requests = []
     async def handler(request):
         requests.append(request)
@@ -172,7 +172,6 @@ def test_refresh_uncertain_outcome_prevents_reuse(monkeypatch, case):
 
 
 def test_refresh_rotation_blocks_old_token_and_definite_rejection_allows_retry(monkeypatch):
-    from poppy_agent.oauth import Tokens
     calls = []
     async def handler(request):
         calls.append(request)
@@ -196,7 +195,6 @@ def test_refresh_rotation_blocks_old_token_and_definite_rejection_allows_retry(m
 
 
 def test_refresh_transfers_ownership_even_without_rotation(monkeypatch):
-    from poppy_agent.oauth import Tokens
     calls = []
     async def handler(request):
         calls.append(request.url.path)
@@ -228,7 +226,6 @@ def test_refresh_transfers_ownership_even_without_rotation(monkeypatch):
 
 
 def direct_setup(monkeypatch, handler, *, par=False, redirect_uri='https://agent.example/callback', registered=None):
-    from poppy_agent.oauth import DirectSignIn
     base = setup(monkeypatch, handler)
     base.metadata['grant_types_supported'].append('authorization_code')
     base.metadata['authorization_endpoint'] = 'https://auth.example/authorize'
@@ -244,7 +241,7 @@ def test_direct_sign_in_pkce_and_dpop_binding(monkeypatch, par):
     import hashlib
     from urllib.parse import urlencode, urlsplit
 
-    from poppy_agent.conversation import _b64
+    from poppy_agent._core import _b64
     requests = []
     async def handler(request):
         form = parse_qs(request.content.decode())
@@ -421,7 +418,6 @@ def test_direct_rejects_missing_provenance_even_if_callback_accepts(monkeypatch)
 
 
 def test_refresh_records_requested_resource_on_returned_token(monkeypatch):
-    from poppy_agent.oauth import Tokens
     async def handler(request):
         form = parse_qs(request.content.decode())
         assert form['resource'] == ['https://api.example/service']
@@ -582,7 +578,6 @@ def test_offline_access_device_wire_scope_and_only_grant_decline(monkeypatch):
 
 
 def test_offline_access_only_refresh_marks_unknown_and_blocks_retry(monkeypatch):
-    from poppy_agent.oauth import Tokens
     async def handler(request):
         return httpx.Response(200, json={'access_token': 'a2', 'token_type': 'Bearer', 'refresh_token': 'r2', 'scope': 'offline_access'})
     flow = setup(monkeypatch, handler)
@@ -612,3 +607,265 @@ def test_dpop_and_session_htu_normalize_root_and_host(raw_url, expected_htu):
     delegation = Signer(key, 'k').delegate('https://agent.example/client.json')
     session_claims = claims(delegation.session('https://agent.example/client.json', 'https://example.com', 's' * 24, 'u', 'GET', raw_url))
     assert session_claims['htu'] == expected_htu
+
+
+def test_oauth_pre_dispatch_error_preserves_refresh_status_and_blocks_browser_scope(monkeypatch):
+    """P1: Pre-dispatch DNS/policy errors must not brick refresh_status='unknown'; block poppy:browser-sign-in without endpoint."""
+    key = ec.generate_private_key(ec.SECP256R1())
+    company = SimpleNamespace(
+        identifier="https://auth.example.com",
+        organization={"name": "Ex", "domain": "example.com"},
+        document={"web": {}},
+        issuer_metadata={
+            "issuer": "https://auth.example.com",
+            "authorization_endpoint": "https://auth.example.com/authorize",
+            "token_endpoint": "https://auth.example.com/token",
+            "device_authorization_endpoint": "https://auth.example.com/device",
+            "revocation_endpoint": "https://auth.example.com/revoke",
+            "grant_types_supported": ["authorization_code", "urn:ietf:params:oauth:grant-type:device_code", "refresh_token"],
+        },
+    )
+    tokens = Tokens(
+        "acc", "Bearer", "ref", frozenset({"orders:read"}), None,
+        issuer="https://auth.example.com", client_id="https://agent.example/c.json", user_id="u1",
+    )
+
+    async def fail_dns(_url):
+        raise DiscoveryError("unsafe_address", "DNS outage")
+
+    monkeypatch.setattr(oauth_module, "_assert_safe_url", fail_dns)
+    client = DeviceSignIn(company, "https://agent.example/c.json", Signer(key, "k1"))
+    with pytest.raises(DiscoveryError):
+        asyncio.run(client.refresh(tokens))
+    assert tokens.refresh_status == "ready"
+    with pytest.raises(DiscoveryError):
+        asyncio.run(client.revoke(tokens))
+    assert tokens.refresh_status == "ready"
+
+    # poppy:browser-sign-in without web.browser_session_endpoint is rejected
+    with pytest.raises(OAuthError) as err:
+        asyncio.run(client.start(["poppy:browser-sign-in"]))
+    assert err.value.code == "invalid_scope"
+
+    direct = DirectSignIn(
+        company, "https://agent.example/c.json", Signer(key, "k1"),
+        redirect_uri="http://127.0.0.1/callback", registered_redirect_uris=["http://127.0.0.1/callback"],
+        authorize_callback=lambda _: True,
+    )
+    with pytest.raises(OAuthError) as err2:
+        asyncio.run(direct.start(["poppy:browser-sign-in"]))
+    assert err2.value.code == "invalid_scope"
+    asyncio.run(client.aclose())
+    asyncio.run(direct.aclose())
+
+
+def test_direct_sign_in_preflight_handles_null_auth():
+    company = SimpleNamespace(
+        protocol_version="1.0",
+        identifier="https://issuer.example",
+        organization={"domain": "example.com"},
+        document={"auth": None},
+        issuer_metadata={
+            "issuer": "https://issuer.example",
+            "authorization_endpoint": "https://issuer.example/authorize",
+            "token_endpoint": "https://issuer.example/token",
+            "grant_types_supported": ["authorization_code"],
+            "response_types_supported": ["code"],
+            "code_challenge_methods_supported": ["S256"],
+            "token_endpoint_auth_methods_supported": ["private_key_jwt"],
+        },
+        protected_resource_metadata={"resource": "https://example.com"},
+    )
+    flow = DirectSignIn(
+        company,
+        "https://agent.example/client.json",
+        signer=SimpleNamespace(),
+        redirect_uri="http://127.0.0.1:8765/callback",
+        registered_redirect_uris=["http://127.0.0.1/callback"],
+        authorize_callback=lambda _url: True,
+    )
+    assert flow.preflight(["orders:read"]) == frozenset({"orders:read"})
+    company.issuer_metadata["grant_types_supported"] = []
+    with pytest.raises(OAuthError) as exc:
+        flow.preflight(["orders:read"])
+    assert exc.value.code == "direct_sign_in_unavailable"
+
+
+def test_direct_sign_in_redirect_uri_hardening_and_public_token_persistence(p256_key):
+    company = SimpleNamespace(
+        protocol_version="1.0", identifier="https://issuer.example", organization={"domain": "example.com"},
+        document={"auth": {"scopes": {"orders:read": "Read"}, "scope_hints": {"orders:read": {"changes": "none", "personal_data": True}}}},
+        issuer_metadata={
+            "issuer": "https://issuer.example", "authorization_endpoint": "https://issuer.example/authorize",
+            "token_endpoint": "https://issuer.example/token", "grant_types_supported": ["authorization_code", "urn:ietf:params:oauth:grant-type:device_code"],
+        },
+        protected_resource_metadata={"resource": "https://example.com", "scopes_supported": ["orders:read"]},
+    )
+    # Reject empty fragment, backslash, non-ASCII, control chars, and surface registered-URI mismatch error
+    for bad in ("http://127.0.0.1:8765/cb#", "http://127.0.0.1:8765/cb\\x", "http://127.0.0.1:8765/cb\u00e9", "http://127.0.0.1:8765/cb\x00"):
+        with pytest.raises(ValueError, match="Invalid redirect URI"):
+            DirectSignIn(company, "https://agent.example/c", Signer(p256_key, "k"), redirect_uri=bad, registered_redirect_uris=["http://127.0.0.1/cb"], authorize_callback=lambda _: True)
+    with pytest.raises(ValueError, match="must match a registered URI"):
+        DirectSignIn(company, "https://agent.example/c", Signer(p256_key, "k"), redirect_uri="http://127.0.0.1:8765/other", registered_redirect_uris=["http://127.0.0.1/cb"], authorize_callback=lambda _: True)
+    # Public Tokens.to_dict()/from_dict(), refresh_persisted/revoke_persisted, sign_in_capabilities/available_sign_in_flows
+    tok = Tokens("acc", "DPoP", "ref", frozenset({"orders:read"}), ec.generate_private_key(ec.SECP256R1()), 120, issuer="https://issuer.example", client_id="https://agent.example/c", user_id="u", offline_access_granted=True)
+    raw = tok.to_dict()
+    reloaded = Tokens.from_dict(raw)
+    assert reloaded.access_token == "acc" and reloaded.offline_access_granted is True and reloaded.dpop_key is not None
+    with pytest.raises(ValueError, match="offline_access_granted"):
+        Tokens.from_dict({**raw, "offline_access_granted": "yes"})
+    states: list[str | None] = []
+    class _FakeClient:
+        async def refresh(self, t, **_kw):
+            return Tokens("acc2", "DPoP", "ref2", t.scopes, t.dpop_key, 120, issuer=t.issuer, client_id=t.client_id, user_id=t.user_id)
+        async def revoke(self, t):
+            t.refresh_status = "revoked"
+    refreshed = asyncio.run(oauth_module.refresh_persisted(_FakeClient(), reloaded, persist=lambda _t, s: states.append(s)))
+    assert refreshed.access_token == "acc2" and states == ["unknown", None]
+    states.clear()
+    asyncio.run(oauth_module.revoke_persisted(_FakeClient(), refreshed, persist=lambda _t, s: states.append(s)))
+    assert refreshed.refresh_status == "revoked" and states == ["unknown", "revoked"]
+    caps = oauth_module.sign_in_capabilities(company)
+    assert caps["direct"]["enabled"] is True and caps["device"]["enabled"] is True
+    assert oauth_module.available_sign_in_flows(company) == ["direct"]
+
+
+def test_direct_sign_in_rejects_malformed_registered_loopback_uri(p256_key):
+    company = DiscoveryResult(
+        input_domain="example.com", source_url="https://example.com/.well-known/poppy.json",
+        protocol_version="1.0", organization={"domain": "example.com"}, interfaces={},
+        document={}, document_source_url="https://example.com/.well-known/poppy.json",
+        identifier="https://issuer.example",
+        issuer_metadata={
+            "issuer": "https://issuer.example",
+            "authorization_endpoint": "https://issuer.example/authorize",
+            "token_endpoint": "https://issuer.example/token",
+            "grant_types_supported": ["authorization_code"],
+        },
+    )
+    with pytest.raises(ValueError, match="must match a registered URI"):
+        DirectSignIn(
+            company, "https://agent.example/client.json", Signer(p256_key, "kid"),
+            redirect_uri="http://127.0.0.1:49152/callback",
+            registered_redirect_uris=["http://127.0.0.1/callback#"],
+            authorize_callback=lambda _p: True,
+        )
+
+
+def test_tokens_dict_roundtrip_strict_dpop_status_scope_and_offline_validation(p256_key):
+    from cryptography.hazmat.primitives import serialization
+
+    p384 = ec.generate_private_key(ec.SECP384R1())
+    bad_dpop_tokens = Tokens("acc", "DPoP", "ref", frozenset({"read"}), p384, issuer="https://issuer.example", client_id="c")
+    with pytest.raises(ValueError, match="DPoP"):
+        bad_dpop_tokens.to_dict()
+    valid = Tokens("acc", "DPoP", "ref", frozenset({"read"}), p256_key, issuer="https://issuer.example", client_id="c")
+    valid.offline_access_granted = "false"  # type: ignore[assignment]
+    with pytest.raises(ValueError, match="offline_access_granted"):
+        valid.to_dict()
+    valid.offline_access_granted = False
+    rec = valid.to_dict()
+    restored = Tokens.from_dict(rec)
+    assert restored.access_token == "acc" and restored.token_type == "DPoP" and restored.dpop_key is not None
+    encrypted_pem = p256_key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+        serialization.BestAvailableEncryption(b"secret"),
+    ).decode("ascii")
+    for bad_key in ("", False, 0, [], None, encrypted_pem):
+        with pytest.raises(ValueError, match="DPoP"):
+            Tokens.from_dict({**rec, "dpop_key": bad_key})
+    for bad_status in ("expired", 123, []):
+        with pytest.raises(ValueError, match="refresh_status"):
+            Tokens.from_dict({**rec, "refresh_status": bad_status})
+    for bad_scope in (["read write"], [""], ["bad\nscope"]):
+        with pytest.raises(ValueError, match="scopes"):
+            Tokens.from_dict({**rec, "scopes": bad_scope})
+
+
+def test_persisted_refresh_and_revoke_reject_async_persist_before_dispatch(p256_key):
+    valid = Tokens("acc", "DPoP", "ref", frozenset({"read"}), p256_key, issuer="https://issuer.example", client_id="c")
+    called = []
+    class _FakeClient:
+        async def refresh(self, *a, **kw):
+            called.append("refresh")
+        async def revoke(self, *a, **kw):
+            called.append("revoke")
+    async def async_persist(_t, _s):
+        return None
+    with pytest.raises(TypeError, match="synchronous"):
+        asyncio.run(oauth_module.refresh_persisted(_FakeClient(), valid, persist=async_persist))
+    with pytest.raises(TypeError, match="synchronous"):
+        asyncio.run(oauth_module.revoke_persisted(_FakeClient(), valid, persist=async_persist))
+    assert called == []
+
+
+def test_direct_loopback_terminal_close_and_single_use(monkeypatch):
+    async def run_loopback():
+        lb_closed = oauth_module.DirectLoopback()
+        await lb_closed.close()
+        with pytest.raises(RuntimeError, match="closed"):
+            await lb_closed.open(0)
+
+        # Close occurring while asyncio.start_server is suspended closes the returned server and raises
+        started = asyncio.Event()
+        release = asyncio.Event()
+        closed_servers = []
+        class _DummyServer:
+            def close(self):
+                closed_servers.append("close")
+            async def wait_closed(self):
+                closed_servers.append("wait_closed")
+        real_start = asyncio.start_server
+        async def slow_start(*a, **kw):
+            started.set()
+            await release.wait()
+            return _DummyServer()
+        monkeypatch.setattr(asyncio, "start_server", slow_start)
+        lb_race = oauth_module.DirectLoopback()
+        open_task = asyncio.create_task(lb_race.open(0))
+        await asyncio.wait_for(started.wait(), timeout=2)
+        await lb_race.close()
+        release.set()
+        with pytest.raises(RuntimeError, match="closed during startup"):
+            await open_task
+        assert closed_servers == ["close", "wait_closed"]
+        monkeypatch.setattr(asyncio, "start_server", real_start)
+
+        lb = oauth_module.DirectLoopback()
+        await lb.open(0)
+        try:
+            with pytest.raises(RuntimeError, match="single-use"):
+                await lb.open(0)
+        finally:
+            await lb.close()
+    asyncio.run(run_loopback())
+
+
+def test_sign_in_capabilities_and_available_flows_agreement():
+    unverified = SimpleNamespace(
+        protocol_version="1.0", document={}, identifier="https://issuer.example",
+        issuer_metadata={"issuer": "https://other.example", "authorization_endpoint": "https://other.example/auth",
+                         "grant_types_supported": ["authorization_code"]},
+    )
+    assert oauth_module.sign_in_capabilities(unverified)["issuer_metadata_verified"] is False
+    assert oauth_module.available_sign_in_flows(unverified) == []
+    missing_ep = SimpleNamespace(
+        protocol_version="1.0", document={}, identifier="https://issuer.example",
+        issuer_metadata={"issuer": "https://issuer.example", "grant_types_supported": ["authorization_code"]},
+    )
+    assert oauth_module.sign_in_capabilities(missing_ep)["direct"]["endpoint_advertised"] is False
+    assert oauth_module.available_sign_in_flows(missing_ep) == []
+    no_dpop = SimpleNamespace(
+        protocol_version="1.0", document={}, identifier="https://issuer.example",
+        issuer_metadata={"issuer": "https://issuer.example", "authorization_endpoint": "https://issuer.example/auth",
+                         "grant_types_supported": ["authorization_code"], "dpop_signing_alg_values_supported": ["RS256"]},
+    )
+    assert oauth_module.sign_in_capabilities(no_dpop)["direct"]["enabled"] is False
+    assert oauth_module.available_sign_in_flows(no_dpop) == []
+    par_missing = SimpleNamespace(
+        protocol_version="1.0", document={}, identifier="https://issuer.example",
+        issuer_metadata={"issuer": "https://issuer.example", "authorization_endpoint": "https://issuer.example/auth",
+                         "grant_types_supported": ["authorization_code"], "require_pushed_authorization_requests": True},
+    )
+    assert oauth_module.sign_in_capabilities(par_missing)["direct"]["enabled"] is False
+    assert oauth_module.available_sign_in_flows(par_missing) == []

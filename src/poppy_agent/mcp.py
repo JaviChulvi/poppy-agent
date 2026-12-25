@@ -11,16 +11,11 @@ from typing import TYPE_CHECKING, Any, TypedDict
 
 import httpx
 
-from . import (
-    OutcomeUnknownError,
-    __version__,
-    _authorize_cross_host,
-    _well_known_url,
-)
+from . import OutcomeUnknownError, __version__, _authorize_cross_host, _well_known_url
 from . import conversation as _conversation_module
-from ._mcp_headers import argument_headers, encode_value, header_paths
-from .conversation import ProtocolError, RetryLater, _canonical_json
-from .oauth import _MCP_SESSION_ID
+from . import oauth as _oauth
+from ._core import ProtocolError, RetryLater, _canonical_json
+from ._mcp_headers import _MCP_SESSION_ID, argument_headers, encode_value, header_paths
 from .session import (
     _build_user_approval,
     _OperationState,
@@ -31,23 +26,11 @@ if TYPE_CHECKING:
     from .oauth import ScopeInput, Tokens
     from .session import SignedOutSession
 
-__all__ = [
-    "MCPClient",
-    "MCPConnectResult",
-    "MCPToolPage",
-    "OperationOutcomeUnknown",
-]
+__all__ = ["MCPClient", "MCPConnectResult", "MCPToolPage", "OperationOutcomeUnknown"]
 
-_PRE_EXECUTION_REJECTIONS = frozenset({
-    (400, "invalid_session"),
-    (400, "session_ended"),
-    (400, "version_unsupported"),
-    (401, "invalid_token"),
-    (401, "insufficient_scope"),
-    (401, "use_dpop_nonce"),
-    (403, "insufficient_scope"),
-    (403, "extension_required"),
-})
+_PRE_EXECUTION_REJECTIONS = frozenset({(400, "invalid_session"), (400, "session_ended"),
+    (400, "version_unsupported"), (401, "invalid_token"), (401, "insufficient_scope"), (401, "use_dpop_nonce"),
+    (403, "insufficient_scope"), (403, "extension_required")})
 
 
 def _valid_content_block(item: Any, *, strict: bool = False) -> bool:
@@ -92,23 +75,13 @@ def _validate_complete_result(version: str | None, result: dict[str, Any], *, st
 class OperationOutcomeUnknown(OutcomeUnknownError, ProtocolError):
     """An MCP operation approval may have been executed; retry only with retry_operation()."""
 
-    def __init__(
-        self,
-        operation_id: str,
-        revision: str,
-        *,
-        status_code: int | None = None,
-        retry_after: float | None = None,
-    ) -> None:
-        ProtocolError.__init__(
-            self,
+    def __init__(self, operation_id: str, revision: str, *, status_code: int | None = None,
+        retry_after: float | None = None) -> None:
+        ProtocolError.__init__(self,
             "The MCP operation approval outcome is unknown; retry only with retry_operation()",
-            status_code=status_code,
-            code="operation_outcome_unknown",
-        )
+            status_code=status_code, code="operation_outcome_unknown", retry_after=retry_after)
         self.operation_id = operation_id
         self.revision = revision
-        self.retry_after = retry_after
 
 
 class MCPConnectResult(TypedDict):
@@ -124,14 +97,8 @@ class MCPToolPage(TypedDict):
 
 class MCPClient:
     """A single advertised MCP endpoint; the host explicitly authorizes every tool call."""
-    def __init__(
-        self,
-        session: SignedOutSession,
-        endpoint: str,
-        *,
-        authorize_tool: Callable[[str, str, dict[str, Any]], bool],
-        enable_operations: bool = False,
-    ) -> None:
+    def __init__(self, session: SignedOutSession, endpoint: str, *,
+        authorize_tool: Callable[[str, str, dict[str, Any]], bool], enable_operations: bool = False) -> None:
         apis = session.company.document.get('apis', [])
         if not any(isinstance(a, dict) and a.get('type') == 'mcp' and a.get('url') == endpoint for a in apis):
             raise ValueError('MCP endpoint is not advertised')
@@ -152,65 +119,46 @@ class MCPClient:
         self._account_ids: weakref.WeakKeyDictionary[Tokens, int] = weakref.WeakKeyDictionary()
         self._account_id: int | None = None
         self._next_account_id = 0
-        self._dpop_nonce: str | None = None
         self._verified_resource: tuple[str, str | None] | None = None
         self._ops_by_owner: dict[tuple[Any, ...], _OperationState] = {}
-        self._uncertain_approval: tuple[
-            tuple[str, str],
-            str,
-            dict[str, Any],
-            dict[str, Any],
-            dict[str, str] | None,
-            tuple[Any, ...],
-        ] | None = None
+        self._uncertain_approval: tuple[tuple[str, str], str, dict[str, Any], dict[str, Any],
+            dict[str, str] | None, tuple[Any, ...]] | None = None
 
     async def account_resource(self) -> str:
         """Resolve the exact advertised MCP resource, requiring issuer agreement."""
-        from .oauth import _resource_for_server, _url
         identity = (self.endpoint, self.session.company.identifier)
         if self._verified_resource is not None:
             if self._verified_resource != identity:
                 raise ValueError('MCP resource identity changed')
             return self.endpoint
-        parts = _url(self.endpoint)
+        parts = _oauth._url(self.endpoint)
         if parts.query or str(httpx.URL(self.endpoint)) != self.endpoint:
             raise ValueError('MCP endpoint must be canonical and have no query')
-        await _authorize_cross_host(
-            lambda: _well_known_url(self.endpoint, 'oauth-protected-resource'),
-            self.session.company_host,
-            getattr(self.session, 'authorize_destination', None),
-            ValueError('MCP metadata destination is not authorized'),
-            target_host=parts.hostname,
-            strip_trailing_dot=True,
-        )
-        resource = await _resource_for_server(self.endpoint, self.session.company_host, self.session.company.identifier, require_issuer=True)
+        await _authorize_cross_host(lambda: _well_known_url(self.endpoint, 'oauth-protected-resource'),
+            self.session.company_host, getattr(self.session, 'authorize_destination', None),
+            ValueError('MCP metadata destination is not authorized'), target_host=parts.hostname,
+            strip_trailing_dot=True)
+        resource = await _oauth._resource_for_server(self.endpoint, self.session.company_host, self.session.company.identifier, require_issuer=True)
         if resource != self.endpoint:
             raise ValueError('MCP resource is not verified by the issuer')
         self._verified_resource = identity
         return resource
 
-    async def attach_account(
-        self,
-        tokens: Tokens,
-        *,
-        required_scopes: ScopeInput,
-        authorize_account: Callable[[str, str, frozenset[str]], bool],
-    ) -> None:
+    async def attach_account(self, tokens: Tokens, *, required_scopes: ScopeInput,
+        authorize_account: Callable[[str, str, frozenset[str]], bool]) -> None:
         """Bind host-verified credentials to this client and explicitly approved scopes."""
-        from .oauth import _scopes, _valid_session_tokens
         async with self._lock:
             if self.version is not None:
                 raise ValueError('Close or release the MCP session before attaching an account')
-            scopes = _scopes(required_scopes)
-            if (not _valid_session_tokens(tokens, issuer=self.session.company.identifier,
-                                          client_id=self.session.client_id, user_id=self.session.user_id)
+            scopes = _oauth.parse_scopes(required_scopes)
+            if (not _oauth._valid_session_tokens(tokens, issuer=self.session.company.identifier,
+                                                 client_id=self.session.client_id, user_id=self.session.user_id)
                     or not callable(authorize_account)
                     or not scopes <= frozenset(tokens.scopes) or not scopes <= frozenset(tokens.grant_scopes)):
                 raise ValueError('Credentials or approved scopes do not match this session')
             resource = await self.account_resource()
             if tokens.resource != resource:
                 raise ValueError('Account token is for a different resource')
-            self._dpop_nonce = None
             account_id = self._account_ids.get(tokens)
             if account_id is None:
                 self._next_account_id += 1
@@ -220,8 +168,7 @@ class MCPClient:
             self._account = (tokens, scopes, authorize_account, self._binding(tokens))
 
     def _binding(self, tokens):
-        from .oauth import _token_binding
-        return _token_binding(tokens, self.session, self.endpoint)
+        return _oauth._token_binding(tokens, self.session, self.endpoint)
 
     async def detach_account(self) -> None:
         async with self._lock:
@@ -229,7 +176,6 @@ class MCPClient:
                 raise ValueError('Close or release the MCP session before detaching the account')
             self._account = None
             self._account_id = None
-            self._dpop_nonce = None
 
     async def _request(self, method, **kwargs):
         account = self._account
@@ -239,19 +185,15 @@ class MCPClient:
             tokens, scopes, authorize, binding = account
             def validate():
                 if self._account is not account or self._binding(tokens) != binding or self.sid != self.session.sid:
-                    self._dpop_nonce = None
                     raise ProtocolError('Account binding changed', code='account_preflight_failed')
             async def preflight():
                 validate()
                 if await asyncio.to_thread(authorize, method, self.endpoint, scopes) is not True:
                     raise ProtocolError('Account request was not authorized', code='account_preflight_failed')
                 validate()
-            def save_nonce(nonce):
-                validate()
-                self._dpop_nonce = nonce
             async with tokens._refresh_lock:
                 return await self.session._request(method, self.endpoint, tokens=tokens, validate_binding=validate,
-                                                   account_preflight=preflight, dpop_nonce=self._dpop_nonce, on_dpop_nonce=save_nonce, **kwargs)
+                                                   account_preflight=preflight, **kwargs)
         except ProtocolError as exc:
             if exc.code in ('session_ended', 'version_unsupported'):
                 self._ready = False
@@ -263,11 +205,9 @@ class MCPClient:
         params = dict(params)
         if self.version == '2026-07-28':
             existing_meta = dict(params['_meta']) if isinstance(params.get('_meta'), dict) else {}
-            existing_meta.update({
-                'io.modelcontextprotocol/protocolVersion': self.version,
+            existing_meta.update({'io.modelcontextprotocol/protocolVersion': self.version,
                 'io.modelcontextprotocol/clientInfo': {'name': 'poppy-agent', 'version': __version__},
-                'io.modelcontextprotocol/clientCapabilities': {},
-            })
+                'io.modelcontextprotocol/clientCapabilities': {}})
             params['_meta'] = existing_meta
         body = {'jsonrpc': '2.0', 'method': method, 'params': params}
         if not notification:
@@ -287,15 +227,13 @@ class MCPClient:
                                              mcp_body=body, mcp_headers=headers,
                                              mcp_on_headers=self._capture_session if method == 'initialize' else None,
                                              on_dispatch=on_dispatch)
+        raw_data = getattr(result, 'data', None)
+        err_data = raw_data if isinstance(raw_data, dict) else None
+        top_error = err_data.get('error') if err_data is not None else None
+        if result.status_code == 400 and isinstance(top_error, str) and top_error in ('invalid_session', 'session_ended', 'version_unsupported'):
+            raise ProtocolError('MCP notification failed' if notification else 'MCP request failed', status_code=400, code=top_error)
+
         def raise_http_error(message):
-            err_data = result.data if isinstance(result.data, dict) else None
-            error = err_data.get('error') if err_data is not None else None
-            if result.status_code == 400 and isinstance(error, str) and error in ('invalid_session', 'session_ended', 'version_unsupported'):
-                raise ProtocolError(message, status_code=400, code=error)
-            if result.status_code == 403 and error == 'extension_required' and err_data is not None:
-                ext = err_data.get('extension')
-                raise ProtocolError('MCP request requires an extension', status_code=403, code='extension_required',
-                                    extension=ext if isinstance(ext, str) and ext else None)
             auth_error = getattr(result, 'auth_error', None)
             required_scope = getattr(result, 'required_scope', None)
             resource_metadata = getattr(result, 'resource_metadata', None)
@@ -303,28 +241,24 @@ class MCPClient:
                 raise ProtocolError(message, status_code=result.status_code,
                                     code=auth_error or ('insufficient_scope' if result.status_code == 401 else 'mcp_http_error'),
                                     required_scope=required_scope, resource_metadata=resource_metadata)
-            code = 'unsupported_mcp_version' if isinstance(error, dict) and error.get('code') == -32022 else 'mcp_http_error'
-            err = ProtocolError(message, status_code=result.status_code, code=code)
-            err._retry_after = getattr(result, 'retry_after', None)  # type: ignore[attr-defined]
-            raise err
+            code = 'unsupported_mcp_version' if isinstance(top_error, dict) and top_error.get('code') == -32022 else 'mcp_http_error'
+            raise ProtocolError(message, status_code=result.status_code, code=code,
+                retry_after=getattr(result, 'retry_after', None))
 
         if notification:
             if result.status_code != 202:
                 raise_http_error('MCP notification failed')
             return None
         if probe and result.status_code in (400, 404, 405):
-            error = result.data.get('error') if isinstance(result.data, dict) else None
-            if result.status_code == 400 and isinstance(error, str) and error in ('invalid_session', 'session_ended', 'version_unsupported'):
-                raise ProtocolError('MCP request failed', status_code=400, code=error)
-            code = error.get('code') if isinstance(error, dict) else None
+            code = top_error.get('code') if isinstance(top_error, dict) else None
             if code in (-32601, -32020, -32021, -32022):
                 if not isinstance(result.data, dict) or result.data.get('jsonrpc') != '2.0' or result.data.get('id') != body['id']:
                     raise ProtocolError('Invalid MCP response')
                 if code == -32601 and result.status_code in (400, 404):
                     return None, None
             if code == -32022:
-                err_data = error.get('data') if isinstance(error, dict) else None
-                supported = err_data.get('supported', []) if isinstance(err_data, dict) else []
+                err_inner = top_error.get('data') if isinstance(top_error, dict) else None
+                supported = err_inner.get('supported', []) if isinstance(err_inner, dict) else []
                 if not isinstance(supported, list) or not any(v in ('2025-11-25', '2025-06-18') for v in supported):
                     raise ProtocolError('Unsupported MCP version', code='unsupported_mcp_version')
             elif code in (-32020, -32021, -32601):
@@ -459,14 +393,8 @@ class MCPClient:
             self._ops_by_owner[owner] = state
         return state
 
-    def _capture_operation_result(
-        self,
-        name: str,
-        arguments: dict[str, Any],
-        result: dict[str, Any],
-        *,
-        owner: tuple[Any, ...] | None = None,
-    ) -> None:
+    def _capture_operation_result(self, name: str, arguments: dict[str, Any], result: dict[str, Any], *,
+        owner: tuple[Any, ...] | None = None) -> None:
         if not self._enable_operations or result.get('isError') is not True:
             return
         structured = result.get('structuredContent')
@@ -494,16 +422,9 @@ class MCPClient:
             return
         canonical_args = _canonical_json(arguments)
         call_payload = (name, canonical_args)
-        ops.capture(
-            structured['operation'],
-            company_name=self.session.company.document['organization']['name'],
-            owner=effective_owner,
-            max_revisions=max_revs,
-            context=call_payload,
-            call_binding=call_payload,
-            payload=call_payload,
-            extra_preview={'tool': name},
-        )
+        ops.capture(structured['operation'], company_name=self.session.company.document['organization']['name'],
+            owner=effective_owner, max_revisions=max_revs, context=call_payload, call_binding=call_payload,
+            payload=call_payload, extra_preview={'tool': name})
 
     def pending_operation(self) -> dict[str, Any] | None:
         """Return untrusted operation terms from the latest MCP tool challenge, if current."""
@@ -513,22 +434,11 @@ class MCPClient:
         ops = self._ops_by_owner.get(owner)
         if ops is None:
             return None
-        preview, payload = ops.pending_with_payload(
-            owner=owner,
-            block_if_any_uncertain=True,
-        )
+        preview, payload = ops.pending_with_payload(owner=owner, block_if_any_uncertain=True)
         return preview if payload is not None else None
 
-    def _finish_approval_result(
-        self,
-        key: tuple[str, str],
-        name: str,
-        arguments: dict[str, Any],
-        result: dict[str, Any],
-        *,
-        is_retry: bool,
-        owner: tuple[Any, ...],
-    ) -> dict[str, Any]:
+    def _finish_approval_result(self, key: tuple[str, str], name: str, arguments: dict[str, Any],
+        result: dict[str, Any], *, is_retry: bool, owner: tuple[Any, ...]) -> dict[str, Any]:
         ops = self._ops_for(owner)
         version = owner[1]
         if version == '2026-07-28' and result.get('resultType') == 'input_required':
@@ -555,15 +465,48 @@ class MCPClient:
         self._capture_operation_result(name, arguments, result, owner=owner)
         return result
 
-    async def approve_operation(
-        self,
-        operation_id: str,
-        revision: str,
-        *,
-        authorize: Callable[[dict[str, Any]], bool],
-        input_type: str | None = 'typed',
-        reference: str | None = None,
-    ) -> dict[str, Any]:
+    async def _dispatch_approval(self, *, ops: _OperationState, key: tuple[str, str], name: str,
+        arguments: dict[str, Any], approval: dict[str, Any], extra: dict[str, str] | None, owner: tuple[Any, ...],
+        is_retry: bool, check_before_dispatch: Callable[[], None]) -> dict[str, Any]:
+        dispatched = False
+
+        def set_dispatched(state: bool = True) -> None:
+            nonlocal dispatched
+            if state:
+                check_before_dispatch()
+            dispatched = state
+
+        try:
+            call_args = copy.deepcopy(arguments) if is_retry else arguments
+            call_approval = copy.deepcopy(approval) if is_retry else approval
+            call_headers = copy.deepcopy(extra) if is_retry else extra
+            payload = {
+                'name': name,
+                'arguments': call_args,
+                '_meta': {'personalagentprotocol.org/approval': call_approval},
+            }
+            result, _ = await self._exchange('tools/call', payload, extra_headers=call_headers, on_dispatch=set_dispatched)
+            return self._finish_approval_result(key, name, arguments, result, is_retry=is_retry, owner=owner)
+        except BaseException as exc:
+            if not dispatched or isinstance(exc, RetryLater):
+                raise
+            if is_retry and isinstance(exc, (asyncio.CancelledError, OperationOutcomeUnknown)):
+                raise
+            if isinstance(exc, ProtocolError) and (exc.status_code, exc.code) in _PRE_EXECUTION_REJECTIONS:
+                raise
+            if not is_retry:
+                ops.mark_uncertain(key)
+                self._uncertain_approval = (key, name, copy.deepcopy(arguments), copy.deepcopy(approval),
+                    copy.deepcopy(extra), owner)
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+            retry_after = exc.retry_after if isinstance(exc, ProtocolError) else None
+            raise OperationOutcomeUnknown(key[0], key[1], status_code=getattr(exc, 'status_code', None),
+                retry_after=retry_after if isinstance(retry_after, (int, float)) else None) from exc
+
+    async def approve_operation(self, operation_id: str, revision: str, *,
+        authorize: Callable[[dict[str, Any]], bool], input_type: str | None = 'typed',
+        reference: str | None = None) -> dict[str, Any]:
         """Resubmit the exact challenged MCP tool call with a host-approved Operations v3 approval."""
         if not self._enable_operations or not self._ready or self._lock.locked() or self._uncertain_approval is not None:
             raise ValueError('Operation preview or approval is invalid')
@@ -571,10 +514,7 @@ class MCPClient:
         ops = self._ops_by_owner.get(expected_owner)
         if ops is None:
             raise ValueError('Operation preview or approval is invalid')
-        preview, call_snapshot = ops.pending_with_payload(
-            owner=expected_owner,
-            block_if_any_uncertain=True,
-        )
+        preview, call_snapshot = ops.pending_with_payload(owner=expected_owner, block_if_any_uncertain=True)
         if (preview is None or call_snapshot is None
                 or (operation_id, revision) != (preview['operation_id'], preview['revision'])
                 or not callable(authorize)):
@@ -583,70 +523,30 @@ class MCPClient:
         if await asyncio.to_thread(authorize, copy.deepcopy(preview)) is not True:
             raise ValueError('Operation was not approved')
         async with self._lock:
-            if (not self._ready
-                    or self._uncertain_approval is not None
-                    or self._operation_owner() != expected_owner
-                    or not ops.is_current(
-                        preview,
-                        owner=expected_owner,
-                        expected_payload=call_snapshot,
-                        check_payload=True,
-                        block_if_any_uncertain=True,
-                    )):
+            def check_current() -> None:
+                if (self._uncertain_approval is not None
+                        or self._operation_owner() != expected_owner
+                        or not ops.is_current(
+                            preview,
+                            owner=expected_owner,
+                            expected_payload=call_snapshot,
+                            check_payload=True,
+                            block_if_any_uncertain=True,
+                        )):
+                    raise ValueError('Operation changed or expired')
+
+            if not self._ready:
                 raise ValueError('Operation changed or expired')
+            check_current()
             name, canonical_args = call_snapshot
             if name not in self.tools:
                 raise ValueError('Listed MCP tool and object arguments required')
             arguments = json.loads(canonical_args)
             extra = argument_headers(header_paths(self.tools[name]['inputSchema']), arguments) if expected_owner[1] == '2026-07-28' else None
             approval = _build_user_approval(operation_id, revision, input_type=input_type, reference=reference)
-            dispatched = False
-            def set_dispatched(state: bool = True) -> None:
-                nonlocal dispatched
-                if state and (
-                    self._uncertain_approval is not None
-                    or self._operation_owner() != expected_owner
-                    or not ops.is_current(
-                        preview,
-                        owner=expected_owner,
-                        expected_payload=call_snapshot,
-                        check_payload=True,
-                        block_if_any_uncertain=True,
-                    )
-                ):
-                    raise ValueError('Operation changed or expired')
-                dispatched = state
-            key = (operation_id, revision)
-            try:
-                result, _ = await self._exchange('tools/call', {
-                    'name': name,
-                    'arguments': arguments,
-                    '_meta': {'personalagentprotocol.org/approval': approval},
-                }, extra_headers=extra, on_dispatch=set_dispatched)
-                return self._finish_approval_result(key, name, arguments, result, is_retry=False, owner=expected_owner)
-            except BaseException as exc:
-                if dispatched and not isinstance(exc, RetryLater):
-                    if isinstance(exc, ProtocolError) and (exc.status_code, exc.code) in _PRE_EXECUTION_REJECTIONS:
-                        raise
-                    ops.mark_uncertain(key)
-                    self._uncertain_approval = (
-                        key,
-                        name,
-                        copy.deepcopy(arguments),
-                        copy.deepcopy(approval),
-                        copy.deepcopy(extra),
-                        expected_owner,
-                    )
-                    if isinstance(exc, asyncio.CancelledError):
-                        raise
-                    retry_after = getattr(exc, '_retry_after', None)
-                    raise OperationOutcomeUnknown(
-                        operation_id,
-                        revision,
-                        status_code=getattr(exc, 'status_code', None),
-                        retry_after=retry_after if isinstance(retry_after, (int, float)) else None,
-                    ) from exc
-                raise
+            return await self._dispatch_approval(ops=ops, key=(operation_id, revision), name=name,
+                arguments=arguments, approval=approval, extra=extra, owner=expected_owner, is_retry=False,
+                check_before_dispatch=check_current)
 
     async def retry_operation(self) -> dict[str, Any]:
         """Retry the exact same uncertain MCP operation approval, never a new operation."""
@@ -660,40 +560,18 @@ class MCPClient:
             ops = self._ops_by_owner.get(owner)
             if ops is None:
                 raise ValueError('No uncertain MCP operation approval')
-            if key in ops.completed:
-                raise ValueError('Approval was declined; reconcile the outcome')
-            if owner != self._operation_owner():
-                raise ProtocolError('Cannot retry after MCP identity or endpoint changed', status_code=400, code='retry_identity_changed')
+
+            def check_retry() -> None:
+                if key in ops.completed:
+                    raise ValueError('Approval was declined; reconcile the outcome')
+                if owner != self._operation_owner():
+                    raise ProtocolError('Cannot retry after MCP identity or endpoint changed', status_code=400, code='retry_identity_changed')
+
+            check_retry()
             if name not in self.tools:
                 raise ValueError('Listed MCP tool and object arguments required')
-            dispatched = False
-            def set_dispatched(state: bool = True) -> None:
-                nonlocal dispatched
-                if state:
-                    if key in ops.completed:
-                        raise ValueError('Approval was declined; reconcile the outcome')
-                    if owner != self._operation_owner():
-                        raise ProtocolError('Cannot retry after MCP identity or endpoint changed', status_code=400, code='retry_identity_changed')
-                dispatched = state
-            try:
-                result, _ = await self._exchange('tools/call', {
-                    'name': name,
-                    'arguments': copy.deepcopy(arguments),
-                    '_meta': {'personalagentprotocol.org/approval': copy.deepcopy(approval)},
-                }, extra_headers=copy.deepcopy(extra), on_dispatch=set_dispatched)
-                return self._finish_approval_result(key, name, arguments, result, is_retry=True, owner=owner)
-            except BaseException as exc:
-                if not dispatched or isinstance(exc, (RetryLater, asyncio.CancelledError, OperationOutcomeUnknown)):
-                    raise
-                if isinstance(exc, ProtocolError) and (exc.status_code, exc.code) in _PRE_EXECUTION_REJECTIONS:
-                    raise
-                retry_after = getattr(exc, '_retry_after', None)
-                raise OperationOutcomeUnknown(
-                    key[0],
-                    key[1],
-                    status_code=getattr(exc, 'status_code', None),
-                    retry_after=retry_after if isinstance(retry_after, (int, float)) else None,
-                ) from exc
+            return await self._dispatch_approval(ops=ops, key=key, name=name, arguments=arguments,
+                approval=approval, extra=extra, owner=owner, is_retry=True, check_before_dispatch=check_retry)
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         """Call only a previously listed tool when the trusted host approves this call."""
@@ -715,19 +593,13 @@ class MCPClient:
             if approved is not True:
                 raise ValueError('MCP tool call was not authorized')
             def _check_call_target(state: bool = True) -> None:
-                if state and (
-                    (self.endpoint, self.version) != target
-                    or (call_owner is not None and self._operation_owner() != call_owner)
-                ):
+                if state and ((self.endpoint, self.version) != target
+                    or (call_owner is not None and self._operation_owner() != call_owner)):
                     raise ValueError('MCP tool call target or identity changed')
             _check_call_target()
             extra = argument_headers(header_paths(self.tools[name]['inputSchema']), arguments) if target[1] == '2026-07-28' else None
-            result, _ = await self._exchange(
-                'tools/call',
-                {'name': name, 'arguments': arguments},
-                extra_headers=extra,
-                on_dispatch=_check_call_target,
-            )
+            result, _ = await self._exchange('tools/call', {'name': name, 'arguments': arguments},
+                extra_headers=extra, on_dispatch=_check_call_target)
             if target[1] == '2026-07-28' and result.get('resultType') == 'input_required':
                 raise ProtocolError('MCP tool needs additional input; request was not continued', code='mcp_input_required')
             _validate_complete_result(target[1], result)

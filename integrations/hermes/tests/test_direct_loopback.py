@@ -68,7 +68,6 @@ def test_genuine_direct_flow_with_loopback_browser(monkeypatch, tmp_path, capsys
         assert base64.urlsafe_b64encode(challenge).rstrip(b'=').decode() == seen[0]
         return httpx.Response(200, json={'access_token': 'fixture-access-secret', 'refresh_token': 'fixture-refresh-secret', 'token_type': 'Bearer', 'scope': 'read', 'expires_in': 120})
     monkeypatch.setattr(oauth, '_safe_client', lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(token_handler)))
-    async def pairwise(_): return 'pairwise-user'
     monkeypatch.setattr('builtins.input', lambda _: 'OPEN')
     key = ec.generate_private_key(ec.SECP256R1())
     root = tmp_path
@@ -132,7 +131,6 @@ def test_unregistered_redirect_never_opens_issuer(monkeypatch, tmp_path):
     async def metadata(*args, **kwargs): return {'client_id': 'https://agent.example/client', 'redirect_uris': ['https://agent.example/other']}
     monkeypatch.setattr(auth, 'fetch_client_metadata', metadata)
     key = ec.generate_private_key(ec.SECP256R1())
-    async def pairwise(_): return 'u'
     async def run():
         with pytest.raises(ValueError, match='redirect URI'):
             await auth._direct_sign_in(company, 'https://agent.example/client', Signer(key, 'k'), None, ['read'], 8765)
@@ -215,7 +213,6 @@ def test_terminal_interrupt_cancels_token_exchange_without_saving(monkeypatch, t
     monkeypatch.setattr(auth, 'DirectLoopback', lambda: _EphemeralLoopback(instance))
     async def metadata(*args, **kwargs): return {'client_id': client_id, 'redirect_uris': ['http://127.0.0.1/callback']}
     async def safe(_): pass
-    async def pairwise(_): return 'user'
     monkeypatch.setattr(auth, 'fetch_client_metadata', metadata)
     monkeypatch.setattr(oauth, '_assert_safe_url', safe)
     monkeypatch.setattr('builtins.input', lambda _: 'OPEN')
@@ -460,7 +457,7 @@ def test_auth_cli_subparsers_reject_invalid_flags_and_accept_all_actions(monkeyp
     assert missing_port.value.code == 1
 
 
-def test_loopback_drain_timeout_does_not_write_second_400_and_close_timeout_aborts_transport(monkeypatch):
+def test_loopback_drain_timeout_does_not_write_second_400_and_close_timeout_aborts_transport():
     async def run():
         listener = DirectLoopback()
         listener.port = 9999

@@ -5,7 +5,7 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
 
 
-def test_api_reads_skill_only_from_prepared_session_and_redacts_failures(monkeypatch):
+def test_api_reads_skill_only_from_prepared_session_and_redacts_failures(monkeypatch, session_ctx):
     import poppy_hermes as module
     import poppy_hermes.api as api
 
@@ -25,10 +25,7 @@ def test_api_reads_skill_only_from_prepared_session_and_redacts_failures(monkeyp
     monkeypatch.setattr(api, 'identity_configured', lambda: True)
     host.sessions['prepared'] = (Session(), object(), None, _current_scope_key(), _remote_policy_key('POPPY_API_DESTINATIONS'))
     monkeypatch.setattr(api, 'APIHost', lambda **kw: host)
-    class Context:
-        def __init__(self): self.tools = {}
-        def register_tool(self, **kwargs): self.tools[kwargs['name']] = kwargs
-    ctx = Context()
+    ctx = session_ctx()
     module.register(ctx)
     tool = ctx.tools['poppy_api']
     try:
@@ -83,7 +80,7 @@ def test_prepare_skills_does_not_load_openapi(monkeypatch):
         host.loop.call_soon_threadsafe(host.loop.stop)
 
 
-def test_page_tool_enforces_operator_urls_and_bounds_output(monkeypatch):
+def test_page_tool_enforces_operator_urls_and_bounds_output(monkeypatch, session_ctx):
     import poppy_hermes as module
     import poppy_hermes.api as api
 
@@ -116,10 +113,7 @@ def test_page_tool_enforces_operator_urls_and_bounds_output(monkeypatch):
     monkeypatch.setattr(api.ReadOnlyAPI, 'load', no_openapi)
     host = api.APIHost()
     monkeypatch.setattr(api, 'APIHost', lambda **kw: host)
-    class Context:
-        def __init__(self): self.tools = {}
-        def register_tool(self, **kwargs): self.tools[kwargs['name']] = kwargs
-    ctx = Context()
+    ctx = session_ctx()
     module.register(ctx)
     handler = ctx.tools['poppy_api']['handler']
     def call(**kwargs): return json.loads(handler(kwargs))
@@ -158,7 +152,7 @@ def test_page_tool_enforces_operator_urls_and_bounds_output(monkeypatch):
         host.loop.call_soon_threadsafe(host.loop.stop)
 
 
-def test_prepare_page_common_argument_shapes_are_actionable(monkeypatch):
+def test_prepare_page_common_argument_shapes_are_actionable(monkeypatch, session_ctx):
     import poppy_hermes as module
     import poppy_hermes.api as api
     calls = []
@@ -169,10 +163,7 @@ def test_prepare_page_common_argument_shapes_are_actionable(monkeypatch):
             return {'success': True, 'session': 's'}
     monkeypatch.setattr(api, 'APIHost', lambda **kw: FakeAPI())
     host.close()
-    class Context:
-        def __init__(self): self.tools = {}
-        def register_tool(self, **kwargs): self.tools[kwargs['name']] = kwargs
-    ctx = Context()
+    ctx = session_ctx()
     module.register(ctx)
     handler = ctx.tools['poppy_api']['handler']
     article = 'https://company.example/help/returns'
@@ -330,7 +321,7 @@ def test_api_host_explicitly_proceeds_after_unavailable_coverage(monkeypatch):
     assert host.call('get', session=handle, operation_id='browse')['success']
 
 
-def test_api_inspection_tool_returns_published_scopes_without_identity(monkeypatch):
+def test_api_inspection_tool_returns_published_scopes_without_identity(monkeypatch, session_ctx):
     from types import SimpleNamespace
 
     import poppy_hermes as plugin
@@ -362,10 +353,7 @@ def test_api_inspection_tool_returns_published_scopes_without_identity(monkeypat
     host.lock, host.sessions, host.profile_name = asyncio.Lock(), {}, None
     host.call = lambda action, **kw: asyncio.run(host._call(action, **kw))
     monkeypatch.setattr(module, 'APIHost', lambda **kw: host)
-    class Context:
-        tools = {}
-        def register_tool(self, **kwargs): self.tools[kwargs['name']] = kwargs
-    context = Context()
+    context = session_ctx()
     plugin.register(context)
     raw = context.tools['poppy_api']['handler']({'action': 'inspect', 'domain': 'stacktr.ee',
                                                   'operation_id': 'getSitesByIdOrSlugActivity'})
@@ -531,7 +519,6 @@ def test_page_renewal_holds_without_replaying(monkeypatch, renewed_coverage):
 
     import httpx
     import poppy_hermes.api as api
-    from cryptography.hazmat.primitives.asymmetric import ec
 
     import poppy_agent.session as session_module
     from poppy_agent.conversation import Signer
@@ -600,4 +587,5 @@ def test_read_only_pages_normalizes_domain_keys_and_fails_closed_on_duplicates(m
     ):
         monkeypatch.setenv('POPPY_READ_ONLY_PAGES', raw_policy)
         assert host.call('read_page', session='s', url='https://example.com/help')['error'] == 'page_not_authorized'
+    assert host.call('discard', session=['unhashable']) == {'success': False, 'error': 'unknown_session'}
 

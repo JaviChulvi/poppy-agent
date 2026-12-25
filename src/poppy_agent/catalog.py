@@ -14,7 +14,7 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
-from urllib.parse import unquote, urldefrag, urljoin, urlsplit
+from urllib.parse import urldefrag, urljoin, urlsplit
 
 import httpx
 from jsonschema import Draft202012Validator, ValidationError
@@ -25,6 +25,7 @@ from . import (
     _assert_identity_encoding,
     _assert_safe_url,
     _authorize_cross_host,
+    _decode_path,
     _fetch,
     _is_https_url,
     _parse_json_strict,
@@ -33,17 +34,17 @@ from . import (
     _safe_client,
     _ucp_profile,
 )
-from ._ask_coverage import check_ask_coverage
-from .conversation import ProtocolError, RetryLater, Signer, _json
-from .oauth import _MCP_SESSION_ID
+from ._core import ProtocolError, RetryLater, Signer, _json
+from ._mcp_headers import _MCP_SESSION_ID
 from .session import (
     SignedOutSession,
+    _build_signed_headers,
     _check_rate_limit,
     _extract_auth_challenge,
-    _iter_sse_payloads,
     _OperatorSignatureError,
+    _raise_if_extension_required,
     _raise_rate_limit,
-    _sign_operator_request,
+    _read_sse_jsonrpc,
 )
 
 __all__ = [
@@ -78,6 +79,40 @@ def _entry(profile, name, *, extension=False, version=VERSION):
     return [x for x in entries if isinstance(x, dict) and x.get("version") == version and (("extends" in x) == extension)] if isinstance(entries, list) else []
 
 
+def _require_ucp_capability(profile: Mapping[str, Any], name: str, *, version: str, spec: str, schema: str,
+    business: bool, error_message: str, extension: bool = False, extends: str | None = None,
+    require_exact_list: bool = False) -> dict[str, Any]:
+    ucp = profile.get("ucp", {})
+    caps = ucp.get("capabilities") if isinstance(ucp, Mapping) else None
+    entries = _entry(profile, name, extension=extension, version=version)
+    raw_extends = entries[0].get("extends") if entries else None
+    if (not isinstance(caps, Mapping) or len(entries) != 1 or (require_exact_list and caps.get(name) != entries)
+        or entries[0].get("spec", spec if business else None) not in (spec, spec + "/")
+        or entries[0].get("schema") != schema
+        or (extends is not None and (not isinstance(raw_extends, list) or extends not in raw_extends))):
+        raise ProtocolError(error_message)
+    return entries[0]
+
+
+async def _check_ask_coverage(session: Any) -> str:
+    """Check coverage in this Session and return its ID for request-time binding."""
+    sid = session.sid
+    document = session.company.document
+    if 'excluded_tasks' in document:
+        raise ProtocolError('Unsupported task coverage declaration', code='coverage_required')
+    coverage = await session.task_coverage()
+    if session.sid != sid or session._coverage_sid != sid:
+        raise ProtocolError('Session changed; check task coverage again', code='coverage_required')
+    if coverage is None:
+        if 'tasks' in document:
+            raise ProtocolError('Task coverage is indeterminate', code='coverage_required')
+    elif (not isinstance(coverage, dict)
+          or not isinstance(coverage.get('excluded_tasks', []), list)
+          or coverage.get('excluded_tasks', [])):
+        raise ProtocolError('Task coverage requires review', code='coverage_required')
+    return sid
+
+
 def _has_capability_version(profile, name, version):
     ucp = profile.get("ucp")
     caps = ucp.get("capabilities") if isinstance(ucp, dict) else None
@@ -85,43 +120,22 @@ def _has_capability_version(profile, name, version):
     return isinstance(entries, list) and any(isinstance(item, dict) and item.get("version") == version for item in entries)
 
 
-def _mcp_services(
-    profile: Mapping[str, Any],
-    service_name: str,
-    *,
-    version: str = VERSION,
-    service_schema: str,
-    allow_omitted_schema: bool = False,
-) -> list[dict[str, Any]]:
+def _mcp_services(profile: Mapping[str, Any], service_name: str, *, version: str = VERSION, service_schema: str,
+    allow_omitted_schema: bool = False) -> list[dict[str, Any]]:
     ucp = profile.get("ucp")
     services = ucp.get("services") if isinstance(ucp, Mapping) else None
     entries = services.get(service_name, []) if isinstance(services, Mapping) else []
     if not isinstance(entries, list):
         return []
     default_schema = service_schema if allow_omitted_schema else None
-    return [
-        entry
-        for entry in entries
-        if isinstance(entry, dict)
-        and entry.get("transport") == "mcp"
-        and entry.get("version") == version
-        and entry.get("schema", default_schema) == service_schema
-    ]
+    return [entry for entry in entries if isinstance(entry, dict) and entry.get("transport") == "mcp"
+        and entry.get("version") == version and entry.get("schema", default_schema) == service_schema]
 
 
-def _validate_negotiated_capabilities(
-    result: Any,
-    business: Mapping[str, Any],
-    platform: Mapping[str, Any],
-    *,
-    capability: str,
-    version: str,
-    invalid_message: str,
-    unexpected_message: str | None = None,
-    require_exact_entry: bool = False,
-    require_extension: str | None = None,
-    forbid_extension: str | None = None,
-) -> None:
+def _validate_negotiated_capabilities(result: Any, business: Mapping[str, Any], platform: Mapping[str, Any], *,
+    capability: str, version: str, invalid_message: str, unexpected_message: str | None = None,
+    require_exact_entry: bool = False, require_extension: str | None = None,
+    forbid_extension: str | None = None) -> None:
     active = result.get("ucp") if isinstance(result, Mapping) else None
     active_caps = active.get("capabilities") if isinstance(active, Mapping) else None
     if not isinstance(active, Mapping) or active.get("version") != version or not isinstance(active_caps, Mapping):
@@ -157,7 +171,7 @@ async def _select_ucp_version(client, profile, company_host, *, fetch=_fetch, ve
     if not isinstance(supported, dict) or not isinstance(supported.get(version), str):
         raise ProtocolError("Unsupported UCP version")
     target_url = supported[version]
-    if not _is_https_url(target_url) or any(ord(c) < 0x21 or ord(c) >= 0x7f for c in target_url):
+    if not _is_https_url(target_url) or not target_url.isascii():
         raise ProtocolError("Invalid UCP version profile URL")
     parsed = urlsplit(target_url)
     if (not parsed.hostname or parsed.hostname.lower() != company_host or "%" in parsed.path
@@ -191,11 +205,9 @@ async def _schema_registry(client, roots):
         if url in seen:
             continue
         parsed = urlsplit(url)
-        valid_root = any(
-            (parsed.netloc == "ucp.dev" and parsed.path.startswith(f"/{ver}/schemas/"))
+        valid_root = any((parsed.netloc == "ucp.dev" and parsed.path.startswith(f"/{ver}/schemas/"))
             or (parsed.netloc == "shopify.dev" and parsed.path.startswith(f"/ucp/schemas/{ver}/"))
-            for ver in allowed_versions
-        )
+            for ver in allowed_versions)
         if parsed.scheme != "https" or parsed.query or len(seen) >= 100 or not valid_root:
             raise ProtocolError("Unsupported catalog schema reference")
         document, _ = await _fetch(client, url, None)
@@ -284,16 +296,6 @@ def _norm_path(path):
     return posixpath.normpath("/" + path.lstrip("/")).rstrip("/") or "/"
 
 
-def _decode_path(path):
-    decoded = path
-    for _ in range(4):
-        step = unquote(decoded)
-        if step == decoded:
-            break
-        decoded = step
-    return decoded
-
-
 def _is_listed_mcp_endpoint(url, company):
     target = urlsplit(str(httpx.URL(url)))
     target_paths = {_norm_path(target.path), _norm_path(_decode_path(target.path))}
@@ -318,21 +320,48 @@ def _is_listed_mcp_endpoint(url, company):
     return False
 
 
-async def _validate_endpoint(endpoint, company, company_host, authorize_destination):
+async def _validate_endpoint(endpoint, company_host, authorize_destination):
     target = urlsplit(endpoint)
     if (target.scheme != "https" or not target.hostname or target.username is not None or target.password is not None
             or target.port not in (None, 443) or target.query or target.fragment
             or "%" in target.path or any(segment in (".", "..") for segment in target.path.split("/"))):
         raise ProtocolError("Invalid catalog endpoint")
     url = str(httpx.URL(endpoint))
-    await _authorize_cross_host(
-        url,
-        company_host,
-        authorize_destination,
-        ProtocolError("Catalog endpoint is not on the company domain"),
-        target_host=target.hostname,
-    )
+    await _authorize_cross_host(url, company_host, authorize_destination,
+        ProtocolError("Catalog endpoint is not on the company domain"), target_host=target.hostname)
     return url
+
+
+async def _prepare_ucp_profiles(client: Any, business_profile: dict[str, Any], platform_profile_url: str,
+    company_host: str, *,
+    fetch: Callable[..., Awaitable[tuple[Any, str]]] = _fetch) -> tuple[dict[str, Any], dict[str, Any], str]:
+    platform, _ = await fetch(client, platform_profile_url, None)
+    platform_ucp = platform.get("ucp")
+    target_version = platform_ucp.get("version") if isinstance(platform_ucp, dict) else None
+    if not isinstance(target_version, str) or not _UCP_VERSION_RE.fullmatch(target_version):
+        raise ProtocolError("Unsupported UCP version")
+    selected = await _select_ucp_version(client, business_profile, company_host, fetch=fetch, version=target_version)
+    business_ucp = selected.get("ucp")
+    if not isinstance(business_ucp, dict) or business_ucp.get("version") != target_version:
+        raise ProtocolError("Unsupported UCP version")
+    return selected, platform, target_version
+
+
+async def _load_and_validate_ucp_profiles(client: Any, roots: list[str], business_ucp: dict[str, Any],
+    platform_ucp: dict[str, Any], target_version: str, *,
+    cached_schema_registry: Callable[..., Awaitable[tuple[Registry, Any]]] = _cached_schema_registry,
+    timeout_message: str = "Catalog schemas timed out", invalid_message: str = "Invalid UCP profile") -> Registry:
+    try:
+        registry, _ = await asyncio.wait_for(cached_schema_registry(client, roots), timeout=30)
+    except asyncio.TimeoutError as exc:
+        raise ProtocolError(timeout_message) from exc
+    try:
+        for value, kind in ((business_ucp, "business_schema"), (platform_ucp, "platform_schema")):
+            Draft202012Validator({"$ref": f"https://ucp.dev/{target_version}/schemas/ucp.json#/$defs/{kind}"},
+                registry=registry).validate(value)
+    except ValidationError as exc:
+        raise ProtocolError(invalid_message) from exc
+    return registry
 
 
 async def search_catalog(
@@ -355,75 +384,49 @@ async def search_catalog(
     if not isinstance(query, str) or not query.strip() or len(query) > 200:
         raise ValueError("A nonempty query of at most 200 characters is required")
     _validate_platform_url(platform_profile_url)
-    async with SignedOutSession(
-        domain,
-        client_id=client_id,
-        pairwise_user_id=pairwise_user_id,
-        signer=signer,
-        authorize_destination=authorize_destination,
-        allow_legacy_openapi=True,
-        extensions='"ucp";v="1"',
-        operator_signer=operator_signer,
-    ) as session:
+    async with SignedOutSession(domain, client_id=client_id, pairwise_user_id=pairwise_user_id, signer=signer,
+        authorize_destination=authorize_destination, allow_legacy_openapi=True, extensions='"ucp";v="1"',
+        operator_signer=operator_signer) as session:
         company = session.company
         poppy_version = "0.4" if session.selected_version == "0.4" else "1.0"
-        profile = await _ucp_profile(company, None, None)
+        raw_profile = await _ucp_profile(company, None, None)
         async with _safe_client() as client:
-            platform, _ = await _fetch(client, platform_profile_url, None)
-            platform_ucp = platform.get("ucp", {})
-            target_version = platform_ucp.get("version") if isinstance(platform_ucp, dict) else None
-            if not isinstance(target_version, str) or not _UCP_VERSION_RE.fullmatch(target_version):
-                raise ProtocolError("Unsupported UCP version")
-            profile = await _select_ucp_version(client, profile, session.company_host, version=target_version)
-            business_ucp = profile.get("ucp", {})
-            if not isinstance(business_ucp, dict) or business_ucp.get("version") != target_version:
-                raise ProtocolError("Unsupported UCP version")
+            profile, platform, target_version = await _prepare_ucp_profiles(
+                client, raw_profile, platform_profile_url, session.company_host, fetch=_fetch,)
+            business_ucp = profile["ucp"]
+            platform_ucp = platform["ucp"]
             schema_url = f"https://ucp.dev/{target_version}/schemas/shopping/catalog_search.json"
             spec_url = f"https://ucp.dev/{target_version}/specification/shopping/catalog"
             ext_schema_url = f"https://shopify.dev/ucp/schemas/{target_version}/shopify_catalog.json"
             service_schema_url = f"https://ucp.dev/{target_version}/services/shopping/mcp.openrpc.json"
-            platform_caps = platform_ucp.get("capabilities")
-            platform_entries = _entry(platform, CAPABILITY, version=target_version)
-            if (not isinstance(platform_caps, dict) or CAPABILITY not in platform_caps
-                    or len(platform_entries) != 1 or platform_caps[CAPABILITY] != platform_entries
-                    or platform_entries[0].get("spec") not in (spec_url, spec_url + "/")
-                    or platform_entries[0].get("schema") != schema_url):
-                raise ProtocolError("Platform profile must advertise catalog search")
+            _require_ucp_capability(platform, CAPABILITY, version=target_version, spec=spec_url, schema=schema_url,
+                business=False, error_message="Platform profile must advertise catalog search",
+                require_exact_list=True)
             if not _mcp_services(platform, "dev.ucp.shopping", version=target_version, service_schema=service_schema_url):
                 raise ProtocolError("Platform profile does not advertise the shopping MCP service")
-            entries = _entry(profile, CAPABILITY, version=target_version)
-            if len(entries) != 1 or entries[0].get("spec", spec_url) not in (spec_url, spec_url + "/") or entries[0].get("schema") != schema_url:
-                raise ProtocolError("Catalog search capability is not supported")
+            _require_ucp_capability(profile, CAPABILITY, version=target_version, spec=spec_url, schema=schema_url,
+                business=True, error_message="Catalog search capability is not supported")
+            platform_caps = platform_ucp["capabilities"]
             use_shopify_ext = False
             if EXTENSION in platform_caps:
-                platform_ext = _entry(platform, EXTENSION, extension=True, version=target_version)
-                if (len(platform_ext) != 1 or len(platform_caps[EXTENSION]) != 1
-                        or platform_ext[0].get("spec") not in (EXTENSION_SPEC, EXTENSION_SPEC + "/")
-                        or platform_ext[0].get("schema") != ext_schema_url
-                        or CAPABILITY not in platform_ext[0].get("extends", [])):
-                    raise ProtocolError("Invalid Shopify catalog extension")
-                business_ext = _entry(profile, EXTENSION, extension=True, version=target_version)
-                if business_ext:
-                    if (len(business_ext) != 1
-                            or business_ext[0].get("spec", EXTENSION_SPEC) not in (EXTENSION_SPEC, EXTENSION_SPEC + "/")
-                            or business_ext[0].get("schema") != ext_schema_url
-                            or CAPABILITY not in business_ext[0].get("extends", [])):
-                        raise ProtocolError("Shopify catalog extension is not supported")
+                _require_ucp_capability(
+                    platform, EXTENSION, version=target_version, spec=EXTENSION_SPEC, schema=ext_schema_url,
+                    business=False, extension=True, extends=CAPABILITY,
+                    error_message="Invalid Shopify catalog extension", require_exact_list=True)
+                if _entry(profile, EXTENSION, extension=True, version=target_version):
+                    _require_ucp_capability(
+                        profile, EXTENSION, version=target_version, spec=EXTENSION_SPEC, schema=ext_schema_url,
+                        business=True, extension=True, extends=CAPABILITY,
+                        error_message="Shopify catalog extension is not supported")
                     use_shopify_ext = True
             services = _mcp_services(profile, "dev.ucp.shopping", version=target_version, service_schema=service_schema_url, allow_omitted_schema=True)
             if len(services) != 1 or not isinstance(services[0].get("endpoint"), str):
                 raise ProtocolError("Catalog MCP service is not supported")
-            url = await _validate_endpoint(services[0]["endpoint"], company, session.company_host, authorize_destination)
+            url = await _validate_endpoint(services[0]["endpoint"], session.company_host, authorize_destination)
             roots = [schema_url, ext_schema_url] if use_shopify_ext else [schema_url]
-            try:
-                registry, _ = await asyncio.wait_for(_cached_schema_registry(client, roots), timeout=30)
-            except asyncio.TimeoutError as exc:
-                raise ProtocolError("Catalog schemas timed out") from exc
-            try:
-                for value, kind in ((business_ucp, "business_schema"), (platform_ucp, "platform_schema")):
-                    Draft202012Validator({"$ref": f"https://ucp.dev/{target_version}/schemas/ucp.json#/$defs/{kind}"}, registry=registry).validate(value)
-            except ValidationError as exc:
-                raise ProtocolError("Invalid UCP profile") from exc
+            registry = await _load_and_validate_ucp_profiles(
+                client, roots, business_ucp, platform_ucp, target_version,
+                cached_schema_registry=_cached_schema_registry)
             request_ref = (ext_schema_url + "#/$defs/dev.ucp.shopping.catalog.search/$defs/search_request"
                            if use_shopify_ext else schema_url + "#/$defs/search_request")
             response_ref = (ext_schema_url + "#/$defs/dev.ucp.shopping.catalog.search/$defs/search_response"
@@ -431,11 +434,7 @@ async def search_catalog(
             body = {"query": query}
             Draft202012Validator({"$ref": request_ref}, registry=registry).validate(body)
             await _assert_safe_url(url)
-            if not company.identifier:
-                raise ProtocolError("Missing company identifier")
-            coverage_sid = await check_ask_coverage(session)
-            if coverage_sid != session.sid:
-                raise ProtocolError("Task coverage changed", code="coverage_required")
+            coverage_sid = await _check_ask_coverage(session)
             async with session._lock:
                 if coverage_sid != session.sid or session._coverage_sid != session.sid:
                     raise ProtocolError("Task coverage changed", code="coverage_required")
@@ -446,47 +445,64 @@ async def search_catalog(
                     arguments={"meta": {"ucp-agent": {"profile": platform_profile_url}}, "catalog": body},
                     validate=lambda value: Draft202012Validator({"$ref": response_ref}, registry=registry).validate(value),
                     retry_session="tasks" not in company.document,
-                    require_modern_mcp=_is_listed_mcp_endpoint(url, company),
-                    operator_signer=operator_signer,
-                )
-            _validate_negotiated_capabilities(
-                result,
-                profile,
-                platform,
-                capability=CAPABILITY,
-                version=target_version,
-                invalid_message="Catalog capability was not negotiated",
-                require_exact_entry=True,
-                require_extension=EXTENSION if use_shopify_ext else None,
-                forbid_extension=None if use_shopify_ext else EXTENSION,
-            )
+                    require_modern_mcp=_is_listed_mcp_endpoint(url, company), operator_signer=operator_signer,
+                    session=session)
+            _validate_negotiated_capabilities(result, profile, platform, capability=CAPABILITY,
+                version=target_version, invalid_message="Catalog capability was not negotiated",
+                require_exact_entry=True, require_extension=EXTENSION if use_shopify_ext else None,
+                forbid_extension=None if use_shopify_ext else EXTENSION)
             return result
+
+
+class _UCPSessionView:
+    def __init__(self, *, session: Any, delegation: Any, client_id: str, sid: str, user_id: str, operator_signer: Any) -> None:
+        self._session = session
+        self.delegation = delegation
+        self.signer = getattr(session, "signer", None)
+        self.client_id = client_id
+        self.sid = sid
+        self.user_id = user_id
+        self.extensions = '"ucp";v="1"'
+        self.operator_signer = operator_signer
+
+    def build_headers(self, *, method: str, url: str, issuer: str | None, poppy_version: str,
+                      body_bytes: bytes = b"", has_body: bool = False, extra_headers: Mapping[str, str] | None = None,
+                      sid: str | None = None) -> dict[str, str]:
+        headers = _build_signed_headers(self, method=method, url=url, issuer=issuer, poppy_version=poppy_version,
+            body_bytes=body_bytes, has_body=has_body, extra_headers=extra_headers,
+            refresh_delegation=self.signer is not None, sid=sid)
+        if self._session is not None:
+            self._session.delegation = self.delegation
+        return headers
 
 
 async def _mcp_call(client, *, url, poppy_version, delegation, client_id, company, sid, user_id,
                     platform_profile_url, tool, arguments, validate, retry_session=True,
-                    require_modern_mcp=False, operator_signer=None, operation="Catalog"):
+                    require_modern_mcp=False, operator_signer=None, operation="Catalog", session=None):
     mcp_session = None
     protocol_version = None
-
     origin = f"{urlsplit(url).scheme}://{urlsplit(url).netloc}"
+    view = _UCPSessionView(session=session, delegation=delegation, client_id=client_id,
+        sid=sid, user_id=user_id, operator_signer=operator_signer)
+
+    def parse(data):
+        return _parse_json_strict(data, reject_duplicates=True)
 
     async def call_once(message):
         nonlocal mcp_session
         _check_rate_limit(origin, rate_limited=_rate_limited)
         body_bytes = _json(message)
         digest = base64.b64encode(hashlib.sha256(body_bytes).digest()).decode("ascii")
-        headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
-                   "Content-Digest": f"sha-256=:{digest}:", "Request-Id": str(uuid.uuid4()),
-                   "UCP-Agent": f'profile="{platform_profile_url}"', "Poppy-Version": poppy_version,
-                   "Poppy-Extensions": '"ucp";v="1"',
-                   "Poppy-Session": delegation.session(client_id, company.identifier, sid, user_id, "POST", url),
-                   "Accept-Encoding": "identity"}
+        extra_headers: dict[str, str] = {"Accept": "application/json, text/event-stream",
+            "Content-Digest": f"sha-256=:{digest}:", "Request-Id": str(uuid.uuid4()),
+            "UCP-Agent": f'profile="{platform_profile_url}"'}
         if mcp_session and message.get("method") != "initialize":
-            headers["Mcp-Session-Id"] = mcp_session
-        if message.get("method") != "initialize":
-            headers["MCP-Protocol-Version"] = protocol_version
-        _sign_operator_request(operator_signer, "POST", url, headers, body_bytes)
+            extra_headers["Mcp-Session-Id"] = mcp_session
+        if message.get("method") != "initialize" and protocol_version is not None:
+            extra_headers["MCP-Protocol-Version"] = protocol_version
+        headers = view.build_headers(
+            method="POST", url=url, issuer=company.identifier, poppy_version=poppy_version,
+            body_bytes=body_bytes, has_body=True, extra_headers=extra_headers)
         async with client.stream("POST", url, content=body_bytes, headers=headers, follow_redirects=False, timeout=20) as response:
             if message.get("method") == "initialize" and response.status_code == 200:
                 session_id = response.headers.get("mcp-session-id")
@@ -504,10 +520,7 @@ async def _mcp_call(client, *, url, poppy_version, delegation, client_id, compan
                         err_doc = parse(err_bytes) if err_bytes else None
                     except (ValueError, UnicodeDecodeError, ProtocolError, asyncio.TimeoutError):
                         err_doc = None
-                    if isinstance(err_doc, dict) and err_doc.get("error") == "extension_required":
-                        ext = err_doc.get("extension")
-                        raise ProtocolError(f"{operation} request requires an extension", status_code=403, code="extension_required",
-                                            extension=ext if isinstance(ext, str) and 1 <= len(ext) <= 128 else None)
+                    _raise_if_extension_required(response.status_code, err_doc, message=f"{operation} request requires an extension")
                 if auth_error or required_scope or resource_metadata:
                     raise ProtocolError(f"{operation} request rejected", status_code=response.status_code,
                                         code=auth_error or ("insufficient_scope" if response.status_code == 401 else "protocol_error"),
@@ -516,21 +529,19 @@ async def _mcp_call(client, *, url, poppy_version, delegation, client_id, compan
             if response.status_code not in (200, 202, 400):
                 raise ProtocolError(f"{operation} request rejected", status_code=response.status_code)
             _assert_identity_encoding(response, ProtocolError(f"Compressed {operation.lower()} response is not supported"), strip=False)
+
             async def read_body():
                 event_stream = response.headers.get("content-type", "").split(";")[0].strip().lower() == "text/event-stream"
                 request_id = message.get("id")
                 if event_stream and request_id is not None:
-                    async for payload in _iter_sse_payloads(response, too_large_message=f"{operation} response too large"):
-                        parsed = parse(payload)
-                        if isinstance(parsed, dict) and parsed.get("id") == request_id:
-                            return payload
-                    raise ProtocolError("MCP response stream ended without a result")
+                    payload, _ = await _read_sse_jsonrpc(response, request_id,
+                        too_large_message=f"{operation} response too large",
+                        empty_message="MCP response stream ended without a result",
+                        parse=parse, require_result_or_error=False)
+                    return payload
                 return bytes(await _read_bounded_bytes(response, 1024 * 1024, ProtocolError(f"{operation} response too large")))
             data = await asyncio.wait_for(read_body(), timeout=20)
             return response.status_code, response.headers, data
-
-    def parse(data):
-        return _parse_json_strict(data, reject_duplicates=True)
 
     def _error_code(payload, *, request_id=None, require_rpc=False):
         try:
@@ -555,12 +566,13 @@ async def _mcp_call(client, *, url, poppy_version, delegation, client_id, compan
     async def terminate_session(session_id, session_sid, *, best_effort=False):
         _check_rate_limit(origin, rate_limited=_rate_limited)
         await _assert_safe_url(url)
-        headers = {"Mcp-Session-Id": session_id, "MCP-Protocol-Version": protocol_version or _MCP_PROTOCOL_VERSION,
-                   "UCP-Agent": f'profile="{platform_profile_url}"',
-                   "Poppy-Version": poppy_version, "Poppy-Extensions": '"ucp";v="1"',
-                   "Poppy-Session": delegation.session(client_id, company.identifier, session_sid, user_id, "DELETE", url),
-                   "Accept-Encoding": "identity"}
-        _sign_operator_request(operator_signer, "DELETE", url, headers)
+        headers = view.build_headers(
+            method="DELETE", url=url, issuer=company.identifier, poppy_version=poppy_version,
+            sid=session_sid,
+            extra_headers={"Mcp-Session-Id": session_id,
+                "MCP-Protocol-Version": protocol_version or _MCP_PROTOCOL_VERSION,
+                "UCP-Agent": f'profile="{platform_profile_url}"'},
+        )
         try:
             async with client.stream("DELETE", url, headers=headers, follow_redirects=False, timeout=20) as response:
                 if response.status_code == 429:
@@ -596,7 +608,7 @@ async def _mcp_call(client, *, url, poppy_version, delegation, client_id, compan
                         stale_session = mcp_session
                         mcp_session = None
                         await terminate_session(stale_session, sid, best_effort=True)
-                    sid = secrets.token_urlsafe(24)
+                    sid = view.sid = secrets.token_urlsafe(24)
                     continue
                 raise ProtocolError(f"{operation} request rejected", status_code=status, code=code or "protocol_error")
             return status, headers, data, sent_id

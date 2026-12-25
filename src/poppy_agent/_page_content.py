@@ -9,6 +9,8 @@ from typing import Any
 MAX_PAGE_BYTES = 262144
 MAX_PAGE_TEXT = 16000
 MAX_PAGE_TITLE = 300
+_HIDDEN_STYLE_RE = re.compile(
+    r'(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\s*(?:!important\s*)?(?:;|$)', re.I)
 
 
 def _clean(value):
@@ -21,44 +23,25 @@ class _VisibleText(HTMLParser):
     _block = frozenset({'address', 'article', 'aside', 'blockquote', 'br', 'div', 'dl', 'dt', 'dd', 'footer', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'header', 'hr', 'li', 'main', 'nav', 'p', 'pre', 'section', 'table', 'td', 'th', 'tr'})
     _void = frozenset({'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr'})
     _optional_end = frozenset({'p', 'li', 'dt', 'dd', 'option', 'optgroup', 'tr', 'td', 'th', 'thead', 'tbody', 'tfoot', 'colgroup', 'rt', 'rp', 'rb', 'rtc'})
-    _p_close = frozenset({
-        'address', 'article', 'aside', 'blockquote', 'dd', 'details', 'dialog', 'div', 'dl',
+    _p_close = frozenset({'address', 'article', 'aside', 'blockquote', 'dd', 'details', 'dialog', 'div', 'dl',
         'dt', 'fieldset', 'figcaption', 'figure', 'footer', 'form', 'h1', 'h2', 'h3', 'h4',
         'h5', 'h6', 'header', 'hgroup', 'hr', 'li', 'main', 'menu', 'nav', 'ol', 'p', 'pre',
-        'search', 'section', 'table', 'tbody', 'td', 'tfoot', 'th', 'thead', 'tr', 'ul',
-    })
-    _implied_start_close = {
-        'p': _p_close,
-        'li': frozenset({'li'}),
-        'dt': frozenset({'dt', 'dd'}),
-        'dd': frozenset({'dt', 'dd'}),
-        'option': frozenset({'option', 'optgroup'}),
-        'optgroup': frozenset({'optgroup'}),
-        'td': frozenset({'td', 'th', 'tr', 'thead', 'tbody', 'tfoot'}),
+        'search', 'section', 'table', 'tbody', 'td', 'tfoot', 'th', 'thead', 'tr', 'ul'})
+    _implied_start_close = {'p': _p_close, 'li': frozenset({'li'}), 'dt': frozenset({'dt', 'dd'}),
+        'dd': frozenset({'dt', 'dd'}), 'option': frozenset({'option', 'optgroup'}),
+        'optgroup': frozenset({'optgroup'}), 'td': frozenset({'td', 'th', 'tr', 'thead', 'tbody', 'tfoot'}),
         'th': frozenset({'td', 'th', 'tr', 'thead', 'tbody', 'tfoot'}),
-        'tr': frozenset({'tr', 'thead', 'tbody', 'tfoot'}),
-        'thead': frozenset({'thead', 'tbody', 'tfoot'}),
-        'tbody': frozenset({'thead', 'tbody', 'tfoot'}),
-        'tfoot': frozenset({'thead', 'tbody', 'tfoot'}),
-        'rb': frozenset({'rb', 'rtc'}),
-        'rtc': frozenset({'rb', 'rtc'}),
-        'rt': frozenset({'rb', 'rt', 'rp', 'rtc'}),
-        'rp': frozenset({'rb', 'rt', 'rp', 'rtc'}),
-    }
-    _parent_closes = {
-        'ul': frozenset({'li'}),
-        'ol': frozenset({'li'}),
-        'menu': frozenset({'li'}),
-        'dl': frozenset({'dt', 'dd'}),
-        'optgroup': frozenset({'option'}),
-        'select': frozenset({'option', 'optgroup'}),
-        'tr': frozenset({'td', 'th'}),
-        'thead': frozenset({'td', 'th', 'tr'}),
-        'tbody': frozenset({'td', 'th', 'tr'}),
+        'tr': frozenset({'tr', 'thead', 'tbody', 'tfoot'}), 'thead': frozenset({'thead', 'tbody', 'tfoot'}),
+        'tbody': frozenset({'thead', 'tbody', 'tfoot'}), 'tfoot': frozenset({'thead', 'tbody', 'tfoot'}),
+        'rb': frozenset({'rb', 'rtc'}), 'rtc': frozenset({'rb', 'rtc'}),
+        'rt': frozenset({'rb', 'rt', 'rp', 'rtc'}), 'rp': frozenset({'rb', 'rt', 'rp', 'rtc'})}
+    _parent_closes = {'ul': frozenset({'li'}), 'ol': frozenset({'li'}), 'menu': frozenset({'li'}),
+        'dl': frozenset({'dt', 'dd'}), 'optgroup': frozenset({'option'}),
+        'select': frozenset({'option', 'optgroup'}), 'tr': frozenset({'td', 'th'}),
+        'thead': frozenset({'td', 'th', 'tr'}), 'tbody': frozenset({'td', 'th', 'tr'}),
         'tfoot': frozenset({'td', 'th', 'tr'}),
         'table': frozenset({'td', 'th', 'tr', 'thead', 'tbody', 'tfoot', 'colgroup'}),
-        'ruby': frozenset({'rb', 'rt', 'rp', 'rtc'}),
-    }
+        'ruby': frozenset({'rb', 'rt', 'rp', 'rtc'})}
     _p_parent_end = (_p_close - {'hr', 'p'}) | frozenset({'body', 'html', 'li', 'dd', 'dt', 'td', 'th'})
 
     def __init__(self):
@@ -103,11 +86,8 @@ class _VisibleText(HTMLParser):
         if tag == 'title' and (not self.hidden or self.hidden == ['head']):
             self.in_title = True
             return
-        hidden_attr = any(
-            k == 'hidden' or (k == 'aria-hidden' and (v or '').strip().lower() == 'true')
-            or (k == 'style' and re.search(r'(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\s*(?:!important\s*)?(?:;|$)', (v or ''), re.I))
-            for k, v in attrs
-        )
+        hidden_attr = any(k == 'hidden' or (k == 'aria-hidden' and (v or '').strip().lower() == 'true')
+            or (k == 'style' and _HIDDEN_STYLE_RE.search(v or '')) for k, v in attrs)
         if self.hidden or tag in self._ignored or hidden_attr:
             if tag not in self._void:
                 self._push_hidden(tag)
