@@ -3,17 +3,17 @@ import copy
 import fcntl
 import hashlib
 import json
-import os
 import secrets
 import sys
 import time
 from urllib.parse import urlencode, urlsplit, parse_qsl
 
 from poppy_agent.conversation import ProtocolError, RetryLater, SignedOutConversation
-from poppy_agent.oauth import DeviceSignIn, _scopes
+from poppy_agent.oauth import DeviceSignIn, parse_scopes
 from .auth import _identity, _read, _unpack, _refresh_and_save
 from .continuation import DirectConsoleError, claim
 from .direct import _words, _show, _delivered
+from .host import _get_config
 
 
 def _build_direct_request(child, operation, parent, parent_id, state, retry_open, text):
@@ -91,7 +91,7 @@ def _record_direct_page(page, child, operation, state, data, receipt):
 
 async def run_account_direct(domain, operation, receipt, root, path, lock_fd):
     """Perform one reviewed operation under the parent continuation's OAuth lock."""
-    if os.environ.get('POPPY_TRUSTED_OPERATOR_TERMINAL') != '1' or not sys.stdin.isatty() or not sys.stdout.isatty():
+    if _get_config('POPPY_TRUSTED_OPERATOR_TERMINAL') != '1' or not sys.stdin.isatty() or not sys.stdout.isatty():
         raise DirectConsoleError('A trusted private operator terminal is required.')
     if operation not in ('open', 'read', 'send', 'close'):
         raise ValueError('Invalid direct operation')
@@ -119,7 +119,7 @@ async def run_account_direct(domain, operation, receipt, root, path, lock_fd):
         raise DirectConsoleError('The child requested authorization; new scope consent is not supported. Read or close using the bound grant.')
     elif operation != 'read' and (state.get('status') != 'open' or state.get('intent') or not state.get('ready')):
         raise DirectConsoleError('A strict read is required before another direct operation.')
-    required = _scopes(data['authorization']['scope'].split())
+    required = parse_scopes(data['authorization']['scope'].split())
     client, signer, pairwise, authorize = _identity(domain)
     _, _, _, auth_authorize = _identity(domain, destinations_env='POPPY_AUTH_DESTINATIONS')
     stored = _read(path)

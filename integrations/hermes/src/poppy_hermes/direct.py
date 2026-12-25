@@ -1,13 +1,13 @@
 """Private, operator-authored Poppy direct conversations."""
 import copy
 import json
-import os
 import secrets
 import sys
 
 from poppy_agent.conversation import ProtocolError, SignedOutConversation
 from .auth import _identity
 from .continuation import DirectConsoleError
+from .host import _get_config
 
 
 def _show(label, value):
@@ -91,7 +91,7 @@ async def _read(conversation, receipt):
 
 async def run_direct(domain, reference):
     from .continuation import claim_direct, direct_terminal_lock
-    if os.environ.get('POPPY_TRUSTED_OPERATOR_TERMINAL') != '1' or not sys.stdin.isatty() or not sys.stdout.isatty():
+    if _get_config('POPPY_TRUSTED_OPERATOR_TERMINAL') != '1' or not sys.stdin.isatty() or not sys.stdout.isatty():
         raise DirectConsoleError('A trusted private operator terminal is required. Check POPPY_TRUSTED_OPERATOR_TERMINAL in this profile.')
     if not reference:
         raise DirectConsoleError('Use the command containing --reference from the original Hermes conversation.')

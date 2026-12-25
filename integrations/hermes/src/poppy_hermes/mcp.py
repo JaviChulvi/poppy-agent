@@ -1,13 +1,15 @@
 """Hermes adapter for signed-out MCP discovery and explicitly bound reads."""
+import asyncio
 import json
-import os
 import secrets
+import threading
+from typing import Any
 
 from poppy_agent.conversation import ProtocolError, RetryLater
 from poppy_agent.mcp import MCPClient
 from poppy_agent.session import SignedOutSession
-from .api import APIHost, _domain_policy_lookup, _no_duplicate_keys
-from .host import _identity, identity_configured, identity_error
+from .host import (_LoopHost, _current_scope_key, _domain_policy_lookup, _get_config, _identity,
+                   _no_duplicate_keys, _remote_policy_key, _scope_matches, identity_configured, identity_error)
 
 
 class _ToolNotBound(Exception):
@@ -16,7 +18,7 @@ class _ToolNotBound(Exception):
 
 def _bound_tools(domain, endpoint):
     try:
-        bindings = json.loads(os.environ.get('POPPY_MCP_READ_ONLY', '{}'), object_pairs_hook=_no_duplicate_keys)
+        bindings = json.loads(_get_config('POPPY_MCP_READ_ONLY', '{}') or '{}', object_pairs_hook=_no_duplicate_keys)
         by_domain = _domain_policy_lookup(bindings, domain)
         allowed = by_domain.get(endpoint, []) if isinstance(by_domain, dict) else []
         return [item for item in allowed if isinstance(item, str)] if isinstance(allowed, list) else []
@@ -24,15 +26,23 @@ def _bound_tools(domain, endpoint):
         return []
 
 
-class MCPHost(APIHost):
+class MCPHost(_LoopHost):
+    def __init__(self, *, profile_name: str | None = None):
+        super().__init__(profile_name=profile_name)
+        self.sessions: dict[str, Any] = {}
+        self.lock = asyncio.Lock()
+
+    def call(self, action, **params):
+        return self._run(self._call(action, **params))
+
     async def _close_session_entry(self, entry):
-        _, client = entry
+        current, client = entry[0], entry[1]
         if hasattr(client, 'release_local'):
             try:
                 await client.release_local()
             except Exception:
                 pass
-        await super()._close_session_entry(entry)
+        await super()._close_session_entry(current)
 
     async def _call(self, action, *, domain=None, session=None, api_index=0, cursor=None, name=None, arguments=None, task=None):
         async with self.lock:
@@ -74,22 +84,32 @@ class MCPHost(APIHost):
                             del payload['skill_guidance']
                     if len(json.dumps(payload, ensure_ascii=True)) > 30000:
                         raise ValueError('Task coverage too large')
-                    self.sessions[handle] = (current, client)
+                    current_scope = _current_scope_key(profile_name=self.profile_name)
+                    if current_scope is None:
+                        return identity_error()
+                    self.sessions[handle] = (current, client, current_scope, _remote_policy_key('POPPY_API_DESTINATIONS'))
                     unregistered = None
                     return payload
                 if session not in self.sessions:
                     return {'success': False, 'error': 'unknown_session'}
-                current, client = self.sessions[session]
-                if action == 'discard':
-                    await client.close()
-                    await current.__aexit__(None, None, None)
-                    del self.sessions[session]
-                    return {'success': True}
+                current, client, scope_owner, remote_policy = self.sessions[session]
+                if not _scope_matches(scope_owner, _current_scope_key(profile_name=self.profile_name)):
+                    return {'success': False, 'error': 'unknown_session'}
                 if action == 'release_local':
                     await client.release_local()
                     await current.__aexit__(None, None, None)
                     del self.sessions[session]
                     return {'success': True, 'remote_termination': 'unconfirmed'}
+                if not identity_configured():
+                    return identity_error()
+                if remote_policy != _remote_policy_key('POPPY_API_DESTINATIONS'):
+                    return {'success': False, 'error': 'session_policy_changed',
+                            'message': 'MCP configuration changed; release_local this session and prepare a new one.'}
+                if action == 'discard':
+                    await client.close()
+                    await current.__aexit__(None, None, None)
+                    del self.sessions[session]
+                    return {'success': True}
                 if action == 'proceed_without_coverage':
                     current.continue_without_task_coverage()
                     return {'success': True, 'coverage_state': 'unavailable'}
@@ -130,13 +150,21 @@ class MCPHost(APIHost):
 
 
 _host = None
+_guard = threading.Lock()
+
+
+def close_host(*, timeout=5.0):
+    global _host
+    with _guard:
+        host, _host = _host, None
+    if host is not None:
+        host.close(timeout=timeout)
 
 
 def call_mcp(action, **params):
     global _host
-    if _host is None:
-        from .api import _guard
-        with _guard:
-            if _host is None:
-                _host = MCPHost()
-    return _host.call(action, **params)
+    with _guard:
+        if _host is None:
+            _host = MCPHost()
+        host = _host
+    return host.call(action, **params)

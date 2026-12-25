@@ -504,7 +504,7 @@ class SignedOutConversation:
 
     def acknowledge_events(self) -> None:
         """Record that the host delivered the latest event page to its intended recipient."""
-        if not self._active or self._lock.locked() or getattr(self, 'output_pending', False):
+        if not self._active or self._lock.locked():
             raise ValueError("Conversation request is in progress")
         if self._pending_events is not None and self._pending_events[0] != self.cursor:
             raise ValueError("Event page cursor was changed before delivery")
@@ -523,7 +523,7 @@ class SignedOutConversation:
     def _export_checkpoint(self, *, allow_accepted_close):
         if (self._lock.locked() or not self._active or not getattr(self, 'sid', None) or not isinstance(self.conversation_id, str)
                 or not _ID.fullmatch(self.conversation_id) or not self._checkpoint_complete
-                or self._pending_events is not None or getattr(self, 'output_pending', False)
+                or self._pending_events is not None
                 or self._checkpoint_delivery_gap or self._checkpoint_delivered_cursor != self.cursor
                 or self.uncertain_message_id or self.uncertain_handoff or self.uncertain_close_id
                 or (self._close_accepted and not allow_accepted_close)):

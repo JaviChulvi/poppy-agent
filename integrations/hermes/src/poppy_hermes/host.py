@@ -1,7 +1,10 @@
 """Single-user Hermes host for signed-out Poppy conversations."""
 import asyncio
+from contextvars import ContextVar
 import copy
+from dataclasses import dataclass
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -9,9 +12,11 @@ import secrets
 import shlex
 import sqlite3
 import stat
+import sys
 import threading
 import time
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat, load_pem_private_key
@@ -21,18 +26,192 @@ from poppy_agent.catalog import search_catalog
 from poppy_agent.conversation import CloseOutcomeUnknown, HandoffOutcomeUnknown, OutcomeUnknown, ProtocolError, RetryLater, Signer, SignedOutConversation, UnsupportedConversation
 
 
+class HostClosedError(RuntimeError):
+    """Raised when a _LoopHost has been closed."""
+
+
 _IDENTITY_VARIABLES = ("POPPY_CLIENT_ID", "POPPY_KEY_PATH", "POPPY_KEY_ID", "POPPY_USER_ID")
+_CONFIG_VARS = (
+    "POPPY_SINGLE_USER", "POPPY_STATE_DIR", "POPPY_CLIENT_ID", "POPPY_KEY_PATH",
+    "POPPY_KEY_ID", "POPPY_USER_ID", "POPPY_SEARCH_URL", "POPPY_UCP_PROFILE_URL",
+    "POPPY_UCP_ASK_PROFILE_URL", "POPPY_HANDOFF_DOMAINS", "POPPY_CONVERSATION_DESTINATIONS",
+    "POPPY_API_DESTINATIONS", "POPPY_AUTH_DESTINATIONS", "POPPY_ASK_DESTINATIONS",
+    "POPPY_CATALOG_DESTINATIONS", "POPPY_FEEDBACK_DESTINATIONS", "POPPY_LOCAL_COVERAGE_REVIEW",
+    "POPPY_TRUSTED_OPERATOR_TERMINAL", "POPPY_READ_ONLY_PAGES", "POPPY_MCP_READ_ONLY",
+)
+_CONFIG_SNAPSHOT: ContextVar[dict[str, str | None] | None] = ContextVar("_poppy_config_snapshot", default=None)
+_MULTIPLEX_SNAPSHOT: ContextVar[bool | None] = ContextVar("_poppy_multiplex_snapshot", default=None)
+_SCOPE_SNAPSHOT: ContextVar[tuple[Any, ...] | None] = ContextVar("_poppy_scope_snapshot", default=None)
+_SCOPE_ACTIVE: ContextVar[bool] = ContextVar("_poppy_scope_active", default=False)
+_MAX_PRIVATE_KEY_BYTES = 65536
+_RETIRING_LOCK = threading.Lock()
+_RETIRING_HOSTS: set[Any] = set()
+
+
+def _hermes_runtime_present() -> bool:
+    """True when running inside a Hermes installation (never fall back to ambient os.environ on broken secret_scope)."""
+    if "hermes_cli" in sys.modules or "agent" in sys.modules:
+        return True
+    try:
+        return importlib.util.find_spec("hermes_cli") is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def _get_config(name: str, default: str | None = None) -> str | None:
+    snap = _CONFIG_SNAPSHOT.get()
+    if snap is not None:
+        val = snap.get(name)
+        return val if val is not None else default
+    try:
+        from agent import secret_scope
+        get_secret = secret_scope.get_secret
+    except ModuleNotFoundError as exc:
+        if exc.name in ("agent", "agent.secret_scope") and not _hermes_runtime_present():
+            val = os.environ.get(name)
+            return val if val is not None else default
+        return default
+    except (ImportError, AttributeError):
+        return default
+    unscoped = getattr(secret_scope, "UnscopedSecretError", None)
+    try:
+        val = get_secret(name)
+    except Exception as exc:
+        if isinstance(unscoped, type) and issubclass(unscoped, BaseException) and isinstance(exc, unscoped):
+            return default
+        raise
+    return val if val is not None else default
+
+
+def _is_multiplexed() -> bool:
+    """True when Hermes is serving a routed/multiplexed profile or multiplex status cannot be established."""
+    snap = _MULTIPLEX_SNAPSHOT.get()
+    if snap is not None:
+        return snap
+    try:
+        from agent import secret_scope
+    except ModuleNotFoundError as exc:
+        if exc.name in ("agent", "agent.secret_scope") and not _hermes_runtime_present():
+            return False
+        return True
+    except Exception:
+        return True
+    checked = False
+    for attr in ("serves_routed_profile", "is_multiplex_active"):
+        fn = getattr(secret_scope, attr, None)
+        if callable(fn):
+            checked = True
+            try:
+                res = fn()
+            except Exception:
+                return True
+            if not isinstance(res, bool):
+                return True
+            if res:
+                return True
+    return not checked
+
+
+def _hermes_home() -> str | None:
+    try:
+        import hermes_constants
+        get_home = getattr(hermes_constants, "get_hermes_home", None)
+        if callable(get_home):
+            home = get_home()
+            return str(home) if home is not None else None
+    except Exception:
+        return None
+    return None
+
+
+def _build_scope_key(
+    snapshot: dict[str, str | None],
+    multiplexed: bool,
+    hermes_home: str | None,
+    profile_name: str | None = None,
+) -> tuple[Any, ...] | None:
+    """Construct a consistent ownership key from a single captured config/multiplex/profile snapshot.
+
+    Returns None when multiplexed mode cannot establish any profile identity (fail-closed for held sessions).
+    """
+    profile = profile_name if isinstance(profile_name, str) and profile_name else None
+    state_dir = snapshot.get("POPPY_STATE_DIR")
+    if multiplexed and hermes_home is None and profile is None and not state_dir:
+        return None
+    return (
+        hermes_home,
+        profile,
+        multiplexed,
+        state_dir,
+        snapshot.get("POPPY_CLIENT_ID"),
+        snapshot.get("POPPY_KEY_ID"),
+        snapshot.get("POPPY_USER_ID"),
+    )
+
+
+def _current_scope_key(*, profile_name: str | None = None) -> tuple[Any, ...] | None:
+    """Return the active snapshot's scope key, or compute one consistently for direct callers."""
+    if _SCOPE_ACTIVE.get():
+        return _SCOPE_SNAPSHOT.get()
+    snapshot = {name: _get_config(name) for name in ("POPPY_STATE_DIR", "POPPY_CLIENT_ID", "POPPY_KEY_ID", "POPPY_USER_ID")}
+    return _build_scope_key(snapshot, _is_multiplexed(), _hermes_home(), profile_name)
+
+
+def _scope_matches(owner: Any, current: Any) -> bool:
+    return owner is not None and current is not None and owner == current
+
+
+def _remote_policy_key(destinations_env: str) -> tuple[str | None, str | None]:
+    """Capture signing key path and destination allowlist for remote-action validation."""
+    return (_get_config("POPPY_KEY_PATH"), _get_config(destinations_env))
+
+
+def _state_dir_path() -> Path:
+    configured = _get_config("POPPY_STATE_DIR")
+    if configured:
+        return Path(configured)
+    if _is_multiplexed():
+        raise ValueError("POPPY_STATE_DIR is required in multi-profile mode")
+    return Path.home() / ".local/state/poppy-agent"
+
+
+def _no_duplicate_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError('duplicate key')
+        result[key] = value
+    return result
+
+
+def _domain_policy_lookup(bindings, domain):
+    if not isinstance(bindings, dict) or not isinstance(domain, str):
+        return None
+    target = domain.lower().rstrip('.')
+    if not target:
+        return None
+    matched = False
+    found = None
+    for key, value in bindings.items():
+        if not isinstance(key, str):
+            return None
+        if key.lower().rstrip('.') == target:
+            if matched:
+                return None
+            matched = True
+            found = value
+    return found
 
 
 def _hosted_identity():
     from poppy_agent.identity import HostedIdentityClient
-    root = Path(os.environ.get("POPPY_STATE_DIR", str(Path.home() / ".local/state/poppy-agent")))
+    root = _state_dir_path()
     return HostedIdentityClient(None, root / "hosted-identity.json")
 
 
 def _identity_ids():
-    if any(os.environ.get(name) for name in _IDENTITY_VARIABLES):
-        user, client = os.environ.get("POPPY_USER_ID"), os.environ.get("POPPY_CLIENT_ID")
+    if any(_get_config(name) for name in _IDENTITY_VARIABLES):
+        user, client = _get_config("POPPY_USER_ID"), _get_config("POPPY_CLIENT_ID")
     else:
         from poppy_agent.identity import IdentityError
         try:
@@ -46,10 +225,12 @@ def _identity_ids():
 
 
 def identity_configured():
-    if os.environ.get("POPPY_SINGLE_USER") != "1":
+    if _get_config("POPPY_SINGLE_USER") != "1":
         return False
-    if any(os.environ.get(name) for name in _IDENTITY_VARIABLES):
-        return all(os.environ.get(name) for name in _IDENTITY_VARIABLES)
+    if _is_multiplexed() and not _get_config("POPPY_STATE_DIR"):
+        return False
+    if any(_get_config(name) for name in _IDENTITY_VARIABLES):
+        return all(_get_config(name) for name in _IDENTITY_VARIABLES)
     from poppy_agent.identity import IdentityError
     try:
         status = _hosted_identity().status()
@@ -59,8 +240,8 @@ def identity_configured():
 
 
 def _ask_profile():
-    profile = os.environ.get("POPPY_UCP_ASK_PROFILE_URL") or os.environ.get("POPPY_UCP_PROFILE_URL")
-    if profile or any(os.environ.get(name) for name in _IDENTITY_VARIABLES):
+    profile = _get_config("POPPY_UCP_ASK_PROFILE_URL") or _get_config("POPPY_UCP_PROFILE_URL")
+    if profile or any(_get_config(name) for name in _IDENTITY_VARIABLES):
         return profile
     if identity_configured():
         return _hosted_identity().status().get("ask_url")
@@ -68,17 +249,19 @@ def _ask_profile():
 
 
 def identity_error(*, catalog=False):
-    missing = [] if identity_configured() else [name for name in _IDENTITY_VARIABLES if not os.environ.get(name)]
-    if os.environ.get("POPPY_SINGLE_USER") != "1":
+    missing = [] if identity_configured() else [name for name in _IDENTITY_VARIABLES if not _get_config(name)]
+    if _get_config("POPPY_SINGLE_USER") != "1":
         missing.insert(0, "POPPY_SINGLE_USER=1")
-    if catalog and not os.environ.get("POPPY_UCP_PROFILE_URL"):
+    if _is_multiplexed() and not _get_config("POPPY_STATE_DIR"):
+        missing.append("POPPY_STATE_DIR")
+    if catalog and not _get_config("POPPY_UCP_PROFILE_URL"):
         missing.append("POPPY_UCP_PROFILE_URL")
     return {"success": False, "error": "identity_not_configured", "missing_configuration": missing,
             "message": "Ask the operator to configure the identity in the Hermes process running the Poppy tools only if it serves one user. A hosted identity or all listed bring-your-own values can be used. Do not enable single-user mode on a multi-user gateway. A chat client's shell environment may not reach the gateway. Do not provide invitations or private keys in chat."}
 
 
 def _handoff_authorized(conversation):
-    domains = os.environ.get("POPPY_HANDOFF_DOMAINS", "").split(",")
+    domains = (_get_config("POPPY_HANDOFF_DOMAINS") or "").split(",")
     domains = [value.strip().lower().rstrip(".") for value in domains]
     valid = r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*"
     host = getattr(conversation, "company_host", None)
@@ -120,14 +303,18 @@ def _review_details(conversation, pending):
 
 def _pairwise_user_id(path, user_id, issuer):
     """Keep a stable, random identifier for each local user and company."""
-    with sqlite3.connect(path, timeout=10) as db:
-        db.execute("CREATE TABLE IF NOT EXISTS pairwise_ids (user_id TEXT NOT NULL, issuer TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (user_id, issuer))")
-        db.execute("INSERT OR IGNORE INTO pairwise_ids VALUES (?, ?, ?)", (user_id, issuer, secrets.token_urlsafe(32)))
-        return db.execute("SELECT value FROM pairwise_ids WHERE user_id = ? AND issuer = ?", (user_id, issuer)).fetchone()[0]
+    db = sqlite3.connect(path, timeout=10)
+    try:
+        with db:
+            db.execute("CREATE TABLE IF NOT EXISTS pairwise_ids (user_id TEXT NOT NULL, issuer TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (user_id, issuer))")
+            db.execute("INSERT OR IGNORE INTO pairwise_ids VALUES (?, ?, ?)", (user_id, issuer, secrets.token_urlsafe(32)))
+            return db.execute("SELECT value FROM pairwise_ids WHERE user_id = ? AND issuer = ?", (user_id, issuer)).fetchone()[0]
+    finally:
+        db.close()
 
 
 def _private_state_dir():
-    root = Path(os.environ.get("POPPY_STATE_DIR", str(Path.home() / ".local/state/poppy-agent")))
+    root = _state_dir_path()
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     info = root.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
@@ -135,19 +322,55 @@ def _private_state_dir():
     return root
 
 
+def _read_private_key_bytes(path_value: str) -> bytes:
+    """Open the immediate parent directory and key file with O_NOFOLLOW + O_NONBLOCK and verify
+    owner/0o077/S_ISREG/size via fstat (does not reject OS ancestor symlinks like /var -> /private/var)."""
+    key_path = Path(path_value)
+    if not key_path.name or key_path.name in (".", ".."):
+        raise ValueError("Private key path is invalid")
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW
+    dir_fd = os.open(key_path.parent, dir_flags)
+    try:
+        parent_info = os.fstat(dir_fd)
+        if not stat.S_ISDIR(parent_info.st_mode) or parent_info.st_uid != os.getuid() or parent_info.st_mode & 0o077:
+            raise ValueError("Private key directory is not private")
+        key_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(key_path.name, key_flags, dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_size > _MAX_PRIVATE_KEY_BYTES:
+            raise ValueError("Private key file is not private")
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            data = handle.read(_MAX_PRIVATE_KEY_BYTES + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(data) > _MAX_PRIVATE_KEY_BYTES:
+        raise ValueError("Private key file is too large")
+    return data
+
+
 def _identity(domain, *, destinations_env="POPPY_CONVERSATION_DESTINATIONS"):
     if not identity_configured():
         raise ValueError("Identity not configured")
-    if any(os.environ.get(name) for name in _IDENTITY_VARIABLES):
+    if any(_get_config(name) for name in _IDENTITY_VARIABLES):
         user_id, client_id = _identity_ids()
-        signer = Signer(load_pem_private_key(Path(os.environ["POPPY_KEY_PATH"]).read_bytes(), password=None), os.environ["POPPY_KEY_ID"])
+        key_path = _get_config("POPPY_KEY_PATH")
+        key_id = _get_config("POPPY_KEY_ID")
+        if not key_path or not key_id:
+            raise ValueError("Identity not configured")
+        signer = Signer(load_pem_private_key(_read_private_key_bytes(key_path), password=None), key_id)
     else:
         hosted = _hosted_identity()
         user_id, client_id = _identity_ids()
         signer = hosted.signer()
     root = _private_state_dir()
     db = root / "pairwise.sqlite3"
-    descriptor = os.open(db, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    db_flags = os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+    descriptor = os.open(db, db_flags, 0o600)
     try:
         info = os.fstat(descriptor)
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
@@ -157,7 +380,7 @@ def _identity(domain, *, destinations_env="POPPY_CONVERSATION_DESTINATIONS"):
     async def pairwise(issuer):
         return await asyncio.to_thread(_pairwise_user_id, db, user_id, issuer)
     allowed_hosts = set()
-    for entry in os.environ.get(destinations_env, "").split(","):
+    for entry in (_get_config(destinations_env) or "").split(","):
         company, separator, destination = entry.strip().lower().partition("=")
         if separator and company.rstrip(".") == domain.lower().rstrip(".") and destination:
             allowed_hosts.add(destination.rstrip("."))
@@ -191,15 +414,48 @@ def operation_review_json(payload):
     return '{' + ', '.join(fields) + '}'
 
 
-def _operation_ready(conversation):
-    return (getattr(conversation, 'parent_closed', None) is False
-            and getattr(conversation, 'parent_has_more', True) is False
-            and getattr(conversation, 'parent_working', True) is False
-            and getattr(conversation, 'needs_read', True) is False
-            and not any(getattr(conversation, field, None) for field in (
-                'direct_reference', 'direct_sync_required', 'observed_direct_child',
-                'output_pending', 'pending_coverage', 'pending_authorization',
-                'uncertain_message_id', 'uncertain_handoff', 'uncertain_close_id')))
+@dataclass
+class _ConversationState:
+    """Hermes-owned session metadata kept separate from SignedOutConversation."""
+    conversation: Any
+    scope_owner: Any = None
+    remote_policy: Any = None
+    session_owner: Any = None
+    local_origin: Any = None
+    operation_origin: Any = None
+    coverage_task: Any = None
+    direct_invitation: Any = None
+    direct_parent_checkpoint: Any = None
+    direct_reference: Any = None
+    direct_settlement: Any = None
+    direct_sync_required: bool = False
+    local_coverage_review: Any = None
+    local_review_consumed: bool = False
+    needs_read: bool = True
+    observed_direct_child: Any = None
+    operation_review: Any = None
+    output_pending: bool = False
+    parent_closed: Any = None
+    parent_has_more: bool = True
+    parent_working: bool = True
+    pending_authorization: Any = None
+    pending_authorization_anchor: Any = None
+    pending_coverage: Any = None
+
+
+def _operation_ready(state):
+    conversation = state.conversation
+    return (state.parent_closed is False
+            and state.parent_has_more is False
+            and state.parent_working is False
+            and state.needs_read is False
+            and not any((
+                state.direct_reference, state.direct_sync_required, state.observed_direct_child,
+                state.output_pending, state.pending_coverage, state.pending_authorization,
+                getattr(conversation, 'uncertain_message_id', None),
+                getattr(conversation, 'uncertain_handoff', None),
+                getattr(conversation, 'uncertain_close_id', None),
+            )))
 
 
 def _fit_optional(payload, key, value, *, limit=16000):
@@ -216,11 +472,13 @@ def _valid_review_code(code, review):
 
 class _LoopHost:
     """Own one background asyncio event loop with clean idempotent shutdown."""
-    def __init__(self):
+    def __init__(self, *, profile_name: str | None = None):
+        self.profile_name = profile_name if isinstance(profile_name, str) and profile_name else None
         self.loop = asyncio.new_event_loop()
         self._close_lock = threading.Lock()
         self._closing = False
-        self._futures = set()
+        self._served_done = False
+        self._futures: set[Any] = set()
         started = threading.Event()
         self.loop.call_soon(started.set)
         self.thread = threading.Thread(target=self._serve, daemon=True)
@@ -256,6 +514,9 @@ class _LoopHost:
             asyncio.set_event_loop(None)
             with self._close_lock:
                 self.loop.close()
+            with _RETIRING_LOCK:
+                self._served_done = True
+                _RETIRING_HOSTS.discard(self)
 
     async def _close_session_entry(self, entry):
         if hasattr(entry, '__aexit__'):
@@ -274,13 +535,36 @@ class _LoopHost:
                 pass
 
     def _run(self, coro):
+        try:
+            snapshot = {name: _get_config(name) for name in _CONFIG_VARS}
+            multiplexed = _is_multiplexed()
+            hermes_home = _hermes_home()
+            scope_key = _build_scope_key(snapshot, multiplexed, hermes_home, self.profile_name)
+        except BaseException:
+            coro.close()
+            raise
+        async def _with_config():
+            tok_cfg = _CONFIG_SNAPSHOT.set(snapshot)
+            tok_mux = _MULTIPLEX_SNAPSHOT.set(multiplexed)
+            tok_scope = _SCOPE_SNAPSHOT.set(scope_key)
+            tok_active = _SCOPE_ACTIVE.set(True)
+            try:
+                return await coro
+            finally:
+                _SCOPE_ACTIVE.reset(tok_active)
+                _SCOPE_SNAPSHOT.reset(tok_scope)
+                _MULTIPLEX_SNAPSHOT.reset(tok_mux)
+                _CONFIG_SNAPSHOT.reset(tok_cfg)
+        wrapped = _with_config()
         with self._close_lock:
             if self._closing or self.loop.is_closed():
+                wrapped.close()
                 coro.close()
-                raise RuntimeError('Host is closed')
+                raise HostClosedError('Host is closed')
             try:
-                future = asyncio.run_coroutine_threadsafe(coro, self.loop)
+                future = asyncio.run_coroutine_threadsafe(wrapped, self.loop)
             except Exception:
+                wrapped.close()
                 coro.close()
                 raise
             self._futures.add(future)
@@ -290,11 +574,11 @@ class _LoopHost:
             with self._close_lock:
                 self._futures.discard(future)
 
-    def close(self, *, timeout=5.0):
+    def close(self, *, timeout=5.0) -> bool:
         with self._close_lock:
             if self.loop.is_closed():
                 self._closing = True
-                return
+                return True
             already_closing = self._closing
             self._closing = True
             if not already_closing and self.loop.is_running():
@@ -334,20 +618,31 @@ class _LoopHost:
                     for future in list(self._futures):
                         if not future.done():
                             future.cancel()
+        still_alive = False
+        if self.thread is not threading.current_thread():
+            with _RETIRING_LOCK:
+                still_alive = not self._served_done
+                if still_alive:
+                    _RETIRING_HOSTS.add(self)
+        return not still_alive
 
 
 class Host(_LoopHost):
     """Own live sessions on one loop; opaque handles expire when Hermes restarts."""
-    def __init__(self, *, authorize_coverage=None):
-        super().__init__()
+    def __init__(self, *, authorize_coverage=None, profile_name: str | None = None):
+        super().__init__(profile_name=profile_name)
         self.authorize_coverage = authorize_coverage
-        self.sessions = {}
-        self.session_locks = {}
-        self.starting = set()
-        self.catalog_tasks = set()
-        self.ask_sessions = {}
-        self.ask_tasks = set()
-        self.ask_busy = set()
+        self.sessions: dict[str, Any] = {}
+        self.session_locks: dict[str, asyncio.Lock] = {}
+        self.starting: set[Any] = set()
+        self.catalog_tasks: set[Any] = set()
+        self.ask_sessions: dict[Any, Any] = {}
+        self.ask_tasks: set[Any] = set()
+        self.ask_busy: set[Any] = set()
+
+    async def _close_session_entry(self, entry):
+        target = entry.conversation if isinstance(entry, _ConversationState) else entry
+        await super()._close_session_entry(target)
 
     async def _close_sessions(self):
         self.session_locks.clear()
@@ -367,30 +662,37 @@ class Host(_LoopHost):
         return self._run(self._review(session, code, origin))
 
     async def _review(self, session, code, origin):
-        if (os.environ.get('POPPY_LOCAL_COVERAGE_REVIEW') != '1' or not identity_configured()
+        if (_get_config('POPPY_LOCAL_COVERAGE_REVIEW') != '1' or not identity_configured()
                 or origin is None or not isinstance(session, str)):
             return {'success': False, 'error': 'local_review_unavailable'}
         lock = self.session_locks.setdefault(session, asyncio.Lock())
         try:
             async with lock:
-                conversation = self.sessions.get(session)
-                review = getattr(conversation, 'local_coverage_review', None)
-                pending = getattr(conversation, 'pending_coverage', None)
+                state = self.sessions.get(session)
+                if state is None or not _scope_matches(state.scope_owner, _current_scope_key(profile_name=self.profile_name)):
+                    return {'success': False, 'error': 'local_review_unavailable'}
+                conversation = state.conversation
+                review = state.local_coverage_review
+                pending = state.pending_coverage
                 if not isinstance(review, dict) or review.get('origin') != origin:
                     return {'success': False, 'error': 'local_review_unavailable'}
+                if state.remote_policy != _remote_policy_key("POPPY_CONVERSATION_DESTINATIONS"):
+                    state.local_coverage_review = None
+                    return {'success': False, 'error': 'session_policy_changed',
+                            'message': 'Conversation configuration changed; discard this session and start a new one.'}
                 if (pending is not review.get('pending') or not pending or conversation.sid != pending[2]
                         or conversation.coverage != pending[3] or getattr(conversation, 'uncertain_handoff', None)
                         or (pending[0] != 'retry_message' and getattr(conversation, 'uncertain_message_id', None))
                         or _review_details(conversation, pending) != review.get('details')):
-                    conversation.local_coverage_review = None
+                    state.local_coverage_review = None
                     return {'success': False, 'error': 'coverage_review_stale'}
                 if code is None:
                     challenge = secrets.token_urlsafe(12)
                     payload = {'success': True, 'review': review['details'], 'confirmation_code': challenge,
                                'message': 'If an exclusion applies, stop and use its alternative. Confirmation does not send the request.',
                                'confirm_command': '/poppy-review ' + session + ' ' + challenge}
-                    if len(json.dumps(payload, ensure_ascii=True)) > 16000:
-                        conversation.local_coverage_review = None
+                    if len(operation_review_json(payload).encode('utf-8')) > 16000:
+                        state.local_coverage_review = None
                         return {'success': False, 'error': 'coverage_review_too_large'}
                     review.update(code=challenge, expires=time.monotonic() + 300, armed=False)
                     return payload
@@ -414,19 +716,26 @@ class Host(_LoopHost):
         lock = self.session_locks.setdefault(session, asyncio.Lock())
         try:
             async with lock:
-                conversation = self.sessions.get(session)
-                review = getattr(conversation, 'operation_review', None)
+                state = self.sessions.get(session)
+                if state is None or not _scope_matches(state.scope_owner, _current_scope_key(profile_name=self.profile_name)):
+                    return {'success': False, 'error': 'local_review_unavailable'}
+                conversation = state.conversation
+                review = state.operation_review
                 if not isinstance(review, dict) or review['origin'] != origin:
                     return {'success': False, 'error': 'local_review_unavailable'}
+                if state.remote_policy != _remote_policy_key("POPPY_CONVERSATION_DESTINATIONS"):
+                    state.operation_review = None
+                    return {'success': False, 'error': 'session_policy_changed',
+                            'message': 'Conversation configuration changed; discard this session and start a new one.'}
                 snapshot = review['snapshot']
-                if (getattr(conversation, 'operation_origin', None) != origin
+                if (state.operation_origin != origin
                         or conversation.sid != review['sid']
                         or conversation.cursor != review['cursor']
                         or conversation.conversation_id != review['conversation_id']
                         or conversation.company_host != review['company_domain']
-                        or not _operation_ready(conversation)
+                        or not _operation_ready(state)
                         or conversation.pending_operation() != snapshot):
-                    conversation.operation_review = None
+                    state.operation_review = None
                     return {'success': False, 'error': 'operation_review_stale'}
                 if code is None:
                     challenge = secrets.token_urlsafe(12)
@@ -436,18 +745,18 @@ class Host(_LoopHost):
                     if 'coverage' in snapshot:
                         payload['message'] += ' Compare the proposed terms with the original task and listed exclusions. Confirm only if the operation is covered.'
                     if len(operation_review_json(payload).encode('utf-8')) > 16000:
-                        conversation.operation_review = None
+                        state.operation_review = None
                         return {'success': False, 'error': 'operation_review_too_large'}
                     review.update(code=challenge, expires=time.monotonic() + 300)
                     return payload
                 valid = _valid_review_code(code, review)
-                conversation.operation_review = None
+                state.operation_review = None
                 if not valid:
                     return {'success': False, 'error': 'invalid_or_expired_review_code'}
                 if 'coverage' in snapshot:
                     if self.authorize_coverage is None:
-                        covered = (os.environ.get('POPPY_LOCAL_COVERAGE_REVIEW') == '1'
-                                   and getattr(conversation, 'local_origin', None) == origin)
+                        covered = (_get_config('POPPY_LOCAL_COVERAGE_REVIEW') == '1'
+                                   and state.local_origin == origin)
                     else:
                         # Evaluate the actual proposal, which can differ from the requested task.
                         proposal = json.dumps({k: v for k, v in snapshot.items() if k != 'coverage'}, ensure_ascii=False)
@@ -471,7 +780,7 @@ class Host(_LoopHost):
                 conversation.cursor = cursor
                 if hasattr(conversation, 'discard_pending_events'):
                     conversation.discard_pending_events()
-                conversation.needs_read = True
+                state.needs_read = True
                 return {'success': True, 'message': 'Approval sent. Read the conversation for the company outcome; this does not prove the action was performed.'}
         finally:
             if session not in self.sessions and self.session_locks.get(session) is lock:
@@ -498,8 +807,9 @@ class Host(_LoopHost):
             client_id, signer, pairwise, authorize = _identity(domain, destinations_env="POPPY_ASK_DESTINATIONS")
             public_key = signer.key.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
             user_id, _ = _identity_ids()
-            config = (user_id, client_id, profile_url, os.environ.get("POPPY_ASK_DESTINATIONS"), getattr(signer, "key_id", None), hashlib.sha256(public_key).digest())
-            key = (origin, domain.lower().rstrip('.'), config) if origin is not None else None
+            scope_key = _current_scope_key(profile_name=self.profile_name)
+            config = (scope_key, user_id, client_id, profile_url, _get_config("POPPY_ASK_DESTINATIONS"), getattr(signer, "key_id", None), hashlib.sha256(public_key).digest())
+            key = (origin, domain.lower().rstrip('.'), config) if origin is not None and scope_key is not None else None
             if key is not None and key in self.ask_busy:
                 key = None
                 return {"success": False, "error": "ask_busy"}
@@ -539,7 +849,7 @@ class Host(_LoopHost):
             self.ask_tasks.discard(task)
 
     async def _catalog(self, domain, query):
-        profile_url = os.environ.get("POPPY_UCP_PROFILE_URL")
+        profile_url = _get_config("POPPY_UCP_PROFILE_URL")
         if not identity_configured() or not profile_url:
             return identity_error(catalog=True)
         if len(self.catalog_tasks) >= 4:
@@ -576,8 +886,10 @@ class Host(_LoopHost):
         finally:
             self.catalog_tasks.discard(task)
 
-    async def _call(self, action, *, domain=None, text=None, session=None, retry=False, origin=None, enable_operations=False):
+    async def _call(self, action, *, domain=None, text=None, session=None, retry=False, origin=None, enable_operations=False, session_owner=None):
         options = {'origin': origin} if origin is not None else {}
+        if session_owner is not None:
+            options['session_owner'] = session_owner
         if action == "start":
             if enable_operations and origin is not None:
                 options["enable_operations"] = True
@@ -599,8 +911,9 @@ class Host(_LoopHost):
             if session not in self.sessions and self.session_locks.get(session) is lock:
                 del self.session_locks[session]
 
-    async def _sync_direct_state(self, conversation, action, handle, session):
-        direct_ref = getattr(conversation, 'direct_reference', None)
+    async def _sync_direct_state(self, state, action, handle, session):
+        conversation = state.conversation
+        direct_ref = state.direct_reference
         if not direct_ref:
             return None
         try:
@@ -613,7 +926,7 @@ class Host(_LoopHost):
             except Exception:
                 direct = None
         if (not isinstance(direct, dict) or direct.get('kind') != 'direct'
-                or direct.get('parent_checkpoint') != getattr(conversation, 'direct_parent_checkpoint', None)):
+                or direct.get('parent_checkpoint') != state.direct_parent_checkpoint):
             if action == 'discard':
                 del self.sessions[session]
                 await conversation.__aexit__(None, None, None)
@@ -628,19 +941,19 @@ class Host(_LoopHost):
                     or (status == 'declined_not_created' and direct.get('child_id') is None
                         and (direct.get('invitation') is None or direct.get('parent_notification') == 'sent')))
         if finished:
-            if status in ('closed_confirmed', 'draining') and getattr(conversation, 'observed_direct_child', None) == direct.get('child_id'):
-                conversation.observed_direct_child = None
-            conversation.direct_reference = None
-            conversation.direct_parent_checkpoint = None
+            if status in ('closed_confirmed', 'draining') and state.observed_direct_child == direct.get('child_id'):
+                state.observed_direct_child = None
+            state.direct_reference = None
+            state.direct_parent_checkpoint = None
             if status != 'not_created' or direct.get('rejection'):
-                conversation.direct_invitation = None
-            conversation.direct_sync_required = True
-            conversation.direct_settlement = {'status': status, 'parent_notification': direct.get('parent_notification')}
+                state.direct_invitation = None
+            state.direct_sync_required = True
+            state.direct_settlement = {'status': status, 'parent_notification': direct.get('parent_notification')}
             if status == 'not_created':
-                conversation.direct_settlement['message'] = ('No child was created; notification to the company is not confirmed. '
-                                                            'Ask the user whether they still want to join before preparing another reference.')
+                state.direct_settlement['message'] = ('No child was created; notification to the company is not confirmed. '
+                                                      'Ask the user whether they still want to join before preparing another reference.')
             if status == 'draining':
-                conversation.direct_settlement['message'] = 'The child is closed; its private terminal may still have unread company messages.'
+                state.direct_settlement['message'] = 'The child is closed; its private terminal may still have unread company messages.'
             try:
                 from .continuation import retire_direct
                 await asyncio.to_thread(retire_direct, conversation.domain, direct_ref, direct['parent_checkpoint'])
@@ -656,31 +969,32 @@ class Host(_LoopHost):
                     'message': 'The parent remains protected while the direct conversation is pending or open.'}
         return None
 
-    async def _resolve_execute(self, conversation, handle, origin):
-        pending = getattr(conversation, "pending_coverage", None)
+    async def _resolve_execute(self, state, handle, origin):
+        conversation = state.conversation
+        pending = state.pending_coverage
         if pending is None:
             return {"success": False, "error": "no_pending_coverage"}, None
         action, text, reviewed_sid, reviewed_coverage, retry, reviewed_handoff, reviewed_message = pending
         def stale():
-            return (conversation.pending_coverage is not pending or conversation.sid != reviewed_sid
+            return (state.pending_coverage is not pending or conversation.sid != reviewed_sid
                     or conversation.coverage != reviewed_coverage
                     or getattr(conversation, "uncertain_handoff", None) != reviewed_handoff
                     or (reviewed_message is not None and conversation.uncertain_message_id != reviewed_message))
         if stale():
-            conversation.pending_coverage = None
+            state.pending_coverage = None
             return {"success": False, "error": "coverage_review_stale", "session": handle}, None
-        task = conversation.uncertain_text if action == "retry_message" else (text if text is not None else getattr(conversation, "coverage_task", None))
+        task = conversation.uncertain_text if action == "retry_message" else (text if text is not None else state.coverage_task)
         if not callable(self.authorize_coverage):
-            review = getattr(conversation, 'local_coverage_review', None)
-            approved = (os.environ.get('POPPY_LOCAL_COVERAGE_REVIEW') == '1' and identity_configured()
+            review = state.local_coverage_review
+            approved = (_get_config('POPPY_LOCAL_COVERAGE_REVIEW') == '1' and identity_configured()
                         and isinstance(review, dict) and origin is not None and review.get('origin') == origin
                         and review.get('pending') is pending and review.get('details') == _review_details(conversation, pending)
                         and review.get('armed') is True and time.monotonic() < review.get('expires', 0))
             if not approved:
                 return {"success": False, "error": "coverage_authorization_unavailable", "session": handle,
                         "message": "A matching local review must be confirmed with /poppy-review SESSION before execute."}, None
-            conversation.local_coverage_review = None
-            conversation.local_review_consumed = True
+            state.local_coverage_review = None
+            state.local_review_consumed = True
         else:
             try:
                 approved = await asyncio.to_thread(self.authorize_coverage, task, copy.deepcopy(reviewed_coverage))
@@ -689,109 +1003,117 @@ class Host(_LoopHost):
         if approved is not True:
             return {"success": False, "error": "coverage_not_authorized", "session": handle}, None
         if stale():
-            conversation.pending_coverage = None
+            state.pending_coverage = None
             return {"success": False, "error": "coverage_review_stale", "session": handle}, None
         conversation.approve_task_coverage(lambda _: approved, task=task)
-        conversation.pending_coverage = None
+        state.pending_coverage = None
         return None, ("send" if action == "start" else action, text, retry)
 
-    async def _process_reply(self, conversation, action, handle, reply, previous_cursor):
+    async def _process_reply(self, state, action, handle, reply, previous_cursor):
+        conversation = state.conversation
         payload = {"success": True, "session": handle,
                    "needs_read": not hasattr(reply, "events") or bool(getattr(reply, "working", False)) or bool(getattr(reply, "has_more", False)),
                    "reply": reply.model_dump(mode="json", exclude_none=True)}
-        if action == 'read' and getattr(conversation, 'direct_sync_required', False):
-            payload['direct_settlement'] = conversation.direct_settlement
+        if action == 'read' and state.direct_sync_required:
+            payload['direct_settlement'] = state.direct_settlement
+        events = payload["reply"].get("events", [])
+        authorizations = [event for event in events if isinstance(event, dict) and event.get("type") == "authorization"]
+        next_auth, auth_message = self._prepare_pending_authorization(state, action, events, authorizations, payload)
+        if auth_message is not None:
+            payload["message"] = auth_message
         if len(json.dumps(payload, ensure_ascii=True)) > 16000:
             conversation.cursor = previous_cursor
             if hasattr(conversation, "discard_pending_events"):
                 conversation.discard_pending_events()
-            conversation.output_pending = True
+            state.output_pending = True
             return {"success": False, "error": "response_too_large", "session": handle}
-        conversation.output_pending = False
-        conversation.needs_read = payload["needs_read"]
-        events = payload["reply"].get("events", [])
-        authorizations = [event for event in events if isinstance(event, dict) and event.get("type") == "authorization"]
+        state.output_pending = False
+        state.needs_read = payload["needs_read"]
         if hasattr(conversation, "acknowledge_events") and hasattr(reply, "events"):
             conversation.acknowledge_events()
         closed = payload['reply'].get('closed')
         has_more = payload['reply'].get('has_more')
         working = payload['reply'].get('working')
-        conversation.parent_closed = closed if isinstance(closed, bool) else None
-        conversation.parent_has_more = has_more if isinstance(has_more, bool) else True
-        conversation.parent_working = working if isinstance(working, bool) else True
+        state.parent_closed = closed if isinstance(closed, bool) else None
+        state.parent_has_more = has_more if isinstance(has_more, bool) else True
+        state.parent_working = working if isinstance(working, bool) else True
         if action in ('send', 'retry_message'):
-            conversation.direct_invitation = None
-        if action == 'read' and getattr(conversation, 'direct_sync_required', False) and has_more is False and working is False:
-            conversation.direct_sync_required = False
+            state.direct_invitation = None
+        if action == 'read' and state.direct_sync_required and has_more is False and working is False:
+            state.direct_sync_required = False
         for event in events:
             if not isinstance(event, dict):
                 continue
             if event.get('type') == 'user_requested' and isinstance(event.get('id'), str) and isinstance(event.get('reason'), str):
-                conversation.direct_invitation = {'id': event['id'], 'reason': event['reason']}
+                state.direct_invitation = {'id': event['id'], 'reason': event['reason']}
                 notice = ('The company invited the user to join. Ask whether the user wants to talk directly; '
-                          'only on explicit request use talk_directly.' if os.environ.get('POPPY_TRUSTED_OPERATOR_TERMINAL') == '1'
+                          'only on explicit request use talk_directly.' if _get_config('POPPY_TRUSTED_OPERATOR_TERMINAL') == '1'
                           else 'The company invited the user to join, but a trusted private operator terminal is not configured.')
                 _fit_optional(payload, 'direct_invitation_notice', notice)
             elif event.get('type') == 'direct_opened' and isinstance(event.get('conversation_id'), str):
-                conversation.observed_direct_child = event['conversation_id']
+                state.observed_direct_child = event['conversation_id']
             elif event.get('type') == 'direct_closed' and isinstance(event.get('conversation_id'), str):
                 child = event['conversation_id']
-                conversation.direct_invitation = None
-                if getattr(conversation, 'observed_direct_child', None) == child:
-                    conversation.observed_direct_child = None
-                reference = getattr(conversation, 'direct_reference', None)
+                state.direct_invitation = None
+                if state.observed_direct_child == child:
+                    state.observed_direct_child = None
+                reference = state.direct_reference
                 if reference:
                     try:
                         from .continuation import confirm_direct_closed
                         await asyncio.to_thread(confirm_direct_closed, conversation.domain, reference, child)
                     except Exception:
                         pass
-        self._update_pending_authorization(conversation, action, events, authorizations, payload)
+        if next_auth is not None:
+            state.pending_authorization, state.pending_authorization_anchor = next_auth
         if callable(getattr(conversation, 'pending_operation', None)) and conversation.pending_operation() is not None:
             _fit_optional(payload, 'operation_notice', 'A company operation is awaiting user review. Use operation_preview with this session; only the user can approve in the local command.')
         return payload
 
-    def _update_pending_authorization(self, conversation, action, events, authorizations, payload):
-        if not authorizations and getattr(conversation, "pending_authorization", None):
-            anchor = getattr(conversation, "pending_authorization_anchor", None)
+    def _prepare_pending_authorization(self, state, action, events, authorizations, payload):
+        conversation = state.conversation
+        if not authorizations and state.pending_authorization:
+            anchor = state.pending_authorization_anchor
             if (action in ("send", "retry_message") or anchor != (conversation.conversation_id, conversation.cursor) or events
                     or payload["reply"].get("closed") is True):
-                conversation.pending_authorization = None
-                conversation.pending_authorization_anchor = None
+                return (None, None), None
+            return None, None
         if authorizations and payload["reply"].get("closed") is True:
-            conversation.pending_authorization = None
-            conversation.pending_authorization_anchor = None
-        elif authorizations:
-            conversation.pending_authorization_anchor = (conversation.conversation_id, conversation.cursor)
-            conversation.pending_authorization = {"unresolved": True, "task": getattr(conversation, "coverage_task", None)}
-            payload["message"] = "The company requested account access after accepting the message. Do not resend it. Multiple or invalid authorization needs could not be prepared for private continuation; tell the user this need remains unresolved."
-            event = authorizations[0] if len(authorizations) == 1 else None
-            scope = event.get("scope") if event else None
-            error = event.get("error") if event else None
-            event_id = event.get("id") if event else None
-            task = getattr(conversation, "coverage_task", None)
-            if (isinstance(scope, str) and 0 < len(scope) <= 512 and all(re.fullmatch(r'[\x21\x23-\x5b\x5d-\x7e]+', part) for part in scope.split(' '))
-                    and isinstance(error, str) and 0 < len(error) <= 128 and isinstance(event_id, str) and event_id
-                    and isinstance(task, str) and task):
-                from . import _normalize_scope_hints
-                auth = conversation.company.document.get("auth", {})
-                descriptions = auth.get("scopes", {}) if isinstance(auth, dict) else {}
-                hints = auth.get("scope_hints", {}) if isinstance(auth, dict) else {}
-                descriptions = descriptions if isinstance(descriptions, dict) else {}
-                hints = hints if isinstance(hints, dict) else {}
-                selected_hints = {part: hints[part] for part in scope.split(' ') if part in hints}
-                normalized_hints, _ = _normalize_scope_hints(selected_hints, limit=len(selected_hints) or 1, max_scope_length=None)
-                conversation.pending_authorization = {"scope": scope, "error": error, "event_id": event_id, "task": task,
-                    "scope_descriptions": {part: descriptions[part] for part in scope.split(' ') if isinstance(descriptions.get(part), str)},
-                    "scope_hints": normalized_hints or {},
-                    "company_name": conversation.company.organization.get("name", conversation.domain)}
-                payload["message"] = "The company requested account authorization after accepting the message. Do not resend it or poll while waiting for sign-in. Keep the conversation open and offer private continuation if the user wants it; the user can also decline and continue signed out."
-                if error not in ("invalid_token", "insufficient_scope"):
-                    payload["message"] += " The company supplied an unrecognized authorization error; reauthorization for its listed scope is needed."
+            return (None, None), None
+        if not authorizations:
+            return None, None
+        anchor = (conversation.conversation_id, conversation.cursor)
+        pending = {"unresolved": True, "task": state.coverage_task}
+        message = "The company requested account access after accepting the message. Do not resend it. Multiple or invalid authorization needs could not be prepared for private continuation; tell the user this need remains unresolved."
+        event = authorizations[0] if len(authorizations) == 1 else None
+        scope = event.get("scope") if event else None
+        error = event.get("error") if event else None
+        event_id = event.get("id") if event else None
+        task = state.coverage_task
+        if (isinstance(scope, str) and 0 < len(scope) <= 512 and all(re.fullmatch(r'[\x21\x23-\x5b\x5d-\x7e]+', part) for part in scope.split(' '))
+                and isinstance(error, str) and 0 < len(error) <= 128 and isinstance(event_id, str) and event_id
+                and isinstance(task, str) and task):
+            from . import _normalize_scope_hints
+            auth = conversation.company.document.get("auth", {})
+            descriptions = auth.get("scopes", {}) if isinstance(auth, dict) else {}
+            hints = auth.get("scope_hints", {}) if isinstance(auth, dict) else {}
+            descriptions = descriptions if isinstance(descriptions, dict) else {}
+            hints = hints if isinstance(hints, dict) else {}
+            selected_hints = {part: hints[part] for part in scope.split(' ') if part in hints}
+            normalized_hints, _ = _normalize_scope_hints(selected_hints, limit=len(selected_hints) or 1, max_scope_length=None)
+            pending = {"scope": scope, "error": error, "event_id": event_id, "task": task,
+                "scope_descriptions": {part: descriptions[part] for part in scope.split(' ') if isinstance(descriptions.get(part), str)},
+                "scope_hints": normalized_hints or {},
+                "company_name": conversation.company.organization.get("name", conversation.domain)}
+            message = "The company requested account authorization after accepting the message. Do not resend it or poll while waiting for sign-in. Keep the conversation open and offer private continuation if the user wants it; the user can also decline and continue signed out."
+            if error not in ("invalid_token", "insufficient_scope"):
+                message += " The company supplied an unrecognized authorization error; reauthorization for its listed scope is needed."
+        return (pending, anchor), message
 
-    def _coverage_required_payload(self, conversation, action, handle, text, retry, origin):
-        conversation.pending_coverage = None
-        task = conversation.uncertain_text if action == "retry_message" else (text if text is not None else getattr(conversation, "coverage_task", None))
+    def _coverage_required_payload(self, state, action, handle, text, retry, origin):
+        conversation = state.conversation
+        state.pending_coverage = None
+        task = conversation.uncertain_text if action == "retry_message" else (text if text is not None else state.coverage_task)
         payload = {"success": False, "error": "coverage_review_required", "session": handle,
                    "task_coverage": conversation.coverage, "task": task,
                    "message": "Review the exclusions and conditions for the user's task. Execution additionally requires authorization by the host; report any applicable exclusion and alternative."}
@@ -799,37 +1121,41 @@ class Host(_LoopHost):
             _fit_optional(payload, "skill_guidance", "Use poppy_api prepare_skills, then read_skill with a name from its new session's skill index; coverage can differ between sessions.")
         if len(json.dumps(payload, ensure_ascii=True)) > 16000:
             return {"success": False, "error": "coverage_too_large", "session": handle}
-        conversation.pending_coverage = (action, text, conversation.sid, copy.deepcopy(conversation.coverage), retry,
-                                         getattr(conversation, "uncertain_handoff", None),
-                                         conversation.uncertain_message_id if action == "retry_message" else None)
-        conversation.local_coverage_review = None
-        if (os.environ.get('POPPY_LOCAL_COVERAGE_REVIEW') == '1' and origin is not None
-                and getattr(conversation, 'local_origin', None) == origin
+        state.pending_coverage = (action, text, conversation.sid, copy.deepcopy(conversation.coverage), retry,
+                                  getattr(conversation, "uncertain_handoff", None),
+                                  conversation.uncertain_message_id if action == "retry_message" else None)
+        state.local_coverage_review = None
+        if (_get_config('POPPY_LOCAL_COVERAGE_REVIEW') == '1' and origin is not None
+                and state.local_origin == origin
                 and action in ('start', 'send', 'retry_message') and not retry
                 and getattr(conversation, 'uncertain_handoff', None) is None
                 and (action == 'retry_message' or not getattr(conversation, 'uncertain_message_id', None))):
-            conversation.local_coverage_review = {'origin': origin, 'pending': conversation.pending_coverage,
-                'details': _review_details(conversation, conversation.pending_coverage)}
-            if conversation.local_coverage_review['details'] is None:
-                conversation.local_coverage_review = None
+            state.local_coverage_review = {'origin': origin, 'pending': state.pending_coverage,
+                'details': _review_details(conversation, state.pending_coverage)}
+            if state.local_coverage_review['details'] is None:
+                state.local_coverage_review = None
                 return payload
             payload['message'] = ('A local operator can review this held action with /poppy-review ' + handle
                                   + '. Wait for confirmation and the user\'s request before execute; if an exclusion applies, stop and use its alternative.')
             if len(json.dumps(payload, ensure_ascii=True)) > 16000:
-                conversation.local_coverage_review = None
-                conversation.pending_coverage = None
+                state.local_coverage_review = None
+                state.pending_coverage = None
                 return {'success': False, 'error': 'coverage_too_large', 'session': handle}
         return payload
 
-    async def _call_locked(self, action, *, domain=None, text=None, session=None, retry=False, origin=None, enable_operations=False):
-        if not identity_configured():
-            return identity_error()
+    async def _call_locked(self, action, *, domain=None, text=None, session=None, retry=False, origin=None, enable_operations=False, session_owner=None):
+        current_scope = _current_scope_key(profile_name=self.profile_name)
+        if current_scope is None:
+            return identity_error() if action == "start" else {"success": False, "error": "unknown_session"}
+        state = None
         conversation = None
         reply_received = False
         previous_cursor = None
         handle = session
         try:
             if action == "start":
+                if not identity_configured():
+                    return identity_error()
                 client_id, signer, pairwise, authorize_destination = _identity(domain)
                 conversation = SignedOutConversation(domain, client_id=client_id, pairwise_user_id=pairwise,
                                                      signer=signer, tenant_id="hermes",
@@ -842,43 +1168,59 @@ class Host(_LoopHost):
                     return {"success": False, "error": "conversation_failed", "reason": "destination_not_authorized",
                             "message": "Conversation startup was blocked before sending the message. Ask the operator to verify the advertised destination and its conversation destination policy; do not add unverified hosts."}
                 handle = secrets.token_urlsafe(24)
-                conversation.local_origin = origin if os.environ.get('POPPY_LOCAL_COVERAGE_REVIEW') == '1' else None
-                conversation.operation_origin = origin if enable_operations else None
-                self.sessions[handle] = conversation
+                state = _ConversationState(
+                    conversation=conversation,
+                    scope_owner=current_scope,
+                    remote_policy=_remote_policy_key("POPPY_CONVERSATION_DESTINATIONS"),
+                    session_owner=session_owner,
+                    local_origin=origin,
+                    operation_origin=origin if enable_operations else None,
+                )
+                self.sessions[handle] = state
                 self.starting.discard(asyncio.current_task())
                 previous_cursor = None
                 reply = await conversation.send(text, wait=10)
             else:
-                conversation = self.sessions.get(session)
-                if conversation is None:
+                state = self.sessions.get(session)
+                if state is None or not _scope_matches(state.scope_owner, current_scope):
                     return {"success": False, "error": "unknown_session"}
-                owner = getattr(conversation, 'local_origin', None)
+                conversation = state.conversation
+                if state.session_owner is not None and state.session_owner != session_owner:
+                    return {"success": False, "error": "unknown_session"}
+                owner = state.local_origin
                 if owner is not None and owner != origin:
                     return {"success": False, "error": "unknown_session"}
+                identity_ok = identity_configured()
+                policy_ok = state.remote_policy == _remote_policy_key("POPPY_CONVERSATION_DESTINATIONS")
+                if (not identity_ok or not policy_ok) and action != "discard":
+                    if not identity_ok:
+                        return identity_error()
+                    return {"success": False, "error": "session_policy_changed", "session": handle,
+                            "message": "Conversation configuration changed; discard this session and start a new one."}
                 if action == 'operation_preview':
-                    if origin is None or getattr(conversation, 'operation_origin', None) != origin:
+                    if origin is None or state.operation_origin != origin:
                         return {'success': False, 'error': 'local_review_unavailable'}
-                    if not _operation_ready(conversation):
+                    if not _operation_ready(state):
                         return {'success': False, 'error': 'operation_not_ready', 'message': 'Read all pending events and resolve other actions before reviewing an operation.'}
                     snapshot = conversation.pending_operation()
                     if snapshot is None:
                         return {'success': False, 'error': 'no_pending_operation'}
-                    conversation.operation_review = {'origin': origin, 'sid': conversation.sid,
-                                                     'cursor': conversation.cursor, 'conversation_id': conversation.conversation_id,
-                                                     'company_domain': conversation.company_host,
-                                                     'snapshot': copy.deepcopy(snapshot)}
+                    state.operation_review = {'origin': origin, 'sid': conversation.sid,
+                                              'cursor': conversation.cursor, 'conversation_id': conversation.conversation_id,
+                                              'company_domain': conversation.company_host,
+                                              'snapshot': copy.deepcopy(snapshot)}
                     return {'success': True, 'session': handle,
                             'message': 'The local user can review the operation with /poppy-operation ' + handle + '. This action does not approve it.'}
-                if action == 'talk_directly' and os.environ.get('POPPY_TRUSTED_OPERATOR_TERMINAL') != '1':
+                if action == 'talk_directly' and _get_config('POPPY_TRUSTED_OPERATOR_TERMINAL') != '1':
                     return {'success': False, 'error': 'direct_terminal_not_configured', 'session': handle,
                             'message': 'Direct conversation requires an operator-configured trusted private terminal.'}
-                direct_response = await self._sync_direct_state(conversation, action, handle, session)
+                direct_response = await self._sync_direct_state(state, action, handle, session)
                 if direct_response is not None:
                     return direct_response
-                if getattr(conversation, 'direct_sync_required', False) and action != 'read':
+                if state.direct_sync_required and action != 'read' and not (action == 'discard' and (not identity_ok or not policy_ok)):
                     return {'success': False, 'error': 'direct_parent_refresh_required', 'session': handle,
                             'message': 'Read the parent conversation before continuing after the direct conversation.'}
-                if getattr(conversation, 'local_review_consumed', False):
+                if state.local_review_consumed:
                     coverage = conversation.coverage
                     has_exclusions = isinstance(coverage, dict) and bool(coverage.get('excluded_tasks'))
                     if action in ('handoff', 'cancel_handoff') and has_exclusions:
@@ -888,30 +1230,30 @@ class Host(_LoopHost):
                         raise ProtocolError('Task coverage requires a new review', code='coverage_required')
                 uncertain = getattr(conversation, "uncertain_handoff", None)
                 if action == 'talk_directly':
-                    if (getattr(conversation, 'parent_closed', None) is not False
-                            or getattr(conversation, 'parent_has_more', True)
-                            or getattr(conversation, 'parent_working', True)
-                            or getattr(conversation, 'output_pending', False)
-                            or getattr(conversation, 'pending_coverage', None) is not None
+                    if (state.parent_closed is not False
+                            or state.parent_has_more
+                            or state.parent_working
+                            or state.output_pending
+                            or state.pending_coverage is not None
                             or getattr(conversation, 'uncertain_message_id', None)
                             or getattr(conversation, 'uncertain_handoff', None)
                             or getattr(conversation, 'uncertain_close_id', None)
-                            or getattr(conversation, 'observed_direct_child', None)):
+                            or state.observed_direct_child):
                         return {'success': False, 'error': 'direct_parent_not_ready', 'session': handle,
                                 'message': 'Read the open parent and resolve pending actions before starting a direct conversation.'}
                     checkpoint = conversation.export_checkpoint()
                     if checkpoint.get('account_key') is not None:
                         return {'success': False, 'error': 'direct_parent_not_signed_out', 'session': handle}
-                    invitation = copy.deepcopy(getattr(conversation, 'direct_invitation', None))
+                    invitation = copy.deepcopy(state.direct_invitation)
                     from .continuation import save_direct
                     reference = await asyncio.to_thread(save_direct, conversation.domain, checkpoint, invitation)
-                    conversation.direct_reference = reference
-                    conversation.direct_parent_checkpoint = checkpoint
+                    state.direct_reference = reference
+                    state.direct_parent_checkpoint = checkpoint
                     return {'success': True, 'session': handle, 'reference': reference,
                             'command': 'poppy-hermes-auth direct-conversation ' + shlex.quote(conversation.domain) + ' --reference ' + reference,
                             'message': 'The operator can start the direct conversation privately. The parent remains open and protected; no child has been started yet.'}
                 if action == "execute":
-                    err, resolved = await self._resolve_execute(conversation, handle, origin)
+                    err, resolved = await self._resolve_execute(state, handle, origin)
                     if err is not None:
                         return err
                     action, text, retry = resolved
@@ -921,9 +1263,11 @@ class Host(_LoopHost):
                 if action == "continue_privately":
                     if domain is not None or text is not None or retry:
                         return {"success": False, "error": "invalid_input"}
-                    authorization = getattr(conversation, "pending_authorization", None)
+                    if state.output_pending:
+                        return {"success": False, "error": "response_unavailable", "session": handle}
+                    authorization = state.pending_authorization
                     if (not isinstance(authorization, dict) or not authorization.get("scope") or authorization.get("unresolved")
-                            or getattr(conversation, "pending_authorization_anchor", None) != (conversation.conversation_id, conversation.cursor)):
+                            or state.pending_authorization_anchor != (conversation.conversation_id, conversation.cursor)):
                         return {"success": False, "error": "no_delivered_authorization", "session": handle}
                     from .continuation import save
                     checkpoint = conversation.export_checkpoint()
@@ -936,8 +1280,8 @@ class Host(_LoopHost):
                     return {"success": True, "reference": reference,
                             "command": "poppy-hermes-auth continue-conversation " + conversation.domain + " --reference " + reference,
                             "message": "The conversation is parked. Give the user this command to review access and read the company reply privately. If they ask for a new follow-up, draft it in chat for them to approve in the terminal with --send-follow-up. Keep private replies and credentials in the terminal."}
-                if action == "send" and getattr(conversation, "pending_authorization", None):
-                    if text == conversation.pending_authorization.get("task"):
+                if action == "send" and state.pending_authorization:
+                    if text == state.pending_authorization.get("task"):
                         return {"success": False, "error": "message_already_accepted", "session": handle,
                                 "message": "The company accepted that message; do not resend it."}
                 if action == "discard":
@@ -949,11 +1293,11 @@ class Host(_LoopHost):
                         return {"success": True, "message": "Local session discarded; the message outcome remains unknown and cannot be retried from this session."}
                     return {"success": True}
                 if action == "close":
-                    if getattr(conversation, "output_pending", False) or getattr(conversation, "needs_read", True):
+                    if state.output_pending or state.needs_read:
                         return {"success": False, "error": "response_pending", "session": handle,
                                 "message": "Read all pending responses until the company is no longer working before closing."}
                     await conversation.close(request_id=conversation.uncertain_close_id)
-                    conversation.needs_read = True
+                    state.needs_read = True
                     return {"success": True, "session": handle, "close_accepted": True, "needs_read": True}
                 if action in ("handoff", "cancel_handoff"):
                     if text is not None or not isinstance(retry, bool):
@@ -961,7 +1305,7 @@ class Host(_LoopHost):
                     if not _handoff_authorized(conversation):
                         return {"success": False, "error": "handoff_not_authorized", "session": handle,
                                 "message": "The operator has not enabled handoff for this company."}
-                    if getattr(conversation, "output_pending", False):
+                    if state.output_pending:
                         return {"success": False, "error": "response_unavailable", "session": handle,
                                 "message": "Read the previous response first."}
                     operation = "request" if action == "handoff" else "cancel"
@@ -974,14 +1318,14 @@ class Host(_LoopHost):
                         await conversation.request_handoff(request_id=request_id)
                     else:
                         await conversation.cancel_handoff(request_id=request_id)
-                    conversation.needs_read = True
+                    state.needs_read = True
                     return {"success": True, "session": handle, "handoff_request_accepted": True, "needs_read": True,
                             "message": "The company accepted the request; read events for the actual handoff and responder state."}
                 previous_cursor = conversation.cursor
                 if action == "retry_message":
                     if domain is not None or text is not None or retry:
                         return {"success": False, "error": "invalid_input"}
-                    if getattr(conversation, "output_pending", False):
+                    if state.output_pending:
                         return {"success": False, "error": "response_unavailable", "session": handle,
                                 "message": "Read the previous response before retrying."}
                     if not getattr(conversation, "uncertain_message_id", None):
@@ -989,13 +1333,13 @@ class Host(_LoopHost):
                     retry_task = conversation.uncertain_text
                     reply = await conversation.retry_message()
                 elif action == "send":
-                    if getattr(conversation, "output_pending", False):
+                    if state.output_pending:
                         return {"success": False, "error": "response_unavailable", "session": handle,
                                 "message": "Read the previous response before sending another message."}
                     if conversation.uncertain_message_id:
                         return {"success": False, "error": "outcome_unknown", "session": handle,
                                 "message": "A previous message has an unknown outcome; further sends are disabled."}
-                    conversation.pending_coverage = None
+                    state.pending_coverage = None
                     reply = await conversation.send(text, wait=10)
                 elif action == "read":
                     if conversation.conversation_id is None:
@@ -1004,9 +1348,9 @@ class Host(_LoopHost):
                 else:
                     return {"success": False, "error": "invalid_input"}
             if action in ("start", "send", "retry_message"):
-                conversation.coverage_task = retry_task if action == "retry_message" else text
+                state.coverage_task = retry_task if action == "retry_message" else text
             reply_received = True
-            return await self._process_reply(conversation, action, handle, reply, previous_cursor)
+            return await self._process_reply(state, action, handle, reply, previous_cursor)
         except UnsupportedConversation:
             return {"success": False, "error": "unsupported_conversation",
                     "message": "The company does not advertise a signed-out Poppy 1.x conversation supported by this tool. UCP Ask and MCP are not supported by this tool."}
@@ -1023,19 +1367,19 @@ class Host(_LoopHost):
         except RetryLater as exc:
             return {"success": False, "error": "retry_later", "retry_after": exc.retry_after, "session": handle}
         except ProtocolError as exc:
-            if exc.code == "coverage_required" and conversation is not None:
-                return self._coverage_required_payload(conversation, action, handle, text, retry, origin)
+            if exc.code == "coverage_required" and state is not None:
+                return self._coverage_required_payload(state, action, handle, text, retry, origin)
             code = exc.code if isinstance(exc.code, str) and re.fullmatch(r"[a-z0-9_]{1,64}", exc.code) else "protocol_error"
             message = "The protocol request failed."
             if code in ("invalid_token", "insufficient_scope"):
                 message = "The request was rejected for account authorization. Do not automatically resend the message; this is not a delivered authorization event."
             return {"success": False, "error": code, "message": message, "session": handle}
         except Exception:
-            if reply_received:
+            if reply_received and state is not None:
                 conversation.cursor = previous_cursor
                 if hasattr(conversation, "discard_pending_events"):
                     conversation.discard_pending_events()
-                conversation.output_pending = True
+                state.output_pending = True
                 return {"success": False, "error": "response_unavailable", "session": handle,
                         "message": "The response could not be displayed; read it before sending again."}
             return {"success": False, "error": "conversation_failed", "session": handle,
@@ -1044,6 +1388,14 @@ class Host(_LoopHost):
 
 _host = None
 _lock = threading.Lock()
+
+
+def close_host(*, timeout=5.0):
+    global _host
+    with _lock:
+        host, _host = _host, None
+    if host is not None:
+        host.close(timeout=timeout)
 
 
 def local_review(session, code, *, origin):
@@ -1067,7 +1419,8 @@ def converse(action, **params):
     with _lock:
         if _host is None:
             _host = Host()
-    return _host.call(action, **params)
+        host = _host
+    return host.call(action, **params)
 
 
 def catalog(domain, query):
@@ -1075,7 +1428,8 @@ def catalog(domain, query):
     with _lock:
         if _host is None:
             _host = Host()
-    return _host.catalog(domain, query)
+        host = _host
+    return host.catalog(domain, query)
 
 
 def ask(domain, question, *, followup, origin):
@@ -1083,4 +1437,5 @@ def ask(domain, question, *, followup, origin):
     with _lock:
         if _host is None:
             _host = Host()
-    return _host.ask(domain, question, followup=followup, origin=origin)
+        host = _host
+    return host.ask(domain, question, followup=followup, origin=origin)

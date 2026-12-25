@@ -2,12 +2,11 @@
 import argparse
 import getpass
 import json
-import os
 import sys
 
 from poppy_agent.identity import HostedIdentityClient, IdentityError
 
-from .host import _IDENTITY_VARIABLES, _hosted_identity, identity_configured
+from .host import _IDENTITY_VARIABLES, _get_config, _hosted_identity, identity_configured
 
 
 def main():
@@ -39,9 +38,9 @@ def main():
                 raise
             status = {"status": "not_enrolled"}
         status.pop("user_id", None)
-        source = "environment" if any(os.environ.get(name) for name in _IDENTITY_VARIABLES) else ("hosted" if status.get("status") != "not_enrolled" else "none")
+        source = "environment" if any(_get_config(name) for name in _IDENTITY_VARIABLES) else ("hosted" if status.get("status") != "not_enrolled" else "none")
         print(json.dumps({"hosted": status, "this_process": {"source": source, "configured": identity_configured(),
-                         "single_user_enabled": os.environ.get("POPPY_SINGLE_USER") == "1"}}, indent=2))
+                         "single_user_enabled": _get_config("POPPY_SINGLE_USER") == "1"}}, indent=2))
     except (OSError, ValueError, IdentityError) as exc:
         print(f"Identity operation failed: {exc}", file=sys.stderr)
         return 1

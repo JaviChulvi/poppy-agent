@@ -14,8 +14,9 @@ import time
 import unicodedata
 
 from cryptography.hazmat.primitives import serialization
-from poppy_agent import DiscoveryError, discover_async, _assert_safe_url, _authorize_url, _fetch, _safe_client
-from poppy_agent.oauth import DeviceSignIn, DirectSignIn, OAuthError, Tokens, _url, _scopes
+from poppy_agent import DiscoveryError, discover_async, validate_public_https_url
+from poppy_agent.oauth import (DeviceSignIn, DirectSignIn, OAuthError, Tokens,
+                               fetch_client_metadata, parse_scopes)
 from poppy_agent.openapi import ReadOnlyAPI
 from poppy_agent.session import SignedOutSession
 from .continuation import DirectConsoleError
@@ -113,10 +114,7 @@ def _unpack(data):
 async def _direct_sign_in(company, client_id, signer, authorize, scopes, port):
     if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
         raise ValueError('An explicit loopback port is required')
-    async with _safe_client() as http:
-        metadata, _ = await _fetch(http, client_id, None)
-    if metadata.get('client_id') != client_id or not isinstance(metadata.get('redirect_uris'), list):
-        raise ValueError('Published client metadata is invalid')
+    metadata = await fetch_client_metadata(client_id)
     listener = await DirectLoopback().open(port)
     flow = None
     try:
@@ -132,16 +130,9 @@ async def _direct_sign_in(company, client_id, signer, authorize, scopes, port):
             return
         async def start_browser():
             details = await flow.start(scopes)
-            await _assert_safe_url(details['authorization_url'])
             return details['authorization_url']
         if company.issuer_metadata.get('pushed_authorization_request_endpoint'):
-            company_auth = company.document.get('auth')
-            if isinstance(company_auth, dict) and company_auth.get('disabled') is True:
-                raise OAuthError('sign_in_disabled')
-            if 'authorization_code' not in company.issuer_metadata.get('grant_types_supported', []):
-                raise OAuthError('direct_sign_in_unavailable')
-            if not (_scopes(scopes) - {'offline_access'}):
-                raise ValueError('At least one valid scope is required')
+            flow.preflight(scopes)
             listener.start = start_browser
         else:
             listener.authorization_url = await start_browser()
@@ -229,8 +220,7 @@ async def _disconnect_selected(root, domains):
     if not isinstance(metadata, dict) or metadata.get('issuer') != issuer:
         raise ValueError('Selected issuer metadata is invalid')
     endpoint = metadata['revocation_endpoint']
-    _url(endpoint)
-    await _assert_safe_url(endpoint)
+    await validate_public_https_url(endpoint)
     flow = None
     try:
         for domain in domains:
@@ -245,7 +235,7 @@ async def _disconnect_selected(root, domains):
                     company.issuer_metadata.get('revocation_endpoint') != endpoint):
                 raise ValueError('Selected issuer metadata does not match')
             if selected_authorize is not None:
-                await _authorize_url(endpoint, selected_authorize)
+                await validate_public_https_url(endpoint, authorize_url=selected_authorize)
             pending = stored.get('cleanup_pending')
             if pending is not None:
                 if (not isinstance(pending, dict) or pending.get('issuer') != issuer or pending.get('client_id') != client_id
@@ -380,7 +370,7 @@ async def _run_sign_in(action, company, client_id, signer, pairwise_user_id, aut
 async def _run_mcp_read(company, client_id, signer, pairwise_user_id, flow, domain, scopes, api_index, root, path, stored):
     from poppy_agent.mcp import MCPClient
     from .mcp import _bound_tools
-    required = _scopes(scopes)
+    required = parse_scopes(scopes)
     if not required:
         raise ValueError('Explicit scopes are required')
     token = _unpack(stored)
@@ -577,7 +567,7 @@ async def run(action, domain, scopes, *, operation=None, api_index=0, port=None,
     if reference and action not in ('sign-in', 'direct-sign-in', 'continue-conversation', 'direct-conversation'):
         raise ValueError('Reference is not valid for this action')
     if replace or (reference and action in ('sign-in', 'direct-sign-in')):
-        desired = _scopes(scopes)
+        desired = parse_scopes(scopes)
     if same_account:
         if action != 'disconnect':
             raise ValueError('Same-account selection requires disconnect')
@@ -616,7 +606,7 @@ async def run(action, domain, scopes, *, operation=None, api_index=0, port=None,
                     or not isinstance(authorization.get('task'), str) or not authorization['task']
                     or not isinstance(authorization.get('scope'), str)):
                 raise ValueError('A matching unbound authorization event is required')
-            fresh_required = _scopes(authorization['scope'].split())
+            fresh_required = parse_scopes(authorization['scope'].split())
             prior_scopes = _unpack(stored).grant_scopes if replace and stored is not None else frozenset()
             if not fresh_required <= desired or not desired <= fresh_required | prior_scopes:
                 raise ValueError('Requested scopes must cover the event and may retain only prior grant scopes')
@@ -781,7 +771,7 @@ def _finalize_continuation_page(page, conversation, receipt, data, authorization
         return
     if requests:
         event = requests[0]
-        _scopes(event['scope'].split())
+        parse_scopes(event['scope'].split())
         if not isinstance(event.get('error'), str) or not isinstance(event.get('id'), str):
             raise ValueError('Invalid account authorization event')
         data['authorization'] = {**authorization, 'scope': event['scope'],
@@ -874,7 +864,7 @@ async def _continue_locked(root, path, domain, reference, complete, lock_fd, sen
         if send_follow_up and (not os.isatty(0) or not os.isatty(1)):
             raise ValueError('Follow-up requires a private interactive terminal')
         authorization = data['authorization']
-        required = _scopes(authorization['scope'].split())
+        required = parse_scopes(authorization['scope'].split())
         client_id, signer, pairwise, conversation_authorize = _identity(domain)
         _, _, _, auth_authorize = _identity(domain, destinations_env='POPPY_AUTH_DESTINATIONS')
         async with SignedOutConversation(domain, client_id=client_id, pairwise_user_id=pairwise,
@@ -1115,20 +1105,65 @@ def _show_feedback_alternative(result):
         print('Alternative was shortened; some instructions or references may be omitted.')
 
 
-def main():
+def _build_parser():
     parser = argparse.ArgumentParser(description='Manage Poppy sign-in from a private operator terminal')
-    parser.add_argument('action', choices=('sign-in', 'direct-sign-in', 'status', 'refresh', 'disconnect', 'forget', 'read', 'mcp-read', 'cleanup', 'feedback', 'continue-conversation', 'direct-conversation'))
-    parser.add_argument('domain')
-    parser.add_argument('--scope', action='append', default=[])
-    parser.add_argument('--operation')
-    parser.add_argument('--api-index', type=int, default=0)
-    parser.add_argument('--port', type=int)
-    parser.add_argument('--same-account', action='append', default=[], metavar='DOMAIN', help='also disconnect this explicitly selected same-account domain')
-    parser.add_argument('--replace', action='store_true', help='replace an existing grant after confirming the same account')
-    parser.add_argument('--reference', help='private continuation reference')
-    parser.add_argument('--complete', action='store_true', help='delete the local continuation reference after confirmation')
-    parser.add_argument('--direct', choices=('open', 'read', 'send', 'close'), help='perform one direct child action')
-    parser.add_argument('--send-follow-up', action='store_true', help='review and send an agent-authored account follow-up')
+    parser.set_defaults(scope=[], operation=None, api_index=0, port=None, same_account=[],
+                        replace=False, reference=None, complete=False, send_follow_up=False, direct=None)
+    sub = parser.add_subparsers(dest='action', required=True)
+
+    for name, help_text in (
+        ('status', 'Inspect local credential status for a company'),
+        ('refresh', 'Refresh the stored credential for a company'),
+        ('forget', 'Delete local credential state without remote revocation'),
+        ('cleanup', 'Revoke a pending previous or replacement credential'),
+        ('feedback', 'Submit one host-reviewed unmet-task feedback report'),
+    ):
+        p = sub.add_parser(name, help=help_text)
+        p.add_argument('domain')
+
+    p_sign_in = sub.add_parser('sign-in', help='Sign in with OAuth device authorization')
+    p_sign_in.add_argument('domain')
+    p_sign_in.add_argument('--scope', action='append', default=[])
+    p_sign_in.add_argument('--replace', action='store_true', help='replace an existing grant after confirming the same account')
+    p_sign_in.add_argument('--reference', help='private continuation reference')
+
+    p_direct_sign_in = sub.add_parser('direct-sign-in', help='Sign in with browser OAuth authorization code + loopback')
+    p_direct_sign_in.add_argument('domain')
+    p_direct_sign_in.add_argument('--port', type=int, default=None, help='explicit registered loopback listener port')
+    p_direct_sign_in.add_argument('--scope', action='append', default=[])
+    p_direct_sign_in.add_argument('--replace', action='store_true', help='replace an existing grant after confirming the same account')
+    p_direct_sign_in.add_argument('--reference', help='private continuation reference')
+
+    p_disconnect = sub.add_parser('disconnect', help='Revoke the stored credential for one or more same-account domains')
+    p_disconnect.add_argument('domain')
+    p_disconnect.add_argument('--same-account', action='append', default=[], metavar='DOMAIN', help='also disconnect this explicitly selected same-account domain')
+
+    p_read = sub.add_parser('read', help='Perform one reviewed signed-in OpenAPI GET read')
+    p_read.add_argument('domain')
+    p_read.add_argument('--operation')
+    p_read.add_argument('--api-index', type=int, default=0)
+
+    p_mcp = sub.add_parser('mcp-read', help='Perform one reviewed signed-in MCP tool read')
+    p_mcp.add_argument('domain')
+    p_mcp.add_argument('--scope', action='append', default=[])
+    p_mcp.add_argument('--api-index', type=int, default=0)
+
+    p_cont = sub.add_parser('continue-conversation', help='Continue a parked conversation privately')
+    p_cont.add_argument('domain')
+    p_cont.add_argument('--reference', help='private continuation reference')
+    p_cont.add_argument('--complete', action='store_true', help='delete the local continuation reference after confirmation')
+    p_cont.add_argument('--send-follow-up', action='store_true', help='review and send an agent-authored account follow-up')
+    p_cont.add_argument('--direct', choices=('open', 'read', 'send', 'close'), help='perform one direct child action')
+
+    p_dir = sub.add_parser('direct-conversation', help='Run a private operator-authored direct conversation')
+    p_dir.add_argument('domain')
+    p_dir.add_argument('--reference', help='private continuation reference')
+
+    return parser
+
+
+def main():
+    parser = _build_parser()
     args = parser.parse_args()
     if not os.isatty(0) or not os.isatty(1):
         parser.error('Use a private interactive terminal')

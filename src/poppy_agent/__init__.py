@@ -134,6 +134,11 @@ async def _assert_safe_url(url: str, authorize_url: Callable[[str], bool] | None
     await _authorize_url(url, authorize_url)
 
 
+async def validate_public_https_url(url: str, *, authorize_url: Callable[[str], bool] | None = None) -> None:
+    """Validate that *url* is a public HTTPS URL and passes *authorize_url*."""
+    await _assert_safe_url(url, authorize_url=authorize_url)
+
+
 async def _authorize_url(url, authorize_url):
     if authorize_url is not None:
         try:
