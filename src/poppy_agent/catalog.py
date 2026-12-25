@@ -236,8 +236,10 @@ async def _cached_schema_registry(client, roots):
                 _registry_pending[key] = concurrent.futures.Future()
             pending = _registry_pending[key]
         if not owner:
+            wrapped = asyncio.wrap_future(pending)
+            wrapped.add_done_callback(lambda fut: None if fut.cancelled() else fut.exception())
             try:
-                return await asyncio.shield(asyncio.wrap_future(pending))
+                return await asyncio.shield(wrapped)
             except _OwnerCancelled:
                 continue
         outcome: tuple[bool, Any] = (False, None)

@@ -5,9 +5,9 @@ import copy
 import json
 import secrets
 import sys
-from typing import Any
+from typing import Any, TypeGuard
 
-from poppy_agent.conversation import ProtocolError, SignedOutConversation
+from poppy_agent.conversation import EventPage, ProtocolError, SignedOutConversation
 
 from .auth import _identity
 from .continuation import DirectConsoleError
@@ -50,6 +50,25 @@ async def _review(conversation, task, *, operation=None):
     return True
 
 
+def _is_event_page(page: Any) -> TypeGuard[EventPage]:
+    return isinstance(page, EventPage) or (hasattr(page, 'closed') and hasattr(page, 'has_more') and hasattr(page, 'working'))
+
+
+def _initial_child_checkpoint(child: Any, parent_checkpoint: dict[str, Any]) -> dict[str, Any]:
+    return {
+        'version': 1,
+        'domain': child.domain,
+        'client_id': child.client_id,
+        'issuer': child.issuer,
+        'endpoint': child.endpoint,
+        'user_id': child.user_id,
+        'account_key': None,
+        'conversation_id': child.conversation_id,
+        'cursor': None,
+        'protocol_version': getattr(child, 'selected_version', parent_checkpoint['protocol_version']),
+    }
+
+
 def _delivered(conversation, page, *, account_bound=False):
     data = page.model_dump(mode='json', exclude_none=True)
     rendered = json.dumps(data, ensure_ascii=True, allow_nan=False)
@@ -79,15 +98,17 @@ async def _read(conversation, receipt):
         return False
     status = receipt.data.get('status')
     next_status = 'draining' if closed else status
+    clear_read = (receipt.data.get('intent') or {}).get('operation') == 'read'
+    extra = {'intent': None} if clear_read else {}
     if status not in ('closing', 'draining'):
-        _save(receipt, status=next_status, child_checkpoint=conversation.export_checkpoint())
+        _save(receipt, status=next_status, child_checkpoint=conversation.export_checkpoint(), **extra)
     else:
         # A resumed closing checkpoint has no in-memory accepted-close flag.
         try:
             checkpoint = conversation.export_read_checkpoint()
         except ValueError:
             checkpoint = conversation.export_checkpoint()
-        _save(receipt, status=next_status, child_checkpoint=checkpoint)
+        _save(receipt, status=next_status, child_checkpoint=checkpoint, **extra)
         print('Closure is not yet confirmed; repeat this reference to check again.')
     if closed or getattr(page, 'has_more', False) or getattr(page, 'working', False):
         print('More company response may follow. Use READ before sending or closing.')
@@ -113,7 +134,8 @@ async def run_direct(domain: str, reference: str | None) -> None:
             print('The opening outcome is unknown; the original user text cannot be reconstructed. Do not open another conversation.')
             return
         unknown_send = status == 'open' and (data.get('intent') or {}).get('operation') == 'send'
-        if (data.get('intent') and status not in ('closing', 'opening', 'draining') and not unknown_send) or data.get('parent_notification') == 'sending':
+        awaiting_delivery = status == 'open' and (data.get('intent') or {}).get('operation') == 'read'
+        if (data.get('intent') and status not in ('closing', 'opening', 'draining') and not unknown_send and not awaiting_delivery) or data.get('parent_notification') == 'sending':
             print('A prior request has an unknown outcome. Do not repeat it automatically.')
             return
         client, signer, pairwise, authorize = _identity(domain)
@@ -168,6 +190,17 @@ async def run_direct(domain: str, reference: str | None) -> None:
                             print('The company rejected the opening:', exc.code, '; refresh the parent before trying again.')
                             return
                         raise
+                    if not _is_event_page(page):
+                        # POST was accepted with a valid child ID; persist it before polling so a
+                        # failed follow-up GET resumes via strict read rather than stranding the open.
+                        _save(
+                            receipt,
+                            status='open',
+                            child_id=child.conversation_id,
+                            child_checkpoint=_initial_child_checkpoint(child, data['parent_checkpoint']),
+                            intent={'operation': 'read', 'id': request_id},
+                        )
+                        page = await child.read_events(wait=10, allow_cursor_replay=False)
                     _delivered(child, page)
                     state = ('draining' if page.has_more or page.working else 'closed_confirmed') if page.closed else 'open'
                     _save(receipt, status=state, child_id=child.conversation_id,
@@ -195,6 +228,12 @@ async def run_direct(domain: str, reference: str | None) -> None:
                         print('A prior send has an unknown outcome. It will not be resent; only a strict read is available.')
                     await _read(child, receipt)
                     return
+                if awaiting_delivery:
+                    ready = await _read(child, receipt)
+                    if receipt.data.get('status') == 'closed_confirmed':
+                        return
+                    await _loop(child, receipt, ready=ready)
+                    return
                 await _loop(child, receipt, ready=False)
 
 
@@ -214,6 +253,10 @@ async def _loop(child, receipt, *, ready):
             request_id = secrets.token_urlsafe(24)
             _save(receipt, intent={'operation': 'send', 'id': request_id})
             page = await child.send_user(text, message_id=request_id)
+            if not _is_event_page(page):
+                # POST was accepted; distinguish awaiting delivery from an unknown send outcome.
+                _save(receipt, intent={'operation': 'read', 'id': request_id})
+                page = await child.read_events(wait=10, allow_cursor_replay=False)
             _delivered(child, page)
             if page.closed and not page.has_more and not page.working:
                 _save(receipt, status='closed_confirmed', intent=None)

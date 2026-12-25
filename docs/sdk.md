@@ -85,7 +85,7 @@ from poppy_agent.conversation import (
 
 `SignedOutConversation` supports Poppy 1.0 signed-out and account-attached conversations, reusing a validated `company: DiscoveryResult | None` snapshot when provided:
 
-- `await conv.send(text, *, wait=10, context=None, ...)`: starts or continues a conversation, returning an `EventPage`. Passing `wait=None` omits the `wait` query parameter; a successful non-blocking response may contain only `conversation_id` without events or cursor fields, in which case callers poll via `await conv.read_events(wait=...)`.
+- `await conv.send(text, *, wait=10, context=None, ...) -> Response`: starts or continues a conversation, returning an `EventPage` (subclass of `Response`) or a bare `Response`. Passing `wait=None` omits the `wait` query parameter; a successful non-blocking response may contain only `conversation_id` without events or cursor fields, in which case callers poll via `await conv.read_events(wait=...)`.
 - `conv.acknowledge_events()`: confirms host delivery of the pending event page and permits checkpointing (and subsequent operation approval) when other conversation conditions are satisfied.
 - `conv.export_checkpoint()` / `conv.export_read_checkpoint()` and `conv.resume_checkpoint(checkpoint)`: export typed `ConversationCheckpoint` snapshots and restore them on a freshly entered `SignedOutConversation` instance (`Mapping[str, Any]`).
 - **Operations v3** (`enable_operations=True`): inspect `conv.pending_operation()`, present the exact operation summary and `terms` to the user, and call `await conv.approve_operation(operation_id, revision, authorize=callback, input_type=..., reference=...)` (supported in both signed-out and signed-in conversations, surviving `session_ended` rotation).
@@ -117,7 +117,7 @@ from poppy_agent.oauth import (
 ## OpenAPI, MCP, UCP & Directory Search
 
 - **`poppy_agent.openapi` (`ReadOnlyAPI`):** loads an advertised OpenAPI document, filters strictly to read-only `GET` operations, and supports both anonymous (`await api.get(operation_id, parameters=...)`) and signed-in (`await api.signed_in_get(operation_id, tokens, parameters=..., authorize_account=...)`) calls on sessions without `enable_operations=True`.
-- **`poppy_agent.mcp` (`MCPClient`):** connects to a company's Streamable HTTP MCP endpoint, supports optional signed-in accounts (`account_resource()`, `attach_account(tokens, required_scopes=..., authorize_account=...)` with subset scope checks and RFC 9728 resource binding), enforces an explicit host-provided `authorize_tool(endpoint, tool_name, arguments)` callback on every call, and supports Poppy Operations v3 over MCP `2026-07-28` (`_meta`, argument/revision binding, `pending_operation()`, `approve_operation(...)`).
+- **`poppy_agent.mcp` (`MCPClient`, `OperationOutcomeUnknown`):** connects to a company's Streamable HTTP MCP endpoint, supports optional signed-in accounts (`account_resource()`, `attach_account(tokens, required_scopes=..., authorize_account=...)` with subset scope checks and RFC 9728 resource binding), enforces an explicit host-provided `authorize_tool(endpoint, tool_name, arguments)` callback on every call, and supports Poppy Operations v3 over MCP `2026-07-28` (`_meta`, argument/revision binding, `pending_operation()`, `approve_operation(...)`, `retry_operation()`). Requires `enable_operations=True` on both `SignedOutSession` and `MCPClient`.
 - **`poppy_agent.ask` (`ask_business`, `AskContinuation`):** executes UCP Ask queries and preserves single-use typed multi-turn continuation state via `AskContinuation`.
 - **`poppy_agent.catalog` (`search_catalog`):** executes UCP Catalog searches with Draft 2020-12 JSON Schema validation.
 - **`poppy_agent.search` (`search`, `SearchError`):** queries a caller-configured Poppy directory endpoint.
@@ -142,7 +142,8 @@ PoppyError
     ├── OutcomeUnknown           (message_id)
     ├── CloseOutcomeUnknown      (request_id)
     ├── HandoffOutcomeUnknown    (action, request_id)
-    └── FeedbackOutcomeUnknown
+    ├── FeedbackOutcomeUnknown
+    └── OperationOutcomeUnknown  (operation_id, revision, also ProtocolError)
 ```
 
 When catching `OutcomeUnknownError` (or `OAuthError` with `exc.code == "refresh_outcome_unknown"`), **never blindly send a new request or discard stored credentials** — inspect the exception (`message_id` / `request_id` / `tokens.refresh_status`) and require explicit host/operator recovery.

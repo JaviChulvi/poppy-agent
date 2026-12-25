@@ -2,7 +2,8 @@
 
 Usage:
     python examples/discover_company.py vtc.com
-    python examples/discover_company.py vtc.com --ucp --json
+    python examples/discover_company.py vtc.com --json
+    python examples/discover_company.py ucp-merchant.example --ucp --json  # requires advertised UCP v1
 """
 from __future__ import annotations
 

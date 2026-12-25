@@ -1,16 +1,17 @@
 """Untrusted Ask results and locally bound conversation continuations."""
 
 import copy
-import re
 import threading
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Literal, TypedDict, cast
 
+from . import (
+    _parse_rfc3339,
+)
 from .conversation import _is_https_link
 
-_RFC3339 = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$")
 _TOKEN = object()
 
 
@@ -134,11 +135,8 @@ def parse_ask_response(data, *, binding):
             raise ValueError("Invalid Ask conversation")
         expires = None
         if "expires_at" in conversation:
-            value = conversation["expires_at"]
-            if not isinstance(value, str) or not _RFC3339.fullmatch(value):
-                raise ValueError("Invalid Ask conversation expiry")
             try:
-                expires = datetime.fromisoformat(value.replace("Z", "+00:00"))
+                expires = _parse_rfc3339(conversation["expires_at"])
             except ValueError as exc:
                 raise ValueError("Invalid Ask conversation expiry") from exc
         continuation = AskContinuation(_TOKEN, conversation["id"], expires, binding)

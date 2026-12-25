@@ -6,7 +6,7 @@ The SDK and Hermes plugin are separate Apache-2.0 distributions. Both TestPyPI a
 
 - Never bump versions on regular feature/fix PRs.
 - Bump only in an explicit release PR when asked to cut a release: while on `0.x`, bump patch (`0.1.1`) for fixes and minor (`0.2.0`) for new features or breaking changes; never reuse a version already uploaded to PyPI.
-- Keep `poppy-hermes`'s SDK floor (`poppy-agent>=...`) at the lowest compatible version, bumping it only when Hermes uses a new SDK API.
+- Keep `poppy-hermes`'s SDK floor (`poppy-agent>=...`) at the lowest compatible version, bumping it only when Hermes uses a new SDK API, and keep `integrations/hermes-plugin/plugin.yaml` (`version` and `python_dependencies`) synchronized with `integrations/hermes/pyproject.toml`.
 
 ## First-time setup
 
@@ -15,7 +15,7 @@ The SDK and Hermes plugin are separate Apache-2.0 distributions. Both TestPyPI a
 
 ## Release from main
 
-1. Check the versions and the Hermes SDK dependency range in both `pyproject.toml` files. Confirm **Distribution tests** passed for the chosen main commit. Review the package contents, public descriptions and license files.
+1. Check the versions and dependency ranges in `pyproject.toml`, `integrations/hermes/pyproject.toml`, and `integrations/hermes-plugin/plugin.yaml`. Confirm **Distribution tests** passed for the chosen main commit. Review the package contents, public descriptions and license files.
 2. Open **Actions → Publish Python packages → Run workflow** on `main`. Leave `staged_run` blank to upload to TestPyPI. The workflow builds and checks both wheels and source distributions, installs the wheels, uploads the SDK, verifies its SHA-256 digests and a clean single-index SDK install from the destination index, then uploads and verifies Hermes.
 3. Inspect the TestPyPI project pages and try the staged wheels. To use a fresh environment, install the SDK's declared third-party dependencies from PyPI, then install both explicitly versioned wheels using `--index-url https://test.pypi.org/simple/ --no-deps --only-binary=:all:`. Run `python -m pip check` and verify that Hermes can enable the plugin. Known-domain discovery requires no directory URL.
 4. To approve production publication, dispatch the same workflow on the same main commit and supply the successful staging **run ID** as `staged_run`. The job checks the run, retrieves its archived files, and compares them against TestPyPI before uploading those bytes to PyPI. Record the run IDs and verify a clean install from PyPI. If main moved or the artifact expired, select a new release candidate and stage it first, using fresh versions if the files changed.

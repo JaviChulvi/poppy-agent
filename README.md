@@ -22,12 +22,12 @@ poppy discover vtc.com
 ```
 
 ```python
-from poppy_agent import PoppyError, discover
+from poppy_agent import DiscoveryError, discover
 
 try:
     company = discover("vtc.com")
     print(company.protocol_version, ascii(company.organization["name"]), list(company.interfaces))
-except PoppyError as exc:
+except DiscoveryError as exc:
     print("Discovery failed:", ascii(str(exc)))
 ```
 

@@ -28,6 +28,7 @@ from . import (
     PoppyError,
     _authorize_cross_host,
     _is_https_url,
+    _parse_rfc3339,
     _validate_discovery_result,
 )
 
@@ -106,7 +107,7 @@ _POST_REJECTIONS = {
     (409, "conversation_closed"), (409, "direct_conversation_open"),
     (409, "request_id_conflict"), (409, "version_mismatch"),
     (400, "account_preflight_failed"), (400, "account_required"),
-    (401, "invalid_token"), (401, "insufficient_scope"), (403, "insufficient_scope"),
+    (401, "invalid_token"), (401, "insufficient_scope"), (401, "use_dpop_nonce"), (403, "insufficient_scope"),
 }
 
 
@@ -1023,9 +1024,7 @@ class SignedOutConversation:
             if not isinstance(event_id, str) or not _ID.fullmatch(event_id) or not isinstance(event_type, str) or not isinstance(created, str):
                 raise ProtocolError("Invalid event")
             try:
-                timestamp = datetime.fromisoformat(created.replace("Z", "+00:00"))
-                if timestamp.tzinfo is None:
-                    raise ValueError
+                _parse_rfc3339(created)
             except ValueError as exc:
                 raise ProtocolError("Invalid event timestamp") from exc
             required = {"message": ("message",), "state": ("handoff", "responder", "closed"),
@@ -1306,7 +1305,7 @@ class SignedOutConversation:
         input_type: str | None = "typed",
         reference: str | None = None,
         wait: int | None = 10,
-    ) -> EventPage:
+    ) -> Response:
         """Send a user approval only after the host authenticates and displays the terms."""
         from .session import _validate_user_approval_inputs
         preview = self.pending_operation()
@@ -1319,7 +1318,7 @@ class SignedOutConversation:
                                 kind=("agent", None, None), operation_preview=preview,
                                 approval_spec=(operation_id, revision, input_type, reference))
 
-    async def retry_operation(self) -> EventPage:
+    async def retry_operation(self) -> Response:
         """Retry the same uncertain approval message, never a new approval."""
         kind = self.uncertain_send_kind
         if not kind or len(kind) != 4:
@@ -1334,11 +1333,11 @@ class SignedOutConversation:
         context: dict[str, Any] | None = None,
         wait: int | None = 10,
         message_id: str | None = None,
-    ) -> EventPage:
+    ) -> Response:
         """Send agent-authored text, structured data, and/or user context."""
         return await self._send(text, data=data, context=context, wait=wait, message_id=message_id, kind=("agent", None, None))
 
-    async def retry_message(self) -> EventPage:
+    async def retry_message(self) -> Response:
         """Retry the last uncertain signed-out agent message with its original request."""
         return await self._send(None, wait=0, message_id=None, kind=("agent", None, None), retry=True)
 
@@ -1378,7 +1377,7 @@ class SignedOutConversation:
         except (ValueError, ProtocolError, OutcomeUnknown, CloseOutcomeUnknown, HandoffOutcomeUnknown):
             return None
 
-    async def send_user(self, text: str, *, wait: int | None = 10, message_id: str | None = None) -> EventPage:
+    async def send_user(self, text: str, *, wait: int | None = 10, message_id: str | None = None) -> Response:
         """Send the user's own unmodified words; callers must authenticate their source."""
         return await self._send(text, wait=wait, message_id=message_id, kind=("human", None, None))
 
@@ -1390,7 +1389,7 @@ class SignedOutConversation:
         user_requested_event_id: str | None = None,
         wait: int | None = 10,
         request_id: str | None = None,
-    ) -> EventPage:
+    ) -> Response:
         """Start a linked conversation, using only the user's own text when provided."""
         if not isinstance(parent_conversation_id, str) or not _ID.fullmatch(parent_conversation_id):
             raise ValueError("Invalid parent conversation ID")
@@ -1480,7 +1479,7 @@ class SignedOutConversation:
                 else:
                     if (not self._operation_page_ready or not self._operation_delivered or self._read_only
                             or operation_preview is None or approval_spec is None
-                            or not self._ops.is_current(operation_preview, owner=self._operation_owner())):
+                            or not self._ops.is_current(operation_preview, owner=self._operation_owner(), block_if_any_uncertain=True)):
                         raise ValueError("Operation changed or expired")
                     op_id, op_rev, input_type, reference = approval_spec
                     self._approval_expiry = _parse_operation_expiry(operation_preview["expires_at"])

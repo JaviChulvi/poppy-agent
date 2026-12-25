@@ -13,7 +13,7 @@ hermes plugins enable poppy
 python -m pip install . ./integrations/hermes
 ```
 
-Hermes 1.0.6+ requires enabling third-party plugins explicitly (`hermes plugins enable poppy`). An optional Manifest v2 wrapper lives at [`integrations/hermes-plugin/`](https://github.com/JaviChulvi/poppy-agent/tree/main/integrations/hermes-plugin) for `hermes plugins validate` and `hermes plugins doctor`.
+Requires Hermes Agent Manifest v2 / `PluginContext` v2 (`NousResearch/hermes-agent` `main`, post-`v1.0.6`; enable with `hermes plugins enable poppy`; older releases fail closed). Optional wrapper: [`integrations/hermes-plugin/`](https://github.com/JaviChulvi/poppy-agent/tree/main/integrations/hermes-plugin) (`validate` / `doctor`).
 
 ## Tools, commands, and CLIs
 
