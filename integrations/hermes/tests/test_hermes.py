@@ -1,10 +1,43 @@
 import asyncio
+import dataclasses
 import json
-import pytest
-
 import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
 from poppy_agent import DiscoveryError
+
+
+def _write_private_key(tmp_path, content, name="key.pem"):
+    key_dir = tmp_path / "private_keys"
+    key_dir.mkdir(mode=0o700, exist_ok=True)
+    key_dir.chmod(0o700)
+    key_path = key_dir / name
+    key_path.write_bytes(content if isinstance(content, bytes) else content.encode())
+    key_path.chmod(0o600)
+    return key_path
+
+
+def _wrap_state(conversation, **overrides):
+    from poppy_hermes.host import _ConversationState, _current_scope_key, _remote_policy_key
+    fields = {f.name: getattr(conversation, f.name) for f in dataclasses.fields(_ConversationState)
+              if f.name != "conversation" and hasattr(conversation, f.name)}
+    fields.setdefault("scope_owner", _current_scope_key())
+    fields.setdefault("remote_policy", _remote_policy_key("POPPY_CONVERSATION_DESTINATIONS"))
+    fields.update(overrides)
+    return _ConversationState(conversation=conversation, **fields)
+
+
+def _session_ctx(*, platform="local", key="local:test", profile="default"):
+    from types import SimpleNamespace
+    class Context:
+        profile_name = profile
+        def __init__(self):
+            self.tools = {}
+            self.sessions = SimpleNamespace(identity=lambda: {"platform": platform, "key": key, "origin": None})
+        def session_surface(self): return "gateway"
+        def in_delegated_child(self): return False
+        def fork_origin(self): return ""
+        def register_tool(self, **kwargs): self.tools[kwargs["name"]] = kwargs
+    return Context()
 
 
 def test_installed_entry_point_registers_all_tools():
@@ -19,6 +52,9 @@ def test_installed_entry_point_registers_all_tools():
 
     entry.load()(Context())
     assert set(tools) == {"poppy_discover", "poppy_search", "poppy_conversation", "poppy_catalog", "poppy_api", "poppy_mcp", "poppy_ask"}
+    for tool_name, tool in tools.items():
+        assert tool["schema"]["parameters"].get("additionalProperties") is False, f"{tool_name} missing additionalProperties: False"
+    assert "anyOf" not in tools["poppy_search"]["schema"]["parameters"]
     description = tools["poppy_discover"]["schema"]["description"]
     for text in ("do NOT call tools",
                  "poppy-hermes-auth disconnect DOMAIN",
@@ -53,8 +89,7 @@ def test_hermes_session_can_read_after_receipt_and_freezes_after_unknown(monkeyp
     import poppy_hermes.host as hermes
     from poppy_agent.conversation import OutcomeUnknown
     key = ec.generate_private_key(ec.SECP256R1())
-    key_path = tmp_path / "key.pem"
-    key_path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    key_path = _write_private_key(tmp_path, key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
     state = tmp_path / "state"
     for name, value in {"POPPY_SINGLE_USER": "1", "POPPY_CLIENT_ID": "https://agent.example/agent.json",
                         "POPPY_KEY_PATH": str(key_path), "POPPY_KEY_ID": "key", "POPPY_USER_ID": "local-user",
@@ -108,8 +143,7 @@ def test_remote_close_unknown_can_be_retried_and_read(monkeypatch, tmp_path):
     import poppy_hermes.host as hermes
 
     key = ec.generate_private_key(ec.SECP256R1())
-    key_path = tmp_path / "key.pem"
-    key_path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    key_path = _write_private_key(tmp_path, key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
     for name, value in {"POPPY_SINGLE_USER": "1", "POPPY_CLIENT_ID": "https://agent.example/agent.json",
                         "POPPY_KEY_PATH": str(key_path), "POPPY_KEY_ID": "key", "POPPY_USER_ID": "local-user",
                         "POPPY_STATE_DIR": str(tmp_path / "state")}.items():
@@ -205,14 +239,11 @@ def test_retry_message_reuses_original_sdk_request(monkeypatch, followup):
             'closed': False, 'handoff': 'none', 'responder': 'agent'})
     monkeypatch.setattr(poppy_agent, '_safe_client', lambda **kwargs: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
     host = hermes.Host()
-    monkeypatch.setattr(hermes, '_host', host)
-    class Context:
-        def __init__(self): self.tools = {}
-        def register_tool(self, **kwargs): self.tools[kwargs['name']] = kwargs
-    ctx = Context()
+    monkeypatch.setattr(module, 'Host', lambda **kw: host)
+    ctx = _session_ctx()
     module.register(ctx)
     tool = ctx.tools['poppy_conversation']
-    def call(**params): return json.loads(tool['handler'](params))
+    def call(**params): return json.loads(tool['handler'](params, session_id='test-sid'))
     try:
         first = call(action='start', domain='example.com', text='hello')
         handle = first['session']
@@ -262,7 +293,7 @@ def test_message_retry_coverage_review_binds_original_message(monkeypatch, chang
         if changed: conversation.uncertain_message_id = 'different-id'
         return True
     host = hermes.Host(authorize_coverage=approve)
-    host.sessions['handle'] = conversation
+    host.sessions['handle'] = _wrap_state(conversation)
     try:
         pending = host.call('retry_message', session='handle')
         assert pending['error'] == 'coverage_review_required' and pending['task'] == 'original task'
@@ -300,13 +331,13 @@ def test_message_retry_rate_limit_and_undeliverable_reply(monkeypatch):
         def discard_pending_events(self): self.discarded = True
     conversation = Conversation()
     host = hermes.Host()
-    host.sessions['handle'] = conversation
+    host.sessions['handle'] = _wrap_state(conversation)
     try:
         limited = host.call('retry_message', session='handle')
         assert limited['error'] == 'retry_later' and limited['retry_after'] == 30
         assert conversation.uncertain_message_id == 'id' and conversation.calls == 1
         assert host.call('retry_message', session='handle')['error'] == 'response_too_large'
-        assert conversation.output_pending and conversation.cursor == 'before' and conversation.discarded
+        assert host.sessions['handle'].output_pending and conversation.cursor == 'before' and conversation.discarded
         assert host.call('retry_message', session='handle')['error'] == 'response_unavailable'
         assert conversation.calls == 2
     finally:
@@ -345,15 +376,12 @@ def test_handoff_requires_explicit_same_action_retry(monkeypatch, action, operat
         async def read_events(self, **kwargs): return Page()
         async def __aexit__(self, *args): pass
     host = hermes.Host()
-    host.sessions['handle'] = Conversation()
-    monkeypatch.setattr(hermes, '_host', host)
-    class Context:
-        def __init__(self): self.tools = {}
-        def register_tool(self, **kwargs): self.tools[kwargs['name']] = kwargs
-    ctx = Context()
+    host.sessions['handle'] = _wrap_state(Conversation())
+    monkeypatch.setattr(module, 'Host', lambda **kw: host)
+    ctx = _session_ctx()
     module.register(ctx)
     handler = ctx.tools['poppy_conversation']['handler']
-    def call(**params): return json.loads(handler({'session': 'handle', **params}))
+    def call(**params): return json.loads(handler({'session': 'handle', **params}, session_id='test-sid'))
     try:
         assert call(action=action, text='not allowed')['error'] == 'invalid_input'
         assert call(action=action, retry=True)['error'] == 'no_uncertain_handoff'
@@ -367,12 +395,12 @@ def test_handoff_requires_explicit_same_action_retry(monkeypatch, action, operat
         assert len(calls) == 1
         limited = call(action=action, retry=True)
         assert limited['error'] == 'retry_later' and limited['retry_after'] == 30
-        assert host.sessions['handle'].uncertain_handoff == (operation, 'original-id')
+        assert host.sessions['handle'].conversation.uncertain_handoff == (operation, 'original-id')
         accepted = call(action=action, retry=True)
         assert accepted['handoff_request_accepted'] and accepted['needs_read']
         assert calls == [(operation, None), (operation, 'original-id'), (operation, 'original-id')]
         assert call(action='read')['reply']['handoff'] == 'pending'
-        host.sessions['handle'].uncertain_handoff = (operation, 'new-id')
+        host.sessions['handle'].conversation.uncertain_handoff = (operation, 'new-id')
         discarded = call(action='discard')
         assert discarded['success'] and 'remains unknown' in discarded['message']
     finally:
@@ -398,12 +426,12 @@ def test_handoff_retry_survives_coverage_review(monkeypatch):
             self.uncertain_handoff = None
         def approve_task_coverage(self, callback, *, task): assert callback(self.coverage)
     host = hermes.Host(authorize_coverage=lambda *args: True)
-    host.sessions['handle'] = Conversation()
+    host.sessions['handle'] = _wrap_state(Conversation())
     try:
         assert host.call('handoff', session='handle', retry=True)['error'] == 'coverage_review_required'
         result = host.call('execute', session='handle')
         assert result['handoff_request_accepted'] and result['needs_read']
-        assert host.sessions['handle'].calls == ['original-id', 'original-id']
+        assert host.sessions['handle'].conversation.calls == ['original-id', 'original-id']
     finally:
         host.loop.call_soon_threadsafe(host.loop.stop)
         host.thread.join()
@@ -427,7 +455,7 @@ def test_handoff_review_rejects_changed_uncertain_id(monkeypatch):
         conversation.uncertain_handoff = ('request', 'changed-id')
         return True
     host = hermes.Host(authorize_coverage=approve)
-    host.sessions['handle'] = conversation
+    host.sessions['handle'] = _wrap_state(conversation)
     try:
         assert host.call('handoff', session='handle', retry=True)['error'] == 'coverage_review_required'
         assert host.call('execute', session='handle')['error'] == 'coverage_review_stale'
@@ -459,11 +487,11 @@ def test_read_coverage_review_can_continue_while_handoff_unknown(monkeypatch):
             return Page()
         def approve_task_coverage(self, callback, *, task): assert callback(self.coverage)
     host = hermes.Host(authorize_coverage=lambda *args: True)
-    host.sessions['handle'] = Conversation()
+    host.sessions['handle'] = _wrap_state(Conversation())
     try:
         assert host.call('read', session='handle')['error'] == 'coverage_review_required'
         assert host.call('execute', session='handle')['success']
-        assert host.sessions['handle'].uncertain_handoff == ('request', 'original-id')
+        assert host.sessions['handle'].conversation.uncertain_handoff == ('request', 'original-id')
     finally:
         host.loop.call_soon_threadsafe(host.loop.stop)
         host.thread.join()
@@ -479,11 +507,11 @@ def test_handoff_policy_fails_closed_even_on_retry(monkeypatch, policy):
         uncertain_handoff = ('request', 'original-id')
         async def request_handoff(self, **kwargs): pytest.fail('unauthorized handoff sent')
     host = hermes.Host()
-    host.sessions['handle'] = Conversation()
+    host.sessions['handle'] = _wrap_state(Conversation())
     try:
         for retry in (False, True):
             assert host.call('handoff', session='handle', domain='other.example', retry=retry)['error'] == 'handoff_not_authorized'
-        assert host.sessions['handle'].uncertain_handoff == ('request', 'original-id')
+        assert host.sessions['handle'].conversation.uncertain_handoff == ('request', 'original-id')
     finally:
         host.loop.call_soon_threadsafe(host.loop.stop)
         host.thread.join()
@@ -513,8 +541,10 @@ def test_api_reads_skill_only_from_prepared_session_and_redacts_failures(monkeyp
                 raise RetryLater(30)
             return '🦊' * (3000 if name == 'large' else 2000)
         async def __aexit__(self, *args): pass
-    host.sessions['prepared'] = (Session(), object(), None)
-    monkeypatch.setattr(api, '_host', host)
+    from poppy_hermes.host import _current_scope_key, _remote_policy_key
+    monkeypatch.setattr(api, 'identity_configured', lambda: True)
+    host.sessions['prepared'] = (Session(), object(), None, _current_scope_key(), _remote_policy_key('POPPY_API_DESTINATIONS'))
+    monkeypatch.setattr(api, 'APIHost', lambda **kw: host)
     class Context:
         def __init__(self): self.tools = {}
         def register_tool(self, **kwargs): self.tools[kwargs['name']] = kwargs
@@ -604,7 +634,7 @@ def test_page_tool_enforces_operator_urls_and_bounds_output(monkeypatch):
     async def no_openapi(*args, **kwargs): raise AssertionError('unexpected OpenAPI fetch')
     monkeypatch.setattr(api.ReadOnlyAPI, 'load', no_openapi)
     host = api.APIHost()
-    monkeypatch.setattr(api, '_host', host)
+    monkeypatch.setattr(api, 'APIHost', lambda **kw: host)
     class Context:
         def __init__(self): self.tools = {}
         def register_tool(self, **kwargs): self.tools[kwargs['name']] = kwargs
@@ -651,7 +681,13 @@ def test_prepare_page_common_argument_shapes_are_actionable(monkeypatch):
     import poppy_hermes as module
     import poppy_hermes.api as api
     calls = []
-    monkeypatch.setattr(api, 'call_api', lambda action, **kwargs: calls.append((action, kwargs)) or {'success': True, 'session': 's'})
+    host = api.APIHost()
+    class FakeAPI:
+        def call(self, action, **kwargs):
+            calls.append((action, kwargs))
+            return {'success': True, 'session': 's'}
+    monkeypatch.setattr(api, 'APIHost', lambda **kw: FakeAPI())
+    host.close()
     class Context:
         def __init__(self): self.tools = {}
         def register_tool(self, **kwargs): self.tools[kwargs['name']] = kwargs
@@ -791,8 +827,7 @@ def test_hermes_destination_policy_comes_from_operator_environment(monkeypatch, 
     import poppy_hermes.host as hermes
 
     key = ec.generate_private_key(ec.SECP256R1())
-    key_path = tmp_path / 'key.pem'
-    key_path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+    key_path = _write_private_key(tmp_path, key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
                                           serialization.NoEncryption()))
     for name, value in {'POPPY_SINGLE_USER': '1', 'POPPY_CLIENT_ID': 'https://agent.example/client.json',
                         'POPPY_KEY_PATH': str(key_path), 'POPPY_KEY_ID': 'key', 'POPPY_USER_ID': 'user',
@@ -849,14 +884,14 @@ def test_oversized_page_keeps_cursor_and_more_pages_need_read(monkeypatch):
             return Page()
     host = hermes.Host()
     conversation = Conversation()
-    host.sessions["session"] = conversation
+    host.sessions["session"] = _wrap_state(conversation)
     assert host.call("read", session="session")["error"] == "response_too_large"
     assert conversation.cursor == "before"
     assert host.call("close", session="session")["error"] == "response_pending"
     assert host.call("send", session="session", text="next")["error"] == "response_unavailable"
     Page.events = [{"text": "small"}]
     assert host.call("read", session="session")["needs_read"] is True
-    assert conversation.output_pending is False
+    assert host.sessions["session"].output_pending is False
     host.loop.call_soon_threadsafe(host.loop.stop)
     host.thread.join()
 
@@ -877,7 +912,7 @@ def test_hermes_serialization_failure_preserves_cursor_and_blocks_send(monkeypat
             return Page()
     host = hermes.Host()
     conversation = Conversation()
-    host.sessions["session"] = conversation
+    host.sessions["session"] = _wrap_state(conversation)
     try:
         result = host.call("read", session="session")
         assert result["error"] == "response_unavailable" and "untrusted" not in str(result)
@@ -899,7 +934,7 @@ def test_hermes_redacts_untrusted_protocol_error(monkeypatch):
             raise ProtocolError('secret-content')
     host = hermes.Host()
     try:
-        host.sessions['session'] = Conversation()
+        host.sessions['session'] = _wrap_state(Conversation())
         result = host.call('read', session='session')
         assert result['error'] == 'protocol_error'
         assert 'secret-content' not in str(result)
@@ -922,7 +957,7 @@ def test_hermes_reports_rate_limit_without_blocking(monkeypatch):
             raise RetryLater(30)
 
     host = hermes.Host()
-    host.sessions['session'] = Conversation()
+    host.sessions['session'] = _wrap_state(Conversation())
     try:
         reply = host.call('read', session='session')
         assert reply['error'] == 'retry_later' and reply['retry_after'] == 30
@@ -1186,8 +1221,7 @@ def test_catalog_uses_operator_identity_and_separate_destination_policy(monkeypa
     import poppy_hermes.host as hermes
 
     key = ec.generate_private_key(ec.SECP256R1())
-    path = tmp_path / 'key.pem'
-    path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    path = _write_private_key(tmp_path, key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
     for name, value in {'POPPY_SINGLE_USER': '1', 'POPPY_CLIENT_ID': 'https://agent.example/client.json',
                         'POPPY_KEY_PATH': str(path), 'POPPY_KEY_ID': 'key', 'POPPY_USER_ID': 'user',
                         'POPPY_STATE_DIR': str(tmp_path / 'state'), 'POPPY_UCP_PROFILE_URL': 'https://agent.example/.well-known/ucp',
@@ -1230,7 +1264,11 @@ def test_catalog_tool_bounds_output_and_model_inputs(monkeypatch):
     ctx = Context()
     module.register(ctx)
     calls = []
-    monkeypatch.setattr(module, 'catalog', lambda *args: calls.append(args) or {'success': True})
+    class FakeCatalogHost:
+        def catalog(self, *args):
+            calls.append(args)
+            return {'success': True}
+    monkeypatch.setattr(module, 'Host', lambda **kw: FakeCatalogHost())
     handler = ctx.tools['poppy_catalog']
     assert json.loads(handler({'domain': 'shop.example', 'query': 'shoes', 'client_id': 'attacker'}))['success']
     assert calls == [('shop.example', 'shoes')]
@@ -1330,7 +1368,9 @@ def test_hermes_search_uses_sdk_validation(monkeypatch):
         return httpx.Response(200, json={'results': [], 'applied_filters': {'agent_protocol': 'ucp'}})
     monkeypatch.setattr(module, 'search', lambda *args, **kwargs: search(*args, **kwargs, transport=httpx.MockTransport(handler)))
     tool = ctx.tools['poppy_search']
-    assert {'required': ['agent_protocol']} in tool['schema']['parameters']['anyOf']
+    assert 'anyOf' not in tool['schema']['parameters']
+    assert tool['schema']['parameters']['additionalProperties'] is False
+    assert 'Provide query, agent_protocol, or both.' in tool['schema']['description']
     result = json.loads(tool['handler']({'agent_protocol': 'ucp', 'offset': 2}))
     assert result['success'] and result['applied_filters'] == {'agent_protocol': 'ucp'}
     assert 'q' not in requests[0].url.params and requests[0].url.params['offset'] == '2'
@@ -1349,8 +1389,7 @@ def test_pairwise_database_contention_does_not_block_host_loop(monkeypatch, tmp_
     import poppy_hermes.host as hermes
 
     key = ec.generate_private_key(ec.SECP256R1())
-    key_path = tmp_path / 'key.pem'
-    key_path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    key_path = _write_private_key(tmp_path, key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
     state = tmp_path / 'state'
     state.mkdir(mode=0o700)
     db = state / 'pairwise.sqlite3'
@@ -1512,13 +1551,17 @@ def test_conversation_start_routes_only_supported_protocol(monkeypatch, version,
         tools = {}
         def register_tool(self, **kwargs):
             self.tools[kwargs["name"]] = kwargs
-    ctx = Context()
+    ctx = _session_ctx()
     module.register(ctx)
     company = SimpleNamespace(protocol_version=version, interfaces={"agent": {"protocols": protocols}})
     monkeypatch.setattr(module, "discover", lambda domain: company)
     calls = []
-    monkeypatch.setattr(module, "converse", lambda *args, **kwargs: calls.append((args, kwargs)) or {"success": True})
-    result = json.loads(ctx.tools["poppy_conversation"]["handler"]({"action": "start", "domain": "example.com", "text": "hello"}))
+    class FakeHost:
+        def call(self, action, **kwargs):
+            calls.append(((action,), kwargs))
+            return {"success": True}
+    monkeypatch.setattr(module, "Host", lambda **kw: FakeHost())
+    result = json.loads(ctx.tools["poppy_conversation"]["handler"]({"action": "start", "domain": "example.com", "text": "hello"}, session_id="test-sid"))
     assert bool(calls) is supported
     assert result["success"] is supported
     if not supported:
@@ -1574,8 +1617,7 @@ def test_configured_start_discovers_once_through_sdk(monkeypatch, tmp_path, kind
     from cryptography.hazmat.primitives import serialization
 
     key = ec.generate_private_key(ec.SECP256R1())
-    key_path = tmp_path / 'key.pem'
-    key_path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    key_path = _write_private_key(tmp_path, key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
     for name, value in {'POPPY_SINGLE_USER': '1', 'POPPY_CLIENT_ID': 'https://agent.example/agent.json',
                         'POPPY_KEY_PATH': str(key_path), 'POPPY_KEY_ID': 'key', 'POPPY_USER_ID': 'local',
                         'POPPY_STATE_DIR': str(tmp_path / 'state')}.items():
@@ -1597,22 +1639,18 @@ def test_configured_start_discovers_once_through_sdk(monkeypatch, tmp_path, kind
     monkeypatch.setattr(poppy_agent, '_safe_client', lambda **kwargs: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
     monkeypatch.setattr(module, 'discover', lambda domain: pytest.fail('unexpected adapter discovery'))
     host = hermes.Host()
-    monkeypatch.setattr(hermes, '_host', host)
+    monkeypatch.setattr(module, 'Host', lambda **kw: host)
     if kind == 'limit':
         host.sessions.update({str(i): object() for i in range(32)})
-    class Context:
-        tools = {}
-        def register_tool(self, **kwargs):
-            self.tools[kwargs['name']] = kwargs
-    ctx = Context()
+    ctx = _session_ctx()
     module.register(ctx)
     try:
-        result = json.loads(ctx.tools['poppy_conversation']['handler']({'action': 'start', 'domain': 'example.com', 'text': 'hello'}))
+        result = json.loads(ctx.tools['poppy_conversation']['handler']({'action': 'start', 'domain': 'example.com', 'text': 'hello'}, session_id='test-sid'))
         assert result.get('error') == expected
         assert len(discoveries) == calls
         if kind == 'supported':
             assert result['success']
-            assert host.call('discard', session=result['session'])['success']
+            assert json.loads(ctx.tools['poppy_conversation']['handler']({'action': 'discard', 'session': result['session']}, session_id='test-sid'))['success']
 
     finally:
         host.loop.call_soon_threadsafe(host.loop.stop)
@@ -1678,7 +1716,7 @@ def test_conversation_skill_hint_preserves_near_limit_coverage(monkeypatch):
         async def send(self, *args, **kwargs):
             raise ProtocolError('review', code='coverage_required')
     host = hermes.Host()
-    host.sessions['session'] = Conversation()
+    host.sessions['session'] = _wrap_state(Conversation())
     try:
         result = host.call('send', session='session', text='test')
         assert result['error'] == 'coverage_review_required'
@@ -1711,7 +1749,7 @@ def test_conversation_review_is_delivered_current_and_replaced(monkeypatch):
         handle = result['session']
         assert result['error'] == 'coverage_too_large'
         assert host.call('execute', session=handle)['error'] == 'no_pending_coverage'
-        conversation = host.sessions[handle]
+        conversation = host.sessions[handle].conversation
         conversation.coverage = {'excluded_tasks': [{'task': 'Close account'}]}
         assert host.call('send', session=handle, text='first task')['error'] == 'coverage_review_required'
         conversation.sid = 'second'
@@ -1894,8 +1932,9 @@ def test_api_inspection_tool_returns_published_scopes_without_identity(monkeypat
     for key in ('POPPY_CLIENT_ID', 'POPPY_KEY_PATH', 'POPPY_KEY_ID', 'POPPY_USER_ID', 'POPPY_SINGLE_USER'):
         monkeypatch.delenv(key, raising=False)
     host = object.__new__(module.APIHost)
-    host.lock, host.sessions = asyncio.Lock(), {}
-    monkeypatch.setattr(module, 'call_api', lambda action, **kw: asyncio.run(host._call(action, **kw)))
+    host.lock, host.sessions, host.profile_name = asyncio.Lock(), {}, None
+    host.call = lambda action, **kw: asyncio.run(host._call(action, **kw))
+    monkeypatch.setattr(module, 'APIHost', lambda **kw: host)
     class Context:
         tools = {}
         def register_tool(self, **kwargs): self.tools[kwargs['name']] = kwargs
@@ -2054,8 +2093,7 @@ def test_private_continuation_requires_delivered_event_and_parks_handle(monkeypa
     import poppy_hermes.host as host_module
     from poppy_hermes.continuation import claim
     key = ec.generate_private_key(ec.SECP256R1())
-    key_path = tmp_path / 'key.pem'
-    key_path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    key_path = _write_private_key(tmp_path, key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
     for name, value in {'POPPY_SINGLE_USER': '1', 'POPPY_CLIENT_ID': 'https://agent.example/client',
                         'POPPY_KEY_PATH': str(key_path), 'POPPY_KEY_ID': 'key', 'POPPY_USER_ID': 'user',
                         'POPPY_STATE_DIR': str(tmp_path / 'state')}.items():
@@ -2135,8 +2173,7 @@ def test_private_handoff_unknown_error_and_incomplete_page(monkeypatch, tmp_path
     from cryptography.hazmat.primitives import serialization
     import poppy_hermes.host as host_module
     key = ec.generate_private_key(ec.SECP256R1())
-    key_path = tmp_path / 'key.pem'
-    key_path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    key_path = _write_private_key(tmp_path, key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
     for name, value in {'POPPY_SINGLE_USER':'1', 'POPPY_CLIENT_ID':'https://agent.example/client',
                         'POPPY_KEY_PATH':str(key_path), 'POPPY_KEY_ID':'key', 'POPPY_USER_ID':'user',
                         'POPPY_STATE_DIR':str(tmp_path / 'state')}.items(): monkeypatch.setenv(name, value)
@@ -2174,8 +2211,7 @@ def test_rejected_auth_challenge_never_creates_receipt_or_retries(monkeypatch, t
     import poppy_hermes.host as host_module
     from poppy_agent.conversation import ProtocolError
     key = ec.generate_private_key(ec.SECP256R1())
-    key_path = tmp_path / 'key.pem'
-    key_path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    key_path = _write_private_key(tmp_path, key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
     for name, value in {'POPPY_SINGLE_USER':'1', 'POPPY_CLIENT_ID':'https://agent.example/client',
                         'POPPY_KEY_PATH':str(key_path), 'POPPY_KEY_ID':'key', 'POPPY_USER_ID':'user',
                         'POPPY_STATE_DIR':str(tmp_path / 'state')}.items(): monkeypatch.setenv(name, value)
@@ -2205,8 +2241,7 @@ def test_private_handoff_invalidated_after_conversation_progress(monkeypatch, tm
     from cryptography.hazmat.primitives import serialization
     import poppy_hermes.host as host_module
     key = ec.generate_private_key(ec.SECP256R1())
-    path = tmp_path / 'key.pem'
-    path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    path = _write_private_key(tmp_path, key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
     for name, value in {'POPPY_SINGLE_USER':'1', 'POPPY_CLIENT_ID':'https://agent.example/client',
                         'POPPY_KEY_PATH':str(path), 'POPPY_KEY_ID':'key', 'POPPY_USER_ID':'user',
                         'POPPY_STATE_DIR':str(tmp_path / 'state')}.items(): monkeypatch.setenv(name, value)
@@ -2246,8 +2281,7 @@ def test_rejected_followup_preserves_delivered_authorization(monkeypatch, tmp_pa
     import poppy_hermes.host as host_module
     from poppy_agent.conversation import ProtocolError
     key = ec.generate_private_key(ec.SECP256R1())
-    path = tmp_path / 'key.pem'
-    path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    path = _write_private_key(tmp_path, key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
     for name, value in {'POPPY_SINGLE_USER':'1', 'POPPY_CLIENT_ID':'https://agent.example/client',
                         'POPPY_KEY_PATH':str(path), 'POPPY_KEY_ID':'key', 'POPPY_USER_ID':'user',
                         'POPPY_STATE_DIR':str(tmp_path / 'state')}.items(): monkeypatch.setenv(name, value)
@@ -2283,8 +2317,7 @@ def test_closed_page_authorization_cannot_create_continuation(monkeypatch, tmp_p
     from cryptography.hazmat.primitives import serialization
     import poppy_hermes.host as host_module
     key = ec.generate_private_key(ec.SECP256R1())
-    path = tmp_path / 'key.pem'
-    path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    path = _write_private_key(tmp_path, key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
     for name, value in {'POPPY_SINGLE_USER':'1', 'POPPY_CLIENT_ID':'https://agent.example/client',
                         'POPPY_KEY_PATH':str(path), 'POPPY_KEY_ID':'key', 'POPPY_USER_ID':'user',
                         'POPPY_STATE_DIR':str(tmp_path / 'state')}.items(): monkeypatch.setenv(name, value)
@@ -2362,20 +2395,20 @@ def test_local_review_confirms_one_original_request_and_not_model_visible(local_
     origin = ('local:session', 'session-id')
     pending = host.call('start', domain='example.com', text='Check order', origin=origin)
     assert pending['error'] == 'coverage_review_required'
-    assert 'confirmation_code' not in pending and not host.sessions[pending['session']].sent
+    assert 'confirmation_code' not in pending and not host.sessions[pending['session']].conversation.sent
     handle = pending['session']
     review = host.review(handle, None, origin=origin)
     assert review['review']['task'] == 'Check order'
     assert review['review']['coverage'] == pending['task_coverage']
     code = review['confirmation_code']
     assert host.review(handle, code, origin=origin)['success']
-    assert not host.sessions[handle].sent
+    assert not host.sessions[handle].conversation.sent
     assert host.call('execute', session=handle, origin=origin)['success']
-    assert host.sessions[handle].sent == ['Check order']
+    assert host.sessions[handle].conversation.sent == ['Check order']
     assert not host.review(handle, code, origin=origin)['success']
     assert not host.call('execute', session=handle, origin=origin)['success']
     again = host.call('send', session=handle, text='Check order', origin=origin)
-    assert not again['success'] and host.sessions[handle].sent == ['Check order']
+    assert not again['success'] and host.sessions[handle].conversation.sent == ['Check order']
 
 
 @pytest.mark.parametrize('wrong', [None, ('local:other', 'session-id'), ('local:session', 'other-id')])
@@ -2384,14 +2417,15 @@ def test_local_review_rejects_wrong_origin_and_unconfirmed_execution(local_cover
     handle = host.call('start', domain='example.com', text='Check order', origin=origin)['session']
     assert not host.review(handle, None, origin=wrong)['success']
     assert not host.call('execute', session=handle, origin=wrong)['success']
-    assert host.sessions[handle].sent == []
+    assert host.sessions[handle].conversation.sent == []
 
 
 @pytest.mark.parametrize('change', ['sid', 'coverage', 'pending', 'same_pending', 'cursor', 'conversation_id'])
 def test_local_review_does_not_execute_stale_snapshot(local_coverage_host, change):
     host, origin = local_coverage_host, ('local:session', 'session-id')
     handle = host.call('start', domain='example.com', text='Check order', origin=origin)['session']
-    conversation = host.sessions[handle]
+    state = host.sessions[handle]
+    conversation = state.conversation
     if change == 'cursor':
         conversation.conversation_id = 'existing'
         assert host.call('send', session=handle, text='Check order', origin=origin)['error'] == 'coverage_review_required'
@@ -2402,8 +2436,8 @@ def test_local_review_does_not_execute_stale_snapshot(local_coverage_host, chang
         assert host.call('read', session=handle, origin=origin)['success']
     if change == 'conversation_id': conversation.conversation_id = 'new_conversation'
     if change == 'coverage': conversation.coverage['excluded_tasks'][0]['task'] = 'Changed'
-    if change == 'pending': conversation.pending_coverage = ('send', 'Different', *conversation.pending_coverage[2:])
-    if change == 'same_pending': conversation.pending_coverage = tuple(list(conversation.pending_coverage))
+    if change == 'pending': state.pending_coverage = ('send', 'Different', *state.pending_coverage[2:])
+    if change == 'same_pending': state.pending_coverage = tuple(list(state.pending_coverage))
     assert not host.call('execute', session=handle, origin=origin)['success']
     assert conversation.sent == []
 
@@ -2420,48 +2454,52 @@ def test_local_review_invalid_expired_and_replayed_codes(local_coverage_host, mo
     monkeypatch.setattr(module.time, 'monotonic', lambda: expiry + 1)
     assert not host.review(handle, code, origin=origin)['success']
     assert not host.call('execute', session=handle, origin=origin)['success']
-    assert host.sessions[handle].sent == []
+    assert host.sessions[handle].conversation.sent == []
 
 
 def test_local_review_command_rejects_environment_only_and_other_surfaces(local_coverage_host, monkeypatch):
-    import sys
     from types import SimpleNamespace
     import poppy_hermes as module
     host = local_coverage_host
+    ident = {'platform': 'local', 'key': 'local:session', 'origin': None}
+    delegated = {'child': False, 'fork': ''}
     class Context:
-        def __init__(self): self.tools, self.commands = {}, {}
+        profile_name = 'default'
+        def __init__(self):
+            self.tools, self.commands = {}, {}
+            self.sessions = SimpleNamespace(identity=lambda: dict(ident))
+        def session_surface(self): return 'gateway'
+        def in_delegated_child(self): return delegated['child']
+        def fork_origin(self): return delegated['fork']
         def register_tool(self, **kwargs): self.tools[kwargs['name']] = kwargs
         def register_command(self, name, handler, **kwargs): self.commands[name] = handler
-    class Var:
-        def __init__(self, value): self.value = value
-        def get(self): return self.value
-    state = SimpleNamespace(bound_session_key=lambda: 'local:session', _SESSION_PLATFORM=Var('local'),
-                            _SESSION_ID=Var('session-id'), _SESSION_PROFILE=Var(''))
-    monkeypatch.setitem(sys.modules, 'gateway', SimpleNamespace(session_context=state))
-    monkeypatch.setitem(sys.modules, 'hermes_cli.plugin_choices', SimpleNamespace(asker_bound=lambda: True))
-    monkeypatch.setattr(module, 'local_review', host.review)
+    monkeypatch.setattr(module, 'Host', lambda **kw: host)
+    monkeypatch.setattr(module, 'identity_configured', lambda: True)
     monkeypatch.setenv('HERMES_SESSION_ID', 'session-id')
     ctx = Context()
     module.register(ctx)
     command = ctx.commands['poppy-review']
-    origin = ('local:session', 'session-id', '')
-    handle = host.call('start', domain='example.com', text='Check order', origin=origin)['session']
-    source = SimpleNamespace(platform=SimpleNamespace(value='local'), profile='')
+    origin = ('local:session', 'session-id', 'default')
+    handle = json.loads(ctx.tools['poppy_conversation']['handler'](
+        {'action': 'start', 'domain': 'example.com', 'text': 'Check order'}, session_id='session-id'
+    ))['session']
+    source = SimpleNamespace(platform=SimpleNamespace(value='local'), profile='default')
     kwargs = dict(source=source, session_id='session-id', session_key='local:session', platform='local')
-    assert not json.loads(command(handle, **{**kwargs, 'platform':'telegram'}))['success']
-    assert not json.loads(command(handle, **{**kwargs, 'session_id':'wrong'}))['success']
-    assert not json.loads(command(handle, **{**kwargs, 'session_key':'wrong'}))['success']
+    remote_err = json.loads(command(handle, **{**kwargs, 'platform': 'telegram'}))
+    assert not remote_err['success'] and 'messaging chats' in remote_err['message']
+    assert not json.loads(command(handle, **{**kwargs, 'session_id': ''}))['success']
+    assert not json.loads(command(handle, **{**kwargs, 'session_key': 'wrong'}))['success']
     remote_source = SimpleNamespace(platform=SimpleNamespace(value='telegram'), profile='')
-    assert not json.loads(command(handle, **{**kwargs, 'source':remote_source}))['success']
-    monkeypatch.setitem(sys.modules, 'hermes_cli.plugin_choices', SimpleNamespace(asker_bound=lambda: False))
+    assert not json.loads(command(handle, **{**kwargs, 'source': remote_source}))['success']
+    delegated['child'] = True
     assert not json.loads(command(handle, **kwargs))['success']
-    monkeypatch.setitem(sys.modules, 'hermes_cli.plugin_choices', SimpleNamespace(asker_bound=lambda: True))
-    state._SESSION_PLATFORM.value = None
+    delegated['child'] = False
+    ident['platform'] = ''
     assert not json.loads(command(handle, **kwargs))['success']
-    state._SESSION_PLATFORM.value = 'local'
+    ident['platform'] = 'local'
     review = json.loads(command(handle, **kwargs))
     assert review['success'] and review['confirmation_code']
-    assert host.sessions[handle].sent == []
+    assert host.sessions[handle].conversation.sent == []
 
 
 def test_local_review_cannot_be_adopted_by_foreign_origin(local_coverage_host):
@@ -2472,7 +2510,7 @@ def test_local_review_cannot_be_adopted_by_foreign_origin(local_coverage_host):
     assert not result['success']
     assert not host.review(handle, None, origin=foreign)['success']
     assert host.review(handle, None, origin=owner)['success']
-    assert host.sessions[handle].sent == []
+    assert host.sessions[handle].conversation.sent == []
 
 
 def test_local_review_disabled_and_bounded_full_display(local_coverage_host, monkeypatch):
@@ -2483,7 +2521,7 @@ def test_local_review_disabled_and_bounded_full_display(local_coverage_host, mon
     assert not host.call('execute', session=handle, origin=origin)['success']
     monkeypatch.setenv('POPPY_LOCAL_COVERAGE_REVIEW', '1')
     handle = host.call('start', domain='example.com', text='Fresh', origin=origin)['session']
-    conversation = host.sessions[handle]
+    conversation = host.sessions[handle].conversation
     conversation.coverage = {'excluded_tasks':[{'task':'Unsafe\x1b[31m\nline'}]}
     assert host.call('send', session=handle, text='Next', origin=origin)['error'] == 'coverage_review_required'
     review = host.review(handle, None, origin=origin)
@@ -2502,13 +2540,13 @@ def test_local_review_model_execute_without_confirmation_is_refused(local_covera
     pending = host.call('start', domain='example.com', text='Check order', origin=origin)
     assert 'confirmation_code' not in pending
     assert not host.call('execute', session=pending['session'], origin=origin)['success']
-    assert host.sessions[pending['session']].sent == []
+    assert host.sessions[pending['session']].conversation.sent == []
 
 
 def _prepare_uncertain_retry(host, origin, *, followup=False):
     from poppy_agent.conversation import OutcomeUnknown
     handle = host.call('start', domain='example.com', text='Original request', origin=origin)['session']
-    conversation = host.sessions[handle]
+    conversation = host.sessions[handle].conversation
     if followup:
         conversation.conversation_id = 'cnv'
         assert host.call('send', session=handle, text='Original request', origin=origin)['error'] == 'coverage_review_required'
@@ -2612,7 +2650,7 @@ def test_local_review_consumed_does_not_block_no_exclusion_handoff(local_coverag
     review = host.review(handle, None, origin=origin)
     assert host.review(handle, review['confirmation_code'], origin=origin)['success']
     assert host.call('execute', session=handle, origin=origin)['success']
-    conversation = host.sessions[handle]
+    conversation = host.sessions[handle].conversation
     conversation.coverage = {'excluded_tasks': []}
     conversation.company_host = 'example.com'
     calls = []
@@ -2657,7 +2695,7 @@ def test_direct_receipt_protects_parent_until_terminal_and_refresh(monkeypatch, 
         def acknowledge_events(self): pass
     from types import SimpleNamespace
     host = hermes.Host()
-    host.sessions['handle'] = Parent()
+    host.sessions['handle'] = _wrap_state(Parent())
     try:
         result = host.call('talk_directly', session='handle')
         assert result['success'] and result['reference'] == 'reference'
@@ -2680,7 +2718,7 @@ def test_direct_terminal_is_explicit_opt_in(monkeypatch):
     monkeypatch.delenv('POPPY_TRUSTED_OPERATOR_TERMINAL', raising=False)
     monkeypatch.setattr(hermes, 'identity_configured', lambda: True)
     host = hermes.Host()
-    host.sessions['handle'] = object()
+    host.sessions['handle'] = _wrap_state(object())
     try:
         assert host.call('talk_directly', session='handle')['error'] == 'direct_terminal_not_configured'
     finally:
@@ -2696,7 +2734,10 @@ def test_direct_model_action_never_accepts_human_text_or_event(monkeypatch):
         def register_tool(self, **kwargs): self.tools[kwargs['name']] = kwargs
     context = Context()
     module.register(context)
-    monkeypatch.setattr(module, 'converse', lambda *a, **kw: pytest.fail('invalid direct input reached host'))
+    class FailHost:
+        def call(self, *a, **kw):
+            pytest.fail('invalid direct input reached host')
+    monkeypatch.setattr(module, 'Host', lambda **kw: FailHost())
     handler = context.tools['poppy_conversation']['handler']
     for extra in ({'text': 'hello'}, {'event_id': 'made-up'}, {'domain': 'other.example'}, {'retry': True}):
         result = json.loads(handler({'action': 'talk_directly', 'session': 'handle', **extra}))
@@ -2725,7 +2766,7 @@ def test_direct_missing_receipt_allows_only_safe_read_or_local_abandon(monkeypat
         def acknowledge_events(self): pass
         async def __aexit__(self, *args): closed.append('local only')
     host = hermes.Host()
-    host.sessions['handle'] = Parent()
+    host.sessions['handle'] = _wrap_state(Parent())
     try:
         assert host.call('send', session='handle', text='hello')['error'] == 'direct_status_unavailable'
         assert host.call('read', session='handle')['success']
@@ -2765,7 +2806,7 @@ def test_direct_invitation_must_be_delivered_before_receipt(monkeypatch, oversiz
         def discard_pending_events(self): pass
         def export_checkpoint(self): return {'account_key': None, 'conversation_id': 'parent'}
     host = hermes.Host()
-    host.sessions['handle'] = Parent()
+    host.sessions['handle'] = _wrap_state(Parent())
     try:
         result = host.call('read', session='handle')
         if oversized:
@@ -2811,7 +2852,8 @@ def test_direct_parent_reads_confirm_only_matching_child(monkeypatch):
                 model_dump=lambda **kwargs: {'events': events, 'working': False, 'has_more': False, 'closed': False})
         def acknowledge_events(self): pass
     host = hermes.Host()
-    parent = host.sessions['handle'] = Parent()
+    parent = Parent()
+    host.sessions['handle'] = _wrap_state(parent)
     try:
         assert host.call('read', session='handle')['success'] and not confirmations
         assert host.call('send', session='handle', text='hello')['error'] == 'direct_conversation_pending'
@@ -2848,7 +2890,7 @@ def test_direct_parent_preflight_fails_closed(monkeypatch, condition):
     if condition == 'uncertain': parent.uncertain_message_id = 'unknown'
     if condition == 'coverage': parent.pending_coverage = ('send',)
     host = hermes.Host()
-    host.sessions['handle'] = parent
+    host.sessions['handle'] = _wrap_state(parent)
     try:
         result = host.call('talk_directly', session='handle')
         assert result['error'] in ('direct_parent_not_ready', 'direct_parent_not_signed_out')
@@ -2883,12 +2925,13 @@ def test_expired_unstarted_direct_reference_preserves_invitation(monkeypatch):
                 model_dump=lambda **kwargs: {'events': [], 'working': False, 'has_more': False, 'closed': False})
         def acknowledge_events(self): pass
     host = hermes.Host()
-    parent = host.sessions['handle'] = Parent()
+    parent = Parent()
+    host.sessions['handle'] = _wrap_state(parent)
     try:
         reply = host.call('read', session='handle')
         assert reply['success'] and reply['direct_settlement']['status'] == 'not_created'
         assert 'Ask the user' in reply['direct_settlement']['message']
-        assert parent.direct_reference is None and parent.direct_invitation == invitation
+        assert host.sessions['handle'].direct_reference is None and host.sessions['handle'].direct_invitation == invitation
     finally:
         host.loop.call_soon_threadsafe(host.loop.stop)
         host.thread.join(timeout=2)
@@ -2955,8 +2998,12 @@ def test_ask_tool_uses_trusted_origin_and_rejects_continuation_ids(monkeypatch):
             self.tools[kwargs['name']] = kwargs
     ctx = Context()
     module.register(ctx)
-    monkeypatch.setattr(module, '_local_origin', lambda session_id: ('trusted', session_id, 'profile'))
-    monkeypatch.setattr(module, 'ask', lambda domain, question, **kwargs: calls.append((domain, question, kwargs)) or {'success': True})
+    monkeypatch.setattr(module, '_local_origin', lambda session_id, **kw: ('trusted', session_id, 'profile'))
+    class FakeAskHost:
+        def ask(self, domain, question, **kwargs):
+            calls.append((domain, question, kwargs))
+            return {'success': True}
+    monkeypatch.setattr(module, 'Host', lambda **kw: FakeAskHost())
     handler = ctx.tools['poppy_ask']['handler']
     assert json.loads(handler({'domain': 'example.com', 'question': 'hello', 'followup': True}, session_id='chat'))['success']
     assert calls == [('example.com', 'hello', {'followup': True, 'origin': ('trusted', 'chat', 'profile')})]
@@ -3094,7 +3141,7 @@ def local_operation_host(monkeypatch):
             self.sent.append((operation_id, revision))
         def discard_pending_events(self): pass
     host = module.Host()
-    host.sessions['handle'] = Conversation()
+    host.sessions['handle'] = _wrap_state(Conversation())
     yield host
     host.loop.call_soon_threadsafe(host.loop.stop)
     host.thread.join()
@@ -3106,10 +3153,10 @@ def test_operation_human_review_sends_once_and_is_not_model_callable(local_opera
     preview = host.call('operation_preview', session='handle', origin=origin)
     assert preview['success'] and 'confirmation_code' not in preview
     review = host.operation_review('handle', None, origin=origin)
-    assert review['review'] == {'company_domain': 'example.com', 'proposal': host.sessions['handle'].proposal}
-    assert not host.sessions['handle'].sent
+    assert review['review'] == {'company_domain': 'example.com', 'proposal': host.sessions['handle'].conversation.proposal}
+    assert not host.sessions['handle'].conversation.sent
     assert host.operation_review('handle', review['confirmation_code'], origin=origin)['success']
-    assert host.sessions['handle'].sent == [('op', 'rev')]
+    assert host.sessions['handle'].conversation.sent == [('op', 'rev')]
     assert not host.operation_review('handle', review['confirmation_code'], origin=origin)['success']
     assert not host.call('approve_operation', session='handle', origin=origin)['success']
 
@@ -3117,8 +3164,9 @@ def test_operation_human_review_sends_once_and_is_not_model_callable(local_opera
 @pytest.mark.parametrize('decision', ['deny', 'allow', 'local', 'unconfigured'])
 def test_operation_confirmation_checks_coverage_of_actual_terms(local_operation_host, monkeypatch, decision):
     host = local_operation_host
-    conversation = host.sessions['handle']
-    origin = conversation.operation_origin
+    state = host.sessions['handle']
+    conversation = state.conversation
+    origin = state.operation_origin
     coverage = {'excluded_tasks': [{'task': 'Cancel appointments'}]}
     conversation.proposal.update(task='Check my appointment', coverage=coverage)
     conversation.proposal['terms'] = {'action': 'reschedule', 'time': '16:30'}
@@ -3129,7 +3177,7 @@ def test_operation_confirmation_checks_coverage_of_actual_terms(local_operation_
             return decision == 'allow'
         host.authorize_coverage = policy
     elif decision == 'local':
-        conversation.local_origin = origin
+        state.local_origin = origin
         monkeypatch.setenv('POPPY_LOCAL_COVERAGE_REVIEW', '1')
     assert host.call('operation_preview', session='handle', origin=origin)['success']
     review = host.operation_review('handle', None, origin=origin)
@@ -3148,9 +3196,10 @@ def test_operation_review_rejects_changed_proposal_and_context(local_operation_h
     origin = ('local:key', 'session', 'profile')
     assert host.call('operation_preview', session='handle', origin=origin)['success']
     review = host.operation_review('handle', None, origin=origin)
-    conversation = host.sessions['handle']
+    state = host.sessions['handle']
+    conversation = state.conversation
     if change == 'proposal': conversation.proposal['terms']['amount'] = 43
-    elif change == 'origin': conversation.operation_origin = ('other', 'session', 'profile')
+    elif change == 'origin': state.operation_origin = ('other', 'session', 'profile')
     else: setattr(conversation, change, 'changed')
     assert not host.operation_review('handle', review['confirmation_code'], origin=origin)['success']
     assert not conversation.sent
@@ -3167,41 +3216,43 @@ def test_operation_review_decline_invalid_code_and_wrong_origin(local_operation_
     assert not host.operation_review('handle', review['confirmation_code'], origin=other)['success']
     assert not host.operation_review('handle', 'bad-code', origin=origin)['success']
     assert not host.operation_review('handle', review['confirmation_code'], origin=origin)['success']
-    assert not host.sessions['handle'].sent
+    assert not host.sessions['handle'].conversation.sent
 
 
 def test_operation_command_requires_trusted_local_human(local_operation_host, monkeypatch):
-    import sys
     from types import SimpleNamespace
     import poppy_hermes as module
+    origin = ('local:key', 'session', 'profile')
+    ident = {'platform': 'local', 'key': origin[0], 'origin': None}
+    delegated = {'child': False}
     class Context:
-        def __init__(self): self.commands = {}; self.tools = {}
+        profile_name = origin[2]
+        def __init__(self):
+            self.commands = {}; self.tools = {}
+            self.sessions = SimpleNamespace(identity=lambda: dict(ident))
+        def session_surface(self): return 'gateway'
+        def in_delegated_child(self): return delegated['child']
+        def fork_origin(self): return ''
         def register_tool(self, **kwargs): self.tools[kwargs['name']] = kwargs
         def register_command(self, name, handler, **kwargs): self.commands[name] = handler
-    class Var:
-        def __init__(self, value): self.value = value
-        def get(self): return self.value
-    origin = ('local:key', 'session', 'profile')
-    state = SimpleNamespace(bound_session_key=lambda: origin[0], _SESSION_PLATFORM=Var('local'),
-                            _SESSION_ID=Var(origin[1]), _SESSION_PROFILE=Var(origin[2]))
-    monkeypatch.setitem(sys.modules, 'gateway', SimpleNamespace(session_context=state))
-    monkeypatch.setitem(sys.modules, 'hermes_cli.plugin_choices', SimpleNamespace(asker_bound=lambda: True))
-    monkeypatch.setattr(module, 'local_operation_review', local_operation_host.operation_review)
+    monkeypatch.setattr(module, 'Host', lambda **kw: local_operation_host)
     ctx = Context(); module.register(ctx)
-    assert local_operation_host.call('operation_preview', session='handle', origin=origin)['success']
+    assert json.loads(ctx.tools['poppy_conversation']['handler'](
+        {'action': 'operation_preview', 'session': 'handle'}, session_id='session'
+    ))['success']
     source = SimpleNamespace(platform=SimpleNamespace(value='local'), profile='profile')
     kwargs = dict(source=source, session_id='session', session_key='local:key', platform='local')
     command = ctx.commands['poppy-operation']
-    for wrong in ({'platform': 'telegram'}, {'session_id': 'other'}, {'session_key': 'other'},
+    for wrong in ({'platform': 'telegram'}, {'session_id': ''}, {'session_key': 'other'},
                   {'source': SimpleNamespace(platform=SimpleNamespace(value='telegram'), profile='profile')},
                   {'source': SimpleNamespace(platform=SimpleNamespace(value='local'), profile='other')}):
         assert not json.loads(command('handle', **{**kwargs, **wrong}))['success']
-    monkeypatch.setitem(sys.modules, 'hermes_cli.plugin_choices', SimpleNamespace(asker_bound=lambda: False))
+    delegated['child'] = True
     assert not json.loads(command('handle', **kwargs))['success']
-    monkeypatch.setitem(sys.modules, 'hermes_cli.plugin_choices', SimpleNamespace(asker_bound=lambda: True))
+    delegated['child'] = False
     display = 'Cambiar la cita al miércoles a las 16:30, 25 € · 予約変更 [click](https://evil.test) www.evil.test \x1b[31m\u202e'
     local_operation_host.sessions['handle'].operation_review['snapshot']['terms']['display'] = display
-    local_operation_host.sessions['handle'].proposal['terms']['display'] = display
+    local_operation_host.sessions['handle'].conversation.proposal['terms']['display'] = display
     raw = command('handle', **kwargs)
     assert 'miércoles a las 16:30, 25 € · 予約変更' in raw and '"company_domain"' in raw
     assert '\x1b' not in raw and r'\u001b' in raw and '\u202e' not in raw
@@ -3210,14 +3261,14 @@ def test_operation_command_requires_trusted_local_human(local_operation_host, mo
     review = json.loads(raw)
     assert review['review']['proposal']['terms']['amount'] == 42
     assert json.loads(command('handle ' + review['confirmation_code'], **kwargs))['success']
-    assert local_operation_host.sessions['handle'].sent == [('op', 'rev')]
+    assert local_operation_host.sessions['handle'].conversation.sent == [('op', 'rev')]
 
 
 def test_operation_uncertain_submission_cannot_replay_review(local_operation_host):
     from poppy_agent.conversation import OutcomeUnknown
     host = local_operation_host
     origin = ('local:key', 'session', 'profile')
-    conversation = host.sessions['handle']
+    conversation = host.sessions['handle'].conversation
     async def uncertain(*args, **kwargs): raise OutcomeUnknown('message')
     conversation.approve_operation = uncertain
     assert host.call('operation_preview', session='handle', origin=origin)['success']
@@ -3235,10 +3286,10 @@ def test_operation_expired_and_oversized_reviews_are_refused(local_operation_hos
     deadline = host.sessions['handle'].operation_review['expires']
     monkeypatch.setattr(module.time, 'monotonic', lambda: deadline + 1)
     assert not host.operation_review('handle', review['confirmation_code'], origin=origin)['success']
-    host.sessions['handle'].proposal['terms']['large'] = 'x' * 16000
+    host.sessions['handle'].conversation.proposal['terms']['large'] = 'x' * 16000
     assert host.call('operation_preview', session='handle', origin=origin)['success']
     assert host.operation_review('handle', None, origin=origin)['error'] == 'operation_review_too_large'
-    assert not host.sessions['handle'].sent
+    assert not host.sessions['handle'].conversation.sent
 
 
 @pytest.mark.parametrize('field,value', [('needs_read', True), ('parent_has_more', True),
@@ -3247,15 +3298,15 @@ def test_operation_expired_and_oversized_reviews_are_refused(local_operation_hos
 def test_operation_waits_for_all_events_and_blocks_changed_state(local_operation_host, field, value):
     host = local_operation_host
     origin = ('local:key', 'session', 'profile')
-    conversation = host.sessions['handle']
-    setattr(conversation, field, value)
+    state = host.sessions['handle']
+    setattr(state, field, value)
     assert host.call('operation_preview', session='handle', origin=origin)['error'] == 'operation_not_ready'
-    setattr(conversation, field, False if field.startswith('parent_') or field == 'needs_read' else None)
+    setattr(state, field, False if field.startswith('parent_') or field == 'needs_read' else None)
     assert host.call('operation_preview', session='handle', origin=origin)['success']
     code = host.operation_review('handle', None, origin=origin)['confirmation_code']
-    setattr(conversation, field, value)
+    setattr(state, field, value)
     assert not host.operation_review('handle', code, origin=origin)['success']
-    assert not conversation.sent
+    assert not state.conversation.sent
 
 
 def test_bundled_known_company_skill_only_when_supported(monkeypatch):
@@ -3276,10 +3327,14 @@ def test_bundled_known_company_skill_only_when_supported(monkeypatch):
     old = OldContext()
     poppy_hermes.register(old)
     assert 'poppy:known-company' not in old.tools['poppy_discover']['schema']['description']
-    monkeypatch.setattr(poppy_hermes, '_local_origin', lambda _: ('key', 'session', 'profile'))
+    monkeypatch.setattr(poppy_hermes, '_local_origin', lambda *a, **kw: ('key', 'session', 'profile'))
+    monkeypatch.setattr(poppy_hermes, '_session_owner', lambda *a, **kw: ('local', 'key', 'session', 'profile', False, ''))
     monkeypatch.setattr(poppy_hermes, 'identity_configured', lambda: True)
-    monkeypatch.setattr(poppy_hermes, 'converse', lambda action, **kwargs: kwargs)
-    start_args = json.loads(old.tools['poppy_conversation']['handler']({'action': 'start', 'domain': 'example.com', 'text': 'Help'}))
+    class CaptureHost:
+        def call(self, action, **kwargs):
+            return kwargs
+    monkeypatch.setattr(poppy_hermes, 'Host', lambda **kw: CaptureHost())
+    start_args = json.loads(old.tools['poppy_conversation']['handler']({'action': 'start', 'domain': 'example.com', 'text': 'Help'}, session_id='session'))
     assert start_args['origin'] and not start_args.get('enable_operations')
     current = SkillContext()
     poppy_hermes.register(current)
@@ -3321,24 +3376,29 @@ def test_hermes_search_projects_legacy_results_and_keeps_next_page(monkeypatch):
 
 
 def test_hermes_local_origin_prefers_public_bound_session_env(monkeypatch):
-    import sys
     from types import SimpleNamespace
     import poppy_hermes as module
 
-    values = {
-        'HERMES_SESSION_PLATFORM': 'local',
-        'HERMES_SESSION_ID': 'session-1',
-        'HERMES_SESSION_PROFILE': 'work',
-    }
-    state = SimpleNamespace(
-        bound_session_key=lambda: 'local:session-1',
-        bound_session_env=lambda name: values.get(name, ''),
+    ident = {'platform': 'local', 'key': 'local:session-1', 'origin': None}
+    surface = {'value': 'gateway'}
+    ctx = SimpleNamespace(
+        profile_name='work',
+        sessions=SimpleNamespace(identity=lambda: dict(ident)),
+        session_surface=lambda: surface['value'],
+        in_delegated_child=lambda: False,
+        fork_origin=lambda: '',
     )
-    monkeypatch.setitem(sys.modules, 'gateway', SimpleNamespace(session_context=state))
-    assert module._local_origin('session-1') == ('local:session-1', 'session-1', 'work')
-    assert module._local_origin('other-session') is None
-    values['HERMES_SESSION_PLATFORM'] = 'telegram'
-    assert module._local_origin('session-1') is None
+    assert module._local_origin('session-1', ctx=ctx) == ('local:session-1', 'session-1', 'work')
+    assert module._local_origin('', ctx=ctx) is None
+    ident['platform'] = 'telegram'
+    assert module._local_origin('session-1', ctx=ctx) is None
+    # Standalone CLI surface works when gateway identity is empty
+    ident.update(platform='', key='', origin=None)
+    surface['value'] = 'cli'
+    assert module._local_origin('cli-1', ctx=ctx) == ('cli-1', 'cli-1', 'work')
+    # Non-CLI unbound context fails closed
+    surface['value'] = 'api'
+    assert module._local_origin('cli-1', ctx=ctx) is None
 
 
 def test_hermes_search_url_fails_closed_on_unscoped_multiplex_secret(monkeypatch):
@@ -3409,7 +3469,9 @@ def test_read_only_pages_normalizes_domain_keys_and_fails_closed_on_duplicates(m
             if not authorize_page(url):
                 raise DiscoveryError('url_not_authorized', 'denied')
             return {'url': url, 'title': 'Help', 'text': 'Allowed page'}
-    host.sessions['s'] = (FakeSession(), None, None)
+    from poppy_hermes.host import _current_scope_key, _remote_policy_key
+    monkeypatch.setattr(api_module, 'identity_configured', lambda: True)
+    host.sessions['s'] = (FakeSession(), None, None, _current_scope_key(), _remote_policy_key('POPPY_API_DESTINATIONS'))
     monkeypatch.setenv('POPPY_READ_ONLY_PAGES', json.dumps({'Example.COM.': ['https://example.com/help']}))
     assert host.call('read_page', session='s', url='https://example.com/help')['success'] is True
     for raw_policy in (
@@ -3450,10 +3512,10 @@ def test_host_normalizes_scope_hints_on_authorization_event(monkeypatch):
                 'events': [event],
             })
     conv = FakeConversation()
-    host.sessions['h'] = conv
+    host.sessions['h'] = _wrap_state(conv)
     result = host.call('read', session='h')
     assert result['success'] is True
-    assert conv.pending_authorization['scope_hints'] == {
+    assert host.sessions['h'].pending_authorization['scope_hints'] == {
         'orders:read': {'changes': 'none', 'personal_data': True},
         'orders:future': {'changes': 'irreversible', 'personal_data': False},
         long_scope: {'changes': 'irreversible', 'personal_data': True},
@@ -3563,7 +3625,7 @@ def test_hermes_hosts_close_handles_same_thread_delayed_and_idle_sessions():
             self.http = http
         async def __aexit__(self, *args):
             await self.http.aclose()
-    api_host.sessions['s1'] = (FakeSession(http_client), None, None)
+    api_host.sessions['s1'] = (FakeSession(http_client), None, None, host_module._current_scope_key(), host_module._remote_policy_key('POPPY_API_DESTINATIONS'))
     api_host.close(timeout=2.0)
     assert api_host.sessions == {}
     assert http_client.is_closed
@@ -3583,7 +3645,7 @@ def test_hermes_hosts_close_handles_same_thread_delayed_and_idle_sessions():
             mcp_actions.append('release_local')
         async def close(self):
             mcp_actions.append('remote_close')
-    mcp_host.sessions['m1'] = (FakeSession(mcp_http), FakeMCPClient())
+    mcp_host.sessions['m1'] = (FakeSession(mcp_http), FakeMCPClient(), host_module._current_scope_key(), host_module._remote_policy_key('POPPY_API_DESTINATIONS'))
     mcp_host.close(timeout=2.0)
     assert mcp_host.sessions == {}
     assert mcp_http.is_closed

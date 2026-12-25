@@ -22,9 +22,9 @@ class DirectConsoleError(ValueError):
 
 
 def _binding(domain):
-    if os.environ.get('POPPY_SINGLE_USER') != '1' or not isinstance(domain, str) or not re.fullmatch(r'(?=.{1,253}\Z)[a-zA-Z0-9.-]+', domain):
+    from .host import _get_config, _identity_ids
+    if _get_config('POPPY_SINGLE_USER') != '1' or not isinstance(domain, str) or not re.fullmatch(r'(?=.{1,253}\Z)[a-zA-Z0-9.-]+', domain):
         raise ValueError('Single-user identity and company domain required')
-    from .host import _identity_ids
     user, client = _identity_ids()
     return hashlib.sha256(json.dumps([domain.lower().rstrip('.'), user, client], ensure_ascii=True).encode()).hexdigest()
 

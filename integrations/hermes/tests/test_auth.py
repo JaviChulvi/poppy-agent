@@ -114,9 +114,11 @@ def test_disconnect_attempts_active_after_old_cleanup_fails(monkeypatch, tmp_pat
     monkeypatch.setattr(auth, '_identity', lambda *a, **kw: ('client', None, pairwise, None))
     async def discover(domain): return SimpleNamespace(identifier='https://issuer.example', issuer_metadata={
         'issuer': 'https://issuer.example', 'revocation_endpoint': 'https://issuer.example/revoke'})
-    async def safe(url): pass
+    async def safe(url, *, authorize_url=None):
+        if authorize_url is not None and not authorize_url(url):
+            raise auth.DiscoveryError('url_not_authorized', 'denied')
     monkeypatch.setattr(auth, 'discover_async', discover)
-    monkeypatch.setattr(auth, '_assert_safe_url', safe)
+    monkeypatch.setattr(auth, 'validate_public_https_url', safe)
     calls = []
     class Flow:
         def __init__(self, company, client_id, *a, **kw): self.company, self.client_id = company, client_id
@@ -209,9 +211,11 @@ def test_selected_disconnect_preflight_partial_failure_and_retry(monkeypatch, tm
     async def discover(domain):
         return SimpleNamespace(identifier='https://issuer.example', issuer_metadata={
             'issuer': 'https://issuer.example', 'revocation_endpoint': 'https://issuer.example/revoke'})
-    async def safe(url): pass
+    async def safe(url, *, authorize_url=None):
+        if authorize_url is not None and not authorize_url(url):
+            raise auth.DiscoveryError('url_not_authorized', 'denied')
     monkeypatch.setattr(auth, 'discover_async', discover)
-    monkeypatch.setattr(auth, '_assert_safe_url', safe)
+    monkeypatch.setattr(auth, 'validate_public_https_url', safe)
     calls = []
     class Flow:
         def __init__(self, *args, **kwargs): pass
@@ -250,9 +254,11 @@ def test_selected_disconnect_rejects_mismatch_before_revocation(monkeypatch, tmp
     async def discover(domain):
         return SimpleNamespace(identifier='https://issuer.example', issuer_metadata={
             'issuer': 'https://issuer.example', 'revocation_endpoint': 'https://issuer.example/revoke'})
-    async def safe(url): pass
+    async def safe(url, *, authorize_url=None):
+        if authorize_url is not None and not authorize_url(url):
+            raise auth.DiscoveryError('url_not_authorized', 'denied')
     monkeypatch.setattr(auth, 'discover_async', discover)
-    monkeypatch.setattr(auth, '_assert_safe_url', safe)
+    monkeypatch.setattr(auth, 'validate_public_https_url', safe)
     class Flow:
         def __init__(self, *args, **kwargs): pass
         async def revoke(self, token): pytest.fail('must validate every grant before revoking')
@@ -285,9 +291,11 @@ def test_selected_disconnect_verifies_every_issuer_and_destination(monkeypatch, 
         issuer = 'https://other.example' if domain == 'b.example' and problem == 'issuer' else 'https://issuer.example'
         endpoint = 'https://evil.example/revoke' if domain == 'b.example' and problem == 'endpoint' else 'https://issuer.example/revoke'
         return SimpleNamespace(identifier=issuer, issuer_metadata={'issuer': issuer, 'revocation_endpoint': endpoint})
-    async def safe(url): pass
+    async def safe(url, *, authorize_url=None):
+        if authorize_url is not None and not authorize_url(url):
+            raise auth.DiscoveryError('url_not_authorized', 'denied')
     monkeypatch.setattr(auth, 'discover_async', discover)
-    monkeypatch.setattr(auth, '_assert_safe_url', safe)
+    monkeypatch.setattr(auth, 'validate_public_https_url', safe)
     class Flow:
         def __init__(self, *args, **kwargs): pytest.fail('preflight must reject before creating a revocation flow')
     monkeypatch.setattr(auth, 'DeviceSignIn', Flow)
@@ -317,9 +325,11 @@ def test_selected_disconnect_never_reads_other_user_or_client(monkeypatch, tmp_p
     async def discover(domain):
         return SimpleNamespace(identifier='https://issuer.example', issuer_metadata={
             'issuer': 'https://issuer.example', 'revocation_endpoint': 'https://issuer.example/revoke'})
-    async def safe(url): pass
+    async def safe(url, *, authorize_url=None):
+        if authorize_url is not None and not authorize_url(url):
+            raise auth.DiscoveryError('url_not_authorized', 'denied')
     monkeypatch.setattr(auth, 'discover_async', discover)
-    monkeypatch.setattr(auth, '_assert_safe_url', safe)
+    monkeypatch.setattr(auth, 'validate_public_https_url', safe)
     with pytest.raises(ValueError):
         asyncio.run(auth.run('disconnect', 'a.example', [], same_account=['b.example']))
     assert auth._read(other_path)['refresh_token'] == 'secret'

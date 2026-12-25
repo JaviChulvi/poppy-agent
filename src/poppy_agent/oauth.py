@@ -37,10 +37,27 @@ class OAuthError(Exception):
         self.retry_after = retry_after
 
 
-def _scopes(value):
+def parse_scopes(value: ScopeInput) -> frozenset[str]:
+    """Validate and return a non-empty frozenset of RFC 6749 OAuth scope tokens."""
     if not isinstance(value, (list, tuple, set, frozenset)) or not value or any(not isinstance(s, str) or not _SCOPE.fullmatch(s) for s in value):
         raise ValueError('At least one valid scope is required')
     return frozenset(value)
+
+
+_scopes = parse_scopes
+
+
+async def fetch_client_metadata(
+    client_id: str,
+    *,
+    authorize_url: Callable[[str], bool] | None = None,
+) -> dict[str, Any]:
+    """Fetch and validate a published Poppy client metadata document."""
+    async with _safe_client() as http:
+        metadata, _ = await _fetch(http, client_id, authorize_url)
+    if metadata.get('client_id') != client_id or not isinstance(metadata.get('redirect_uris'), list):
+        raise ValueError('Published client metadata is invalid')
+    return metadata
 
 
 def _url(value):
@@ -501,13 +518,20 @@ class DirectSignIn(_OAuthClient):
         self._verifier: str | None = None
         self._requested_scopes: frozenset[str] | None = None
 
+    def preflight(self, scopes: ScopeInput) -> frozenset[str]:
+        """Validate Direct Sign-In preconditions and requested scopes before network calls."""
+        doc = self.company.document if isinstance(self.company.document, dict) else {}
+        auth = doc.get('auth')
+        if isinstance(auth, dict) and auth.get('disabled') is True:
+            raise OAuthError('sign_in_disabled')
+        grants = self.metadata.get('grant_types_supported', []) if isinstance(self.metadata, dict) else []
+        if not isinstance(grants, list) or 'authorization_code' not in grants:
+            raise OAuthError('direct_sign_in_unavailable')
+        return self._business_scopes(scopes, validate_browser_sign_in=True)
+
     async def start(self, scopes: ScopeInput) -> dict[str, Any]:
         async with self._lock:
-            if self.company.document.get('auth', {}).get('disabled') is True:
-                raise OAuthError('sign_in_disabled')
-            if 'authorization_code' not in self.metadata.get('grant_types_supported', []):
-                raise OAuthError('direct_sign_in_unavailable')
-            requested = self._business_scopes(scopes, validate_browser_sign_in=True)
+            requested = self.preflight(scopes)
             offline_requested = self._needs_offline_access()
             endpoint = self.metadata.get('authorization_endpoint')
             parts = _url(endpoint)
@@ -542,9 +566,10 @@ class DirectSignIn(_OAuthClient):
                 params = {'client_id': self.client_id, 'request_uri': request_uri}
             else:
                 expires = None
+            url = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(existing + list(params.items())), ''))
+            await _assert_safe_url(url)
             self._state, self._verifier, self._requested_scopes = state, verifier, requested
             self._requested_offline_access = offline_requested
-            url = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(existing + list(params.items())), ''))
             return {'authorization_url': url, 'expires_in': expires}
 
     async def finish(self, callback_url: str, *, provenance: Any) -> Tokens:

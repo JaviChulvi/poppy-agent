@@ -1,15 +1,16 @@
 """Hermes host for advertised signed-out OpenAPI GET operations."""
 import asyncio
 import json
-import os
 import secrets
 import threading
+from typing import Any
 
 from poppy_agent.openapi import OpenAPIError, ReadOnlyAPI
 from poppy_agent import DiscoveryError
 from poppy_agent.conversation import ProtocolError, RetryLater
 from poppy_agent.session import SignedOutSession
-from .host import _LoopHost, _identity, identity_configured, identity_error
+from .host import (_LoopHost, _current_scope_key, _domain_policy_lookup, _get_config, _identity,
+                   _no_duplicate_keys, _remote_policy_key, _scope_matches, identity_configured, identity_error)
 
 
 def _bounded(value, *, items=4, chars=600, depth=0):
@@ -25,9 +26,9 @@ def _bounded(value, *, items=4, chars=600, depth=0):
 
 
 class APIHost(_LoopHost):
-    def __init__(self):
-        super().__init__()
-        self.sessions = {}
+    def __init__(self, *, profile_name: str | None = None):
+        super().__init__(profile_name=profile_name)
+        self.sessions: dict[str, Any] = {}
         self.lock = asyncio.Lock()
 
     def call(self, action, **params):
@@ -102,16 +103,30 @@ class APIHost(_LoopHost):
                     payload = {"success": True, "task_coverage": coverage, "coverage_state": coverage_state}
                     if api is not None:
                         payload["operations"] = api.operations()
+                    handle = secrets.token_urlsafe(24)
+                    payload["session"] = handle
                     if len(json.dumps(payload, ensure_ascii=True)) > 30000:
                         return {"success": False, "error": "catalog_too_large"}
-                    handle = secrets.token_urlsafe(24)
-                    self.sessions[handle] = (current, api, authorize)
+                    current_scope = _current_scope_key(profile_name=self.profile_name)
+                    if current_scope is None:
+                        return identity_error()
+                    self.sessions[handle] = (current, api, authorize, current_scope, _remote_policy_key("POPPY_API_DESTINATIONS"))
                     unregistered = None
-                    payload["session"] = handle
                     return payload
                 if session not in self.sessions:
                     return {"success": False, "error": "unknown_session"}
-                current, api, authorize = self.sessions[session]
+                current, api, authorize, scope_owner, remote_policy = self.sessions[session]
+                if not _scope_matches(scope_owner, _current_scope_key(profile_name=self.profile_name)):
+                    return {"success": False, "error": "unknown_session"}
+                if action == "discard":
+                    del self.sessions[session]
+                    await current.__aexit__(None, None, None)
+                    return {"success": True}
+                if not identity_configured():
+                    return identity_error()
+                if remote_policy != _remote_policy_key("POPPY_API_DESTINATIONS"):
+                    return {"success": False, "error": "session_policy_changed",
+                            "message": "API configuration changed; discard this session and prepare a new one."}
                 if action == "read_page":
                     if not isinstance(url, str) or not url or len(url) > 4000:
                         return {"success": False, "error": "invalid_input"}
@@ -119,7 +134,7 @@ class APIHost(_LoopHost):
                     def authorize_page(target):
                         nonlocal denied
                         try:
-                            bindings = json.loads(os.environ.get("POPPY_READ_ONLY_PAGES", "{}"), object_pairs_hook=_no_duplicate_keys)
+                            bindings = json.loads(_get_config("POPPY_READ_ONLY_PAGES", "{}") or "{}", object_pairs_hook=_no_duplicate_keys)
                             if not isinstance(bindings, dict) or not all(isinstance(k, str) and isinstance(v, list) and all(isinstance(item, str) for item in v) for k, v in bindings.items()):
                                 denied = True
                                 return False
@@ -174,10 +189,6 @@ class APIHost(_LoopHost):
                 if action == "proceed_without_coverage":
                     current.continue_without_task_coverage()
                     return {"success": True, "coverage_state": "unavailable", "message": "Continuing without task coverage; company exclusions are unknown."}
-                if action == "discard":
-                    del self.sessions[session]
-                    await current.__aexit__(None, None, None)
-                    return {"success": True}
                 if action != "get" or not isinstance(operation_id, str):
                     return {"success": False, "error": "invalid_input"}
                 if api is None:
@@ -227,32 +238,12 @@ _host = None
 _guard = threading.Lock()
 
 
-def _no_duplicate_keys(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError('duplicate key')
-        result[key] = value
-    return result
-
-
-def _domain_policy_lookup(bindings, domain):
-    if not isinstance(bindings, dict) or not isinstance(domain, str):
-        return None
-    target = domain.lower().rstrip('.')
-    if not target:
-        return None
-    matched = False
-    found = None
-    for key, value in bindings.items():
-        if not isinstance(key, str):
-            return None
-        if key.lower().rstrip('.') == target:
-            if matched:
-                return None
-            matched = True
-            found = value
-    return found
+def close_host(*, timeout=5.0):
+    global _host
+    with _guard:
+        host, _host = _host, None
+    if host is not None:
+        host.close(timeout=timeout)
 
 
 def call_api(action, **params):
@@ -260,4 +251,5 @@ def call_api(action, **params):
     with _guard:
         if _host is None:
             _host = APIHost()
-    return _host.call(action, **params)
+        host = _host
+    return host.call(action, **params)

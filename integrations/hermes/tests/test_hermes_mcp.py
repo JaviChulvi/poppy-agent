@@ -66,8 +66,9 @@ def test_skill_routing_hint_does_not_overflow_coverage(monkeypatch):
     assert 'skill_guidance' not in result
 
 
-def test_near_limit_tool_page_preserves_original_payload():
+def test_near_limit_tool_page_preserves_original_payload(monkeypatch):
     import poppy_hermes.mcp as module
+    monkeypatch.setattr(module, 'identity_configured', lambda: True)
     host = module.MCPHost()
     class Client:
         version = '2025-11-25'
@@ -75,7 +76,7 @@ def test_near_limit_tool_page_preserves_original_payload():
         def authorize_tool(self, *args): return True
         async def list_tools(self, *, cursor=None):
             return {'tools': [{'name': 'read', 'description': 'x' * 29700}], 'next_cursor': None}
-    host.sessions['handle'] = (SimpleNamespace(domain='example.com'), Client())
+    host.sessions['handle'] = (SimpleNamespace(domain='example.com'), Client(), module._current_scope_key(), module._remote_policy_key('POPPY_API_DESTINATIONS'))
     result = host.call('list', session='handle')
     assert result == {'success': True, 'tools': [{'name': 'read', 'description': 'x' * 29700}],
                       'next_cursor': None, 'protocol_version': '2025-11-25'}
@@ -85,6 +86,7 @@ def test_near_limit_tool_page_preserves_original_payload():
 def test_discard_keeps_session_after_failed_remote_close(monkeypatch):
     import poppy_hermes.mcp as module
     from poppy_agent.conversation import ProtocolError
+    monkeypatch.setattr(module, 'identity_configured', lambda: True)
     host = module.MCPHost()
     class Session:
         closed = False
@@ -95,16 +97,17 @@ def test_discard_keeps_session_after_failed_remote_close(monkeypatch):
             self.attempts += 1
             if self.attempts == 1: raise ProtocolError('temporary failure')
     current, client = Session(), Client()
-    host.sessions['handle'] = (current, client)
+    host.sessions['handle'] = (current, client, module._current_scope_key(), module._remote_policy_key('POPPY_API_DESTINATIONS'))
     assert not host.call('discard', session='handle')['success']
     assert 'handle' in host.sessions and not current.closed
     assert host.call('discard', session='handle')['success']
     assert 'handle' not in host.sessions and current.closed and client.attempts == 2
 
 
-def test_failed_discard_allows_local_release_without_remote_retry():
+def test_failed_discard_allows_local_release_without_remote_retry(monkeypatch):
     import poppy_hermes.mcp as module
     from poppy_agent.conversation import ProtocolError
+    monkeypatch.setattr(module, 'identity_configured', lambda: True)
     host = module.MCPHost()
     class Session:
         closed = False
@@ -117,7 +120,7 @@ def test_failed_discard_allows_local_release_without_remote_retry():
             raise ProtocolError('remote unavailable')
         async def release_local(self): self.released = True
     current, client = Session(), Client()
-    host.sessions['handle'] = (current, client)
+    host.sessions['handle'] = (current, client, module._current_scope_key(), module._remote_policy_key('POPPY_API_DESTINATIONS'))
     assert not host.call('discard', session='handle')['success']
     result = host.call('release_local', session='handle')
     assert result == {'success': True, 'remote_termination': 'unconfirmed'}
@@ -125,24 +128,26 @@ def test_failed_discard_allows_local_release_without_remote_retry():
     assert 'handle' not in host.sessions
 
 
-def test_tool_error_is_not_reported_as_success():
+def test_tool_error_is_not_reported_as_success(monkeypatch):
     import poppy_hermes.mcp as module
+    monkeypatch.setattr(module, 'identity_configured', lambda: True)
     host = module.MCPHost()
     class Client:
         async def call_tool(self, *args):
             return {'isError': True, 'content': [{'type': 'text', 'text': 'not found'}]}
-    host.sessions['handle'] = (object(), Client())
+    host.sessions['handle'] = (object(), Client(), module._current_scope_key(), module._remote_policy_key('POPPY_API_DESTINATIONS'))
     result = host.call('call', session='handle', name='find', arguments={})
     assert result['success'] is False and result['result']['isError'] is True
 
 
-def test_unrelated_value_error_is_not_reported_as_local_denial():
+def test_unrelated_value_error_is_not_reported_as_local_denial(monkeypatch):
     import poppy_hermes.mcp as module
+    monkeypatch.setattr(module, 'identity_configured', lambda: True)
     host = module.MCPHost()
     class Client:
         async def call_tool(self, *args):
             raise ValueError('MCP tool call was not authorized')
-    host.sessions['handle'] = (object(), Client())
+    host.sessions['handle'] = (object(), Client(), module._current_scope_key(), module._remote_policy_key('POPPY_API_DESTINATIONS'))
     assert host.call('call', session='handle', name='find', arguments={})['error'] == 'mcp_request_failed'
 
 

@@ -2,11 +2,25 @@
 import asyncio
 import re
 import secrets
-from http.cookies import CookieError, SimpleCookie
 from urllib.parse import urlsplit
 from poppy_agent.oauth import OAuthError
 
 _HEADER_NAME = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+
+
+def _cookie_value(header: str, name: str) -> str | None:
+    """Extract a single RFC 6265 cookie by exact name, ignoring unrelated cookies and rejecting duplicates."""
+    found: str | None = None
+    for part in header.split(';'):
+        key, sep, val = part.partition('=')
+        if not sep:
+            continue
+        if key.strip(' \t') != name:
+            continue
+        if found is not None:
+            return None
+        found = val.strip(' \t')
+    return found
 
 
 class DirectLoopback:
@@ -61,6 +75,8 @@ class DirectLoopback:
     async def _handle(self, reader, writer):
         completion = None
         launch_consumed = False
+        status = None
+        response_bytes = None
         try:
             raw = await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), 5)
             lines = raw.decode('iso-8859-1').split('\r\n')
@@ -91,7 +107,8 @@ class DirectLoopback:
             extra = []
             content_type = 'text/plain; charset=utf-8'
             policy = "default-src 'none'"
-            if path.path == '/start/' + self.ticket and not path.query and not self.opened and (self.authorization_url or self.start):
+            if (secrets.compare_digest(path.path.encode('utf-8'), ('/start/' + self.ticket).encode('ascii'))
+                    and not path.query and not self.opened and (self.authorization_url or self.start)):
                 self.opened = launch_consumed = True
                 if self.authorization_url is None:
                     try:
@@ -111,10 +128,8 @@ class DirectLoopback:
                 extra = [('Location', location), ('Set-Cookie', f'{self.cookie_name}={self.cookie}; HttpOnly; SameSite=Lax; Path=/; Max-Age=180')]
                 status, body = '302 Found', b'Continue in your browser.'
             elif path.path == '/callback' and self.opened and not self.claimed and not self.callback.done() and self.complete:
-                cookies = SimpleCookie()
-                cookies.load(headers.get('cookie', ''))
-                proof = cookies.get(self.cookie_name)
-                if proof is None or not secrets.compare_digest(proof.value, self.cookie):
+                proof = _cookie_value(headers.get('cookie', ''), self.cookie_name)
+                if proof is None or not secrets.compare_digest(proof.encode('utf-8'), self.cookie.encode('ascii')):
                     raise ValueError('browser binding missing')
                 self.claimed = True
                 callback_url = self.redirect_uri + ('?' + path.query if path.query else '')
@@ -144,19 +159,33 @@ class DirectLoopback:
                      'Content-Security-Policy: ' + policy, 'Connection: close',
                      f'Content-Length: {len(body)}']
             lines.extend(f'{key}: {value}' for key, value in extra)
-            writer.write(('\r\n'.join(lines) + '\r\n\r\n').encode('ascii') + body)
-            await writer.drain()
-            if status == '302 Found' and not self.launched.done():
-                self.launched.set_result(None)
-        except (asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, UnicodeError, ValueError, CookieError) as exc:
+            response_bytes = ('\r\n'.join(lines) + '\r\n\r\n').encode('ascii') + body
+        except (asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, UnicodeError, ValueError) as exc:
             if launch_consumed and completion is None and not self.launched.done():
                 completion = (False, exc)
-            writer.write(b'HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
-            await writer.drain()
+            try:
+                writer.write(b'HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+                await asyncio.wait_for(writer.drain(), 5)
+            except (OSError, asyncio.TimeoutError):
+                pass
         except Exception as exc:
             if launch_consumed and completion is None and not self.launched.done():
                 completion = (False, exc)
             raise
+        else:
+            try:
+                writer.write(response_bytes)
+                await asyncio.wait_for(writer.drain(), 5)
+            except asyncio.TimeoutError as exc:
+                if launch_consumed and completion is None and not self.launched.done():
+                    completion = (False, exc)
+            except Exception as exc:
+                if launch_consumed and completion is None and not self.launched.done():
+                    completion = (False, exc)
+                raise
+            else:
+                if status == '302 Found' and not self.launched.done():
+                    self.launched.set_result(None)
         finally:
             if completion is not None:
                 if not self.launched.done():
@@ -164,4 +193,14 @@ class DirectLoopback:
                 if not self.callback.done():
                     (self.callback.set_result if completion[0] else self.callback.set_exception)(completion[1])
             writer.close()
-            await writer.wait_closed()
+            try:
+                await asyncio.wait_for(writer.wait_closed(), 2)
+            except asyncio.TimeoutError:
+                if writer.transport is not None:
+                    writer.transport.abort()
+            except OSError:
+                pass
+            except BaseException:
+                if writer.transport is not None:
+                    writer.transport.abort()
+                raise

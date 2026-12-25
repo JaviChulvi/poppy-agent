@@ -1,0 +1,37 @@
+manifest_version: 2
+name: poppy
+version: "0.1.0"
+description: Personal Agent Protocol (Poppy 1.0) discovery, conversations, UCP Ask/catalog, OpenAPI, and MCP tools for Hermes Agent.
+author: JaviChulvi
+license: Apache-2.0
+python_dependencies:
+  - "poppy-hermes>=0.1.0,<0.2"
+provides_tools:
+  - poppy_discover
+  - poppy_conversation
+  - poppy_ask
+  - poppy_catalog
+  - poppy_api
+  - poppy_mcp
+  - poppy_search
+optional_env:
+  - POPPY_SINGLE_USER
+  - POPPY_STATE_DIR
+  - POPPY_CLIENT_ID
+  - POPPY_KEY_PATH
+  - POPPY_KEY_ID
+  - POPPY_USER_ID
+  - POPPY_SEARCH_URL
+  - POPPY_UCP_PROFILE_URL
+  - POPPY_UCP_ASK_PROFILE_URL
+  - POPPY_HANDOFF_DOMAINS
+  - POPPY_CONVERSATION_DESTINATIONS
+  - POPPY_API_DESTINATIONS
+  - POPPY_AUTH_DESTINATIONS
+  - POPPY_ASK_DESTINATIONS
+  - POPPY_CATALOG_DESTINATIONS
+  - POPPY_FEEDBACK_DESTINATIONS
+  - POPPY_LOCAL_COVERAGE_REVIEW
+  - POPPY_TRUSTED_OPERATOR_TERMINAL
+  - POPPY_READ_ONLY_PAGES
+  - POPPY_MCP_READ_ONLY

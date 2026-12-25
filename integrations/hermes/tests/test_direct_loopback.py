@@ -35,13 +35,12 @@ def test_genuine_direct_flow_with_loopback_browser(monkeypatch, tmp_path, capsys
             instance.append(self)
             return self
     monkeypatch.setattr(auth, 'DirectLoopback', CapturedLoopback)
-    async def fake_fetch(http, url, policy):
+    async def fake_meta(url, *, authorize_url=None):
         assert url == client_id
-        return {'client_id': client_id, 'redirect_uris': ['http://127.0.0.1/callback']}, url
-    monkeypatch.setattr(auth, '_fetch', fake_fetch)
+        return {'client_id': client_id, 'redirect_uris': ['http://127.0.0.1/callback']}
+    monkeypatch.setattr(auth, 'fetch_client_metadata', fake_meta)
     async def safe(_): pass
     monkeypatch.setattr(oauth, '_assert_safe_url', safe)
-    monkeypatch.setattr(auth, '_assert_safe_url', safe)
     seen = []
     exchanges = []
     def token_handler(req):
@@ -116,8 +115,8 @@ def test_loopback_refuses_wrong_host_and_repeated_launch():
 def test_unregistered_redirect_never_opens_issuer(monkeypatch, tmp_path):
     company = SimpleNamespace(identifier='https://merchant.example', organization={'name': 'Merchant', 'domain': 'merchant.example'},
         document={'auth': {}}, issuer_metadata={'issuer': 'https://merchant.example', 'grant_types_supported': ['authorization_code', 'refresh_token']})
-    async def metadata(*args): return {'client_id': 'https://agent.example/client', 'redirect_uris': ['https://agent.example/other']}, None
-    monkeypatch.setattr(auth, '_fetch', metadata)
+    async def metadata(*args, **kwargs): return {'client_id': 'https://agent.example/client', 'redirect_uris': ['https://agent.example/other']}
+    monkeypatch.setattr(auth, 'fetch_client_metadata', metadata)
     key = ec.generate_private_key(ec.SECP256R1())
     async def pairwise(_): return 'u'
     async def run():
@@ -206,11 +205,10 @@ def test_terminal_interrupt_cancels_token_exchange_without_saving(monkeypatch, t
             instance.append(self)
             return self
     monkeypatch.setattr(auth, 'DirectLoopback', CapturedLoopback)
-    async def metadata(*args): return {'client_id': client_id, 'redirect_uris': ['http://127.0.0.1/callback']}, None
+    async def metadata(*args, **kwargs): return {'client_id': client_id, 'redirect_uris': ['http://127.0.0.1/callback']}
     async def safe(_): pass
     async def pairwise(_): return 'user'
-    monkeypatch.setattr(auth, '_fetch', metadata)
-    monkeypatch.setattr(auth, '_assert_safe_url', safe)
+    monkeypatch.setattr(auth, 'fetch_client_metadata', metadata)
     monkeypatch.setattr(oauth, '_assert_safe_url', safe)
     monkeypatch.setattr('builtins.input', lambda _: 'OPEN')
     entered, stopped = asyncio.Event(), asyncio.Event()
@@ -258,12 +256,11 @@ def test_par_is_pushed_lazily_on_browser_launch_with_full_callback_window(monkey
             instance.append(self)
             return self
     monkeypatch.setattr(auth, 'DirectLoopback', CapturedLoopback)
-    async def fake_fetch(http, url, policy):
-        return {'client_id': client_id, 'redirect_uris': ['http://127.0.0.1/callback']}, url
-    monkeypatch.setattr(auth, '_fetch', fake_fetch)
+    async def fake_meta(url, *, authorize_url=None):
+        return {'client_id': client_id, 'redirect_uris': ['http://127.0.0.1/callback']}
+    monkeypatch.setattr(auth, 'fetch_client_metadata', fake_meta)
     async def safe(_): pass
     monkeypatch.setattr(oauth, '_assert_safe_url', safe)
-    monkeypatch.setattr(auth, '_assert_safe_url', safe)
     monkeypatch.setattr('builtins.input', lambda _: 'OPEN')
     par_calls = []
     captured_state = []
@@ -330,9 +327,9 @@ def test_par_preflight_rejects_before_launch_url_or_par_call(monkeypatch, capsys
         'authorization_endpoint': 'https://merchant.example/authorize',
         'pushed_authorization_request_endpoint': 'https://merchant.example/par',
         'token_endpoint': 'https://merchant.example/token'})
-    async def fake_fetch(http, url, policy):
-        return {'client_id': client_id, 'redirect_uris': ['http://127.0.0.1/callback']}, url
-    monkeypatch.setattr(auth, '_fetch', fake_fetch)
+    async def fake_meta(url, *, authorize_url=None):
+        return {'client_id': client_id, 'redirect_uris': ['http://127.0.0.1/callback']}
+    monkeypatch.setattr(auth, 'fetch_client_metadata', fake_meta)
     monkeypatch.setattr('builtins.input', lambda _: 'OPEN')
     monkeypatch.setattr(oauth, '_safe_client', lambda **kw: httpx.AsyncClient(
         transport=httpx.MockTransport(lambda req: pytest.fail('PAR endpoint must not be contacted'))))
@@ -409,4 +406,109 @@ def test_loopback_resolves_futures_if_redirect_fails_after_consuming_ticket(fail
         assert listener.opened and listener.launched.done() and listener.callback.done()
         with pytest.raises(ConnectionResetError if failure == 'disconnect' else ValueError):
             await listener.callback
+    asyncio.run(run())
+
+
+def test_loopback_ignores_malformed_sibling_cookies_rejects_dup_cookie_and_non_ascii_ticket():
+    async def run():
+        listener = await DirectLoopback().open(0)
+        listener.authorization_url = 'https://issuer.example/authorize'
+        async def complete(_): return 'ok'
+        listener.complete = complete
+        try:
+            async def raw_get(raw_request):
+                reader, writer = await asyncio.open_connection('127.0.0.1', listener.port)
+                writer.write(raw_request.encode('iso-8859-1'))
+                await writer.drain()
+                reply = await reader.read(4096)
+                writer.close()
+                await writer.wait_closed()
+                return reply.decode('ascii', errors='replace')
+            non_ascii = await raw_get(f'GET /start/caf\xe9 HTTP/1.1\r\nHost: 127.0.0.1:{listener.port}\r\n\r\n')
+            assert non_ascii.startswith('HTTP/1.1 400') and not listener.opened
+            assert (await raw_get(f'GET /start/{listener.ticket} HTTP/1.1\r\nHost: 127.0.0.1:{listener.port}\r\n\r\n')).startswith('HTTP/1.1 302')
+            dup_in_header = await raw_get(
+                f'GET /callback?state=s HTTP/1.1\r\nHost: 127.0.0.1:{listener.port}\r\n'
+                f'Cookie: {listener.cookie_name}={listener.cookie}; {listener.cookie_name}=other\r\n\r\n'
+            )
+            assert dup_in_header.startswith('HTTP/1.1 400') and not listener.claimed
+            ok = await raw_get(
+                f'GET /callback?state=s HTTP/1.1\r\nHost: 127.0.0.1:{listener.port}\r\n'
+                f'Cookie: bad[cookie]=val[1]; other="unterminated; {listener.cookie_name}={listener.cookie}\r\n\r\n'
+            )
+            assert ok.startswith('HTTP/1.1 200')
+            assert await asyncio.wait_for(listener.callback, timeout=2) == 'ok'
+        finally:
+            await listener.close()
+    asyncio.run(run())
+
+
+def test_auth_cli_subparsers_reject_invalid_flags_and_accept_all_actions(monkeypatch):
+    parser = auth._build_parser()
+    assert parser.parse_args(['status', 'example.com']).action == 'status'
+    assert parser.parse_args(['direct-sign-in', 'example.com', '--port', '8765', '--scope', 'orders:read']).port == 8765
+    assert parser.parse_args(['disconnect', 'example.com', '--same-account', 'other.example']).same_account == ['other.example']
+    assert parser.parse_args(['continue-conversation', 'example.com', '--reference', 'abc', '--direct', 'open']).direct == 'open'
+    assert parser.parse_args(['direct-sign-in', 'example.com']).port is None
+    with pytest.raises(SystemExit) as bad_flag:
+        parser.parse_args(['status', 'example.com', '--replace'])
+    assert bad_flag.value.code == 2
+    with pytest.raises(SystemExit) as bad_port:
+        parser.parse_args(['forget', 'example.com', '--port', '8765'])
+    assert bad_port.value.code == 2
+    # Missing --port for direct-sign-in still reaches run() validation with exit code 1
+    import sys as _sys
+    monkeypatch.setattr(auth.os, 'isatty', lambda _fd: True)
+    monkeypatch.setattr(_sys, 'argv', ['poppy-hermes-auth', 'direct-sign-in', 'example.com', '--scope', 'orders:read'])
+    monkeypatch.setattr(auth, 'run', lambda *a, **kw: (_ for _ in ()).throw(ValueError('An explicit loopback port is required')))
+    with pytest.raises(SystemExit) as missing_port:
+        auth.main()
+    assert missing_port.value.code == 1
+
+
+def test_loopback_drain_timeout_does_not_write_second_400_and_close_timeout_aborts_transport(monkeypatch):
+    async def run():
+        listener = DirectLoopback()
+        listener.port = 9999
+        listener.authorization_url = 'https://issuer.example/authorize'
+        raw = f'GET /start/{listener.ticket} HTTP/1.1\r\nHost: 127.0.0.1:9999\r\n\r\n'.encode('iso-8859-1')
+
+        class FakeReader:
+            async def readuntil(self, sep):
+                return raw
+
+        class FakeTransport:
+            def __init__(self):
+                self.aborted = False
+
+            def abort(self):
+                self.aborted = True
+
+        class StalledWriter:
+            def __init__(self):
+                self.writes = []
+                self.transport = FakeTransport()
+                self.closed = False
+
+            def write(self, data):
+                self.writes.append(data)
+
+            async def drain(self):
+                raise asyncio.TimeoutError()
+
+            def close(self):
+                self.closed = True
+
+            async def wait_closed(self):
+                raise asyncio.TimeoutError()
+
+        writer = StalledWriter()
+        await listener._handle(FakeReader(), writer)
+        # Must NOT append a second HTTP 400 response after 302 write timed out
+        assert len(writer.writes) == 1 and writer.writes[0].startswith(b'HTTP/1.1 302 Found')
+        assert writer.closed is True and writer.transport.aborted is True
+        assert listener.launched.done() and listener.callback.done()
+        with pytest.raises(asyncio.TimeoutError):
+            await listener.callback
+
     asyncio.run(run())
