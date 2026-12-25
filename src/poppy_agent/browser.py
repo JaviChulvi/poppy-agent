@@ -91,10 +91,12 @@ async def join_browser(
     - ``discard()`` destroys the entire browser context on any failed or
       interrupted join; never reuse a discarded context.
     """
+    if getattr(session, '_enable_operations', False):
+        raise ValueError('Sessions with enable_operations=True only support task coverage and MCP Operations')
     if tokens is None and authorize_account is not None:
         raise ValueError('authorize_account requires tokens')
     if tokens is not None:
-        from .oauth import OAuthError, Tokens, _resource_for_server, _scopes, _token_binding, _valid_session_tokens
+        from .oauth import Tokens, _scopes, _token_binding, _valid_session_tokens
         if not isinstance(tokens, Tokens) or not callable(authorize_account):
             raise ValueError('Signed-in browser join requires valid tokens and host authorization')
     async with contextlib.AsyncExitStack() as stack:
@@ -124,7 +126,7 @@ async def join_browser(
                     raise ValueError
                 from . import _authorize_url
                 await _authorize_url(endpoint, session.authorize_destination)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, httpx.InvalidURL):
             raise BrowserJoinError('Browser join endpoint is not authorized') from None
         authorize_url = endpoint.rstrip('/') + '/authorize'
         validate_binding = None
@@ -150,19 +152,7 @@ async def join_browser(
             def validate_binding():
                 if _binding() != expected_binding:
                     raise ProtocolError('Account binding changed', code='account_preflight_failed')
-            if cross_host:
-                from . import _authorize_url
-                metadata_url = f'{parts.scheme}://{parts.netloc}/.well-known/oauth-protected-resource' + parts.path
-                try:
-                    await _authorize_url(metadata_url, session.authorize_destination)
-                except (ValueError, TypeError):
-                    raise BrowserJoinError('Browser join metadata destination is not authorized') from None
-            try:
-                resource = await _resource_for_server(endpoint, session.company_host, session.company.identifier)
-            except OAuthError as exc:
-                raise BrowserJoinError('Browser join resource is not verified') from exc
-            validate_binding()
-            if tokens.resource != resource:
+            if tokens.resource is not None:
                 raise ValueError('Account token is for a different resource')
             if authorize_account is None:
                 raise ValueError('Signed-in browser join requires valid tokens and host authorization')

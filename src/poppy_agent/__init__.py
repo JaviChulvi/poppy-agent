@@ -15,7 +15,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, AsyncIterator, Callable
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import unquote, urljoin, urlsplit
 
 import httpcore
 import httpx
@@ -48,6 +48,8 @@ class _AddressLookupFailed(DiscoveryError):
 _rate_limits: dict[str, float] = {}
 _rate_lock = threading.Lock()
 _rate_checks = 0
+_MAX_RETRY_AFTER = 86400
+_MAX_JSON_DEPTH = 64
 
 
 def _rate_limited(url, retry_after=None):
@@ -62,19 +64,25 @@ def _rate_limited(url, retry_after=None):
         if _rate_limits.get(url, now) <= now:
             _rate_limits.pop(url, None)
         if retry_after is not None:
-            _rate_limits[url] = max(_rate_limits.get(url, 0), now + retry_after)
+            delay = float(_MAX_RETRY_AFTER) if not math.isfinite(retry_after) else max(0.0, min(float(retry_after), float(_MAX_RETRY_AFTER)))
+            existing = _rate_limits.get(url, 0.0)
+            if delay > 0.0 and now + delay > existing:
+                _rate_limits[url] = now + delay
+                return math.ceil(delay)
         deadline = _rate_limits.get(url, now)
-    remaining = max(0, deadline - now)
-    return math.ceil(remaining) if math.isfinite(remaining) else None
+    remaining = min(max(0.0, deadline - now), float(_MAX_RETRY_AFTER))
+    if remaining <= 0.0:
+        return 0
+    return max(1, math.ceil(remaining - math.ulp(deadline)))
 
 
 def _retry_delay(value):
     try:
         if re.fullmatch(r'[0-9]+', value):
             digits = value.lstrip('0') or '0'
-            return int(digits) if len(digits) <= 10 else math.inf
+            return min(int(digits), _MAX_RETRY_AFTER) if len(digits) <= 10 else _MAX_RETRY_AFTER
         when = parsedate_to_datetime(value)
-        return max(0, (when - datetime.now(timezone.utc)).total_seconds())
+        return min(float(_MAX_RETRY_AFTER), max(0.0, (when - datetime.now(timezone.utc)).total_seconds()))
     except (TypeError, ValueError, OverflowError):
         return None
 
@@ -117,14 +125,12 @@ async def _resolve_addresses(host: str) -> list[str]:
 
 
 async def _assert_safe_url(url: str, authorize_url: Callable[[str], bool] | None = None):
-    try:
-        parsed = urlsplit(url)
-        if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None
-                or parsed.password is not None or parsed.port not in (None, 443) or parsed.fragment):
-            raise ValueError
-    except ValueError as exc:
-        raise DiscoveryError("invalid_url", "Expected a public HTTPS URL") from exc
-    await _resolve_addresses(parsed.hostname)
+    if not _is_https_url(url):
+        raise DiscoveryError("invalid_url", "Expected a public HTTPS URL")
+    host = urlsplit(url).hostname
+    if not host:
+        raise DiscoveryError("invalid_url", "Expected a public HTTPS URL")
+    await _resolve_addresses(host)
     await _authorize_url(url, authorize_url)
 
 
@@ -138,7 +144,7 @@ async def _authorize_url(url, authorize_url):
             raise DiscoveryError("url_not_authorized", "URL was not authorized")
 
 
-def _parse_json_object(body: bytes | bytearray) -> dict[str, Any]:
+def _parse_json_strict(body: bytes | bytearray | str, *, reject_duplicates: bool = False) -> Any:
     def unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         result: dict[str, Any] = {}
         for key, value in pairs:
@@ -146,10 +152,42 @@ def _parse_json_object(body: bytes | bytearray) -> dict[str, Any]:
                 raise ValueError("duplicate key")
             result[key] = value
         return result
+
+    def finite_float(raw: str) -> float:
+        value = float(raw)
+        if not math.isfinite(value):
+            raise ValueError("Non-finite JSON number")
+        return value
+
+    kwargs: dict[str, Any] = {
+        "parse_constant": lambda value: (_ for _ in ()).throw(ValueError(value)),
+        "parse_float": finite_float,
+    }
+    if reject_duplicates:
+        kwargs["object_pairs_hook"] = unique_pairs
     try:
-        data = json.loads(body, object_pairs_hook=unique_pairs, parse_constant=lambda value: (_ for _ in ()).throw(ValueError(value)))
+        data = json.loads(body, **kwargs)
     except RecursionError as exc:
         raise ValueError("JSON nesting too deep") from exc
+    if isinstance(data, (dict, list)):
+        stack: list[tuple[Any, int]] = [(data, 1)]
+        while stack:
+            current, depth = stack.pop()
+            if depth > _MAX_JSON_DEPTH:
+                raise ValueError("JSON nesting too deep")
+            if isinstance(current, dict):
+                for value in current.values():
+                    if isinstance(value, (dict, list)):
+                        stack.append((value, depth + 1))
+            elif isinstance(current, list):
+                for value in current:
+                    if isinstance(value, (dict, list)):
+                        stack.append((value, depth + 1))
+    return data
+
+
+def _parse_json_object(body: bytes | bytearray) -> dict[str, Any]:
+    data = _parse_json_strict(body, reject_duplicates=True)
     if not isinstance(data, dict):
         raise ValueError("JSON root must be an object")
     return data
@@ -434,15 +472,43 @@ def _version(value):
 
 
 def _is_https_url(value: Any, *, allow_query: bool = True) -> bool:
-    if not isinstance(value, str):
+    if not isinstance(value, str) or not 1 <= len(value) <= 4096:
+        return False
+    if "\\" in value or any(ord(c) < 0x21 or ord(c) == 0x7f for c in value):
         return False
     try:
         parsed = urlsplit(value)
-        return (parsed.scheme == "https" and bool(parsed.hostname) and parsed.username is None
+        if not (parsed.scheme == "https" and bool(parsed.hostname) and parsed.username is None
                 and parsed.password is None and parsed.port in (None, 443) and not parsed.fragment
-                and (allow_query or not parsed.query))
-    except ValueError:
+                and (allow_query or not parsed.query)):
+            return False
+        httpx.URL(value)
+        return True
+    except (ValueError, httpx.InvalidURL):
         return False
+
+
+def _well_known_url(base_url: str, suffix: str) -> str:
+    if not _is_https_url(base_url, allow_query=False):
+        raise ValueError("Invalid well-known base URL")
+    parts = urlsplit(base_url)
+    if "\\" in parts.path or "//" in parts.path:
+        raise ValueError("Invalid well-known path")
+    for segment in parts.path.split("/"):
+        decoded = unquote(segment)
+        if (segment in (".", "..") or decoded in (".", "..") or "/" in decoded or "\\" in decoded
+                or "%" in decoded or any(ord(c) < 0x21 or ord(c) == 0x7f for c in decoded)):
+            raise ValueError("Invalid well-known path")
+    path = parts.path.rstrip("/")
+    expected_path = f"/.well-known/{suffix}{path}"
+    candidate = f"{parts.scheme}://{parts.netloc}{expected_path}"
+    try:
+        normalized = str(httpx.URL(candidate))
+    except (ValueError, httpx.InvalidURL) as exc:
+        raise ValueError("Invalid well-known URL") from exc
+    if urlsplit(normalized).path != expected_path:
+        raise ValueError("Invalid well-known path")
+    return normalized
 
 
 def _validate_document(document, host):
@@ -452,11 +518,25 @@ def _validate_document(document, host):
         raise DiscoveryError("invalid_document", "Invalid organization")
     if org["domain"].lower() != host.lower():
         raise DiscoveryError("organization_domain_mismatch", "Organization domain does not match document host")
+    if "logo_uri" in org and not _is_https_url(org["logo_uri"]):
+        raise DiscoveryError("invalid_document", "Invalid organization logo_uri")
     if not any(key in document for key in ("agent", "apis", "web")):
         raise DiscoveryError("invalid_document", "No interfaces advertised")
     for key, expected in (("agent", dict), ("apis", list), ("web", dict), ("auth", dict)):
         if key in document and not isinstance(document[key], expected):
             raise DiscoveryError("invalid_document", "Invalid discovery field")
+    if "tasks" in document:
+        tasks = document["tasks"]
+        if not isinstance(tasks, dict) or not _is_https_url(tasks.get("endpoint")):
+            raise DiscoveryError("invalid_document", "Invalid tasks endpoint")
+    if "extensions" in document:
+        extensions = document["extensions"]
+        if (not isinstance(extensions, dict)
+                or any(not isinstance(entries, list)
+                       or any(not isinstance(item, dict) or ("endpoint" in item and not _is_https_url(item["endpoint"]))
+                              for item in entries)
+                       for entries in extensions.values())):
+            raise DiscoveryError("invalid_document", "Invalid extensions")
 
     agent = document.get("agent", {})
     protocols = agent.get("protocols", [])
@@ -568,8 +648,10 @@ async def discover_async(domain: str, *, authorize_url: Callable[[str], bool] | 
             if (servers and issuer not in servers) or (not servers and issuer is not None):
                 raise DiscoveryError("invalid_metadata", "Issuer is not verified")
             if issuer:
-                issuer_parts = urlsplit(issuer)
-                issuer_url = f"{issuer_parts.scheme}://{issuer_parts.netloc}/.well-known/oauth-authorization-server{issuer_parts.path}"
+                try:
+                    issuer_url = _well_known_url(issuer, "oauth-authorization-server")
+                except ValueError as exc:
+                    raise DiscoveryError("invalid_metadata", "Invalid issuer") from exc
                 issuer_metadata, _ = await _fetch(client, issuer_url, authorize_url)
                 resources = issuer_metadata.get("protected_resources")
                 grants = issuer_metadata.get("grant_types_supported")

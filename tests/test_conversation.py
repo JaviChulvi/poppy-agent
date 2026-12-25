@@ -41,6 +41,7 @@ def _install_company(monkeypatch, handler, *, endpoint='https://example.com/conv
     async def safe_url(url):
         assert url.startswith('https://example.com/')
 
+    monkeypatch.setattr(poppy_agent, '_rate_limits', {})
     monkeypatch.setattr(poppy_agent, 'discover_async', discover)
     monkeypatch.setattr(poppy_agent, '_assert_safe_url', safe_url)
     monkeypatch.setattr(poppy_agent, '_safe_client', lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
@@ -159,16 +160,17 @@ def test_unknown_send_can_only_retry_identical_request_and_does_not_rewind_curso
     assert calls[1] == calls[3]
 
 
-@pytest.mark.parametrize('status,unknown', [(401, True), (408, True), (429, True), (500, True)])
+@pytest.mark.parametrize('status,unknown', [(401, True), (408, True), (429, False), (500, True)])
 def test_send_http_errors_preserve_outcome_semantics(monkeypatch, status, unknown):
-    from poppy_agent.conversation import ProtocolError, OutcomeUnknown
+    from poppy_agent.conversation import ProtocolError, OutcomeUnknown, RetryLater
     key = ec.generate_private_key(ec.SECP256R1())
     async def handler(request):
         return httpx.Response(status, json={'error': 'unauthorized'})
     _install_company(monkeypatch, handler)
     async def exercise():
         async with _conversation(key) as conversation:
-            with pytest.raises(OutcomeUnknown if unknown else ProtocolError):
+            expected = OutcomeUnknown if unknown else (RetryLater if status == 429 else ProtocolError)
+            with pytest.raises(expected):
                 await conversation.send('hello', wait=0, message_id='fixed')
             assert conversation.uncertain_message_id == ('fixed' if unknown else None)
     asyncio.run(exercise())
@@ -1521,7 +1523,8 @@ def test_handoff_429_reports_delay_and_preserves_prior_uncertainty(monkeypatch, 
             with pytest.raises(RetryLater): await mutate()
             if prior_unknown:
                 with pytest.raises(HandoffOutcomeUnknown): await c.send('different')
-            c._retry_after = 0
+            import poppy_agent
+            poppy_agent._rate_limits.clear()
             await mutate()
             assert c.uncertain_handoff is None
     asyncio.run(exercise())
@@ -1577,7 +1580,8 @@ def test_uncertain_retry_never_moves_to_new_version_endpoint(monkeypatch):
 
 
 def test_unknown_initial_send_after_empty_429_retries_same_id_after_cooldown(monkeypatch):
-    from poppy_agent.conversation import OutcomeUnknown, RetryLater
+    import poppy_agent
+    from poppy_agent.conversation import RetryLater
     calls = []
     async def handler(request):
         calls.append((request.url.path, request.content))
@@ -1586,10 +1590,10 @@ def test_unknown_initial_send_after_empty_429_retries_same_id_after_cooldown(mon
     _install_company(monkeypatch, handler)
     async def exercise():
         async with _conversation(ec.generate_private_key(ec.SECP256R1())) as c:
-            with pytest.raises(OutcomeUnknown): await c.send('question', wait=0, message_id='fixed')
+            with pytest.raises(RetryLater) as first: await c.send('question', wait=0, message_id='fixed')
+            assert first.value.retry_after == 5 and c.uncertain_message_id is None
             with pytest.raises(RetryLater): await c.send('question', wait=0, message_id='fixed')
-            assert c.uncertain_message_id == 'fixed'
-            c._retry_after = 0
+            poppy_agent._rate_limits.clear()
             await c.send('question', wait=0, message_id='fixed')
             assert c.conversation_id == 'cnv' and c.uncertain_message_id is None
     asyncio.run(exercise())
@@ -2439,7 +2443,9 @@ def test_conversation_continue_without_task_coverage(monkeypatch):
         if request.url.path == '/tasks':
             if mode[0] == 'offline':
                 raise httpx.ConnectError('offline', request=request)
-            return httpx.Response(500, json={'error': 'server_error'})
+            if mode[0] == 'http400':
+                return httpx.Response(400, json={'error': 'bad_request'})
+            return httpx.Response(500 if mode[0] == 'http500' else 404, json={'error': 'server_error'})
         return httpx.Response(201, json=_page())
 
     monkeypatch.setattr(poppy_agent, 'discover_async', discover)
@@ -2460,7 +2466,16 @@ def test_conversation_continue_without_task_coverage(monkeypatch):
                 c.continue_without_task_coverage()
             resp = await c.send('Hello', wait=0)
             assert resp.conversation_id == 'cnv'
-        mode[0] = 'http500'
+        for status_mode in ('http500', 'http404'):
+            mode[0] = status_mode
+            async with _conversation(ec.generate_private_key(ec.SECP256R1())) as c:
+                with pytest.raises(ProtocolError) as err:
+                    await c.task_coverage()
+                assert err.value.code == 'coverage_unavailable'
+                c.continue_without_task_coverage()
+                resp = await c.send('Hello', wait=0)
+                assert resp.conversation_id == 'cnv'
+        mode[0] = 'http400'
         async with _conversation(ec.generate_private_key(ec.SECP256R1())) as c:
             with pytest.raises(ProtocolError):
                 await c.task_coverage()

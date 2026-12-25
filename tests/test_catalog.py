@@ -247,7 +247,7 @@ def test_sdk_discovery_authorization_and_mcp_stream(mode, version, monkeypatch):
             for _ in range(2):
                 with pytest.raises(RetryLater) as error:
                     await catalog.search_catalog('example.com', 'shoes', **kwargs)
-                assert error.value.retry_after is None if mode == 'rate_limit_invalid' else error.value.retry_after > 0
+                assert error.value.retry_after > 0
         elif mode in ('combined_ask', 'sse', 'sse_cr_fragmented', 'sse_large', 'session_ended', 'session_ended_flat', 'session_ended_rpc_200'):
             result = await catalog.search_catalog('example.com', 'shoes', **kwargs)
             assert result['products'][0]['id'] == 'shoe'
@@ -272,7 +272,7 @@ def test_sdk_discovery_authorization_and_mcp_stream(mode, version, monkeypatch):
     if mode == 'sse_large':
         assert sum(scanned) < 102000
     if mode.startswith('rate_limit'):
-        assert poppy_agent._rate_limited('https://partner.example') is None if mode == 'rate_limit_invalid' else poppy_agent._rate_limited('https://partner.example') > 0
+        assert poppy_agent._rate_limited('https://partner.example') > 0
         assert len(requests) == 1
         return
     assert len(cleanup) == 1

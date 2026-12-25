@@ -5,13 +5,13 @@ import asyncio
 import base64
 import copy
 import hashlib
-import json
 import posixpath
 import re
 import secrets
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, NoReturn
 from urllib.parse import unquote, urljoin, urlsplit
 
@@ -19,9 +19,9 @@ import httpx
 from cryptography.hazmat.primitives.asymmetric import ec
 
 from . import (FeedbackNotSent, FeedbackOutcomeUnknown, _AddressLookupFailed, _assert_identity_encoding,
-               _assert_safe_url, _authorize_url, _is_https_url, _rate_limited, _read_bounded_bytes,
-               _read_identity_body, _retry_delay, _safe_client, discover_async)
-from .conversation import ProtocolError, RetryLater, _json
+               _assert_safe_url, _authorize_url, _is_https_url, _parse_json_strict, _rate_limited,
+               _read_bounded_bytes, _read_identity_body, _retry_delay, _safe_client, discover_async)
+from .conversation import ProtocolError, RetryLater, _ID, _canonical_json, _json
 
 if TYPE_CHECKING:
     from .conversation import Signer
@@ -169,7 +169,7 @@ def _sign_operator_request(operator_signer, method, url, headers, body=b''):
     if not members or not labels or set(members) != labels:
         raise _OperatorSignatureError('Invalid RFC 9421 signature headers')
     has_auth = any(k.lower() == 'authorization' for k in headers)
-    if not any('poppy-session' in members[label] and (not has_auth or 'authorization' in members[label])
+    if not all('poppy-session' in members[label] and (not has_auth or 'authorization' in members[label])
                for label in labels):
         raise _OperatorSignatureError('Operator signature must cover poppy-session and authorization when present')
     for key, value in normalized.values():
@@ -182,12 +182,12 @@ def _check_rate_limit(origin: str, *, rate_limited: Callable[..., float | None] 
         raise RetryLater(float('inf') if remaining is None else remaining)
 
 
-def _raise_rate_limit(origin: str, response: httpx.Response, *, default_delay: float | None = 60,
+def _raise_rate_limit(origin: str, response: httpx.Response, *, default_delay: float = 60,
                       rate_limited: Callable[..., float | None] | None = None) -> NoReturn:
     delay = _retry_delay(response.headers.get('retry-after', ''))
-    limit = (float('inf') if default_delay is None else default_delay) if delay is None else delay
+    limit = default_delay if delay is None else delay
     remaining = (rate_limited or _rate_limited)(origin, limit)
-    raise RetryLater(float('inf') if remaining is None else remaining)
+    raise RetryLater(default_delay if remaining is None else remaining)
 
 
 def _build_signed_headers(session_obj: Any, *, method: str, url: str, issuer: str | None, poppy_version: str,
@@ -239,9 +239,10 @@ def _parse_poppy_extensions(header):
         pos = sep.end()
 
 
-def _parse_auth_challenges(text):
+def _parse_auth_challenges(text, *, detect_duplicates=False):
+    if not isinstance(text, str) or not text or len(text) > 2048:
+        return []
     challenges = []
-    text = text[:2048]
     pos, n = 0, len(text)
     while pos < n:
         while pos < n and text[pos] in ' \t,':
@@ -254,6 +255,7 @@ def _parse_auth_challenges(text):
         scheme = scheme_match.group(1).lower()
         pos = scheme_match.end()
         params = {}
+        duplicates = set()
         while pos < n and text[pos] in ' \t':
             pos += 1
         if pos < n and text[pos] != ',':
@@ -267,7 +269,10 @@ def _parse_auth_challenges(text):
                         break
                     key = param.group(1).lower()
                     val = re.sub(r'\\(.)', r'\1', param.group(2)) if param.group(2) is not None else param.group(3)
-                    params.setdefault(key, val)
+                    if key in params:
+                        duplicates.add(key)
+                    else:
+                        params[key] = val
                     pos = param.end()
                     while pos < n and text[pos] in ' \t':
                         pos += 1
@@ -280,26 +285,59 @@ def _parse_auth_challenges(text):
                         pos = next_pos
                         break
                     pos = next_pos
-        challenges.append((scheme, params))
+        challenges.append((scheme, params, duplicates) if detect_duplicates else (scheme, params))
     return challenges
+
+
+def _is_dpop_nonce_challenge(headers) -> bool:
+    raw = headers.get('www-authenticate', '')
+    if not isinstance(raw, str) or not raw or len(raw) > 2048:
+        return False
+    dpop = [c for c in _parse_auth_challenges(raw, detect_duplicates=True) if c[0] == 'dpop']
+    if len(dpop) != 1:
+        return False
+    _, params, duplicates = dpop[0]
+    return 'error' not in duplicates and params.get('error') == 'use_dpop_nonce'
+
+
+def _extract_challenge_fields(params, duplicates):
+    if duplicates & {'error', 'scope', 'resource_metadata'}:
+        return None, None, None
+    error = params.get('error')
+    if error not in ('invalid_token', 'insufficient_scope'):
+        error = None
+    scope = params.get('scope')
+    required_scope = (scope if isinstance(scope, str) and 1 <= len(scope) <= 512
+                      and re.fullmatch(r'[\x21\x23-\x5b\x5d-\x7e ]+', scope) else None)
+    metadata = params.get('resource_metadata')
+    metadata_url = (metadata if isinstance(metadata, str) and 1 <= len(metadata) <= 1024
+                    and not any(c.isspace() or c == '"' for c in metadata) and _is_https_url(metadata) else None)
+    return error, required_scope, metadata_url
 
 
 def _extract_auth_challenge(headers, *, preferred_scheme=None):
     raw = headers.get('www-authenticate', '')
     if not isinstance(raw, str) or not raw:
         return None, None, None
-    challenges = [c for c in _parse_auth_challenges(raw) if c[0] in ('bearer', 'dpop')]
+    challenges = [c for c in _parse_auth_challenges(raw, detect_duplicates=True) if c[0] in ('bearer', 'dpop')]
     if not challenges:
         return None, None, None
-    chosen = next((c for c in challenges if preferred_scheme and c[0] == preferred_scheme), challenges[0])[1]
-    error = chosen.get('error')
-    error = error if error in ('invalid_token', 'insufficient_scope') else None
-    scope = chosen.get('scope')
-    required_scope = scope if isinstance(scope, str) and 1 <= len(scope) <= 512 and re.fullmatch(r'[\x21\x23-\x5b\x5d-\x7e ]+', scope) else None
-    metadata = chosen.get('resource_metadata')
-    metadata_url = (metadata if isinstance(metadata, str) and 1 <= len(metadata) <= 1024
-                    and not any(c.isspace() or c == '"' for c in metadata) and _is_https_url(metadata) else None)
-    return error, required_scope, metadata_url
+    if preferred_scheme in ('bearer', 'dpop'):
+        matched = [c for c in challenges if c[0] == preferred_scheme]
+        if matched:
+            if len(matched) != 1:
+                return None, None, None
+            return _extract_challenge_fields(matched[0][1], matched[0][2])
+    by_scheme: dict[str, list[Any]] = {}
+    for item in challenges:
+        by_scheme.setdefault(item[0], []).append(item)
+    for scheme, items in by_scheme.items():
+        if len(items) != 1:
+            continue
+        fields = _extract_challenge_fields(items[0][1], items[0][2])
+        if any(fields):
+            return fields
+    return None, None, None
 
 
 async def _iter_sse_payloads(response, *, too_large_message='Response too large'):
@@ -414,6 +452,185 @@ def _validate_alternative(alternative, apis):
     alternative['references'] = valid
     return alternative
 
+def _normalize_task_key(text: str) -> str:
+    cleaned = ' '.join(re.sub(r'[^\w\s]+', ' ', text.casefold()).split())
+    return cleaned or ' '.join(text.casefold().split())
+
+
+def _parse_operation_expiry(value: str) -> datetime:
+    expiry = datetime.fromisoformat(value.replace('Z', '+00:00'))
+    if expiry.tzinfo is None:
+        raise ValueError('Operation expiry must include timezone')
+    return expiry
+
+
+def _validate_operation_object(operation: Any) -> tuple[dict[str, Any], datetime]:
+    if (not isinstance(operation, dict)
+            or any(not isinstance(operation.get(k), str) or not _ID.fullmatch(operation[k]) for k in ('operation_id', 'revision'))
+            or not isinstance(operation.get('terms'), dict)
+            or not isinstance(operation.get('expires_at'), str)
+            or ('summary' in operation and (not isinstance(operation['summary'], str) or not operation['summary']))):
+        raise ProtocolError('Invalid operation')
+    try:
+        expiry = _parse_operation_expiry(operation['expires_at'])
+    except ValueError as exc:
+        raise ProtocolError('Invalid operation expiry') from exc
+    return operation, expiry
+
+
+def _validate_user_approval_inputs(*, input_type: str | None = 'typed', reference: str | None = None) -> None:
+    if input_type is not None:
+        if (not isinstance(input_type, str) or not 1 <= len(input_type) <= 64
+                or any(ord(c) < 0x20 or ord(c) >= 0x7f for c in input_type)):
+            raise ValueError('Operation preview or approval is invalid')
+    if reference is not None and (not isinstance(reference, str) or not _ID.fullmatch(reference)):
+        raise ValueError('Operation preview or approval is invalid')
+
+
+def _build_user_approval(operation_id: str, revision: str, *, input_type: str | None = 'typed', reference: str | None = None) -> dict[str, Any]:
+    approval: dict[str, Any] = {
+        'operation_id': operation_id,
+        'revision': revision,
+        'approver': 'user',
+        'approved_at': int(time.time()),
+    }
+    if input_type is not None:
+        approval['input_type'] = input_type
+    if reference is not None:
+        approval['reference'] = reference
+    return approval
+
+
+def _sanitize_operation_decline(decline: Any, company: Any) -> dict[str, Any] | None:
+    if not isinstance(decline, dict) or not all(isinstance(decline.get(k), str) and _ID.fullmatch(decline[k]) for k in ('operation_id', 'revision')):
+        return None
+    if 'reason' in decline and (not isinstance(decline['reason'], str) or not decline['reason']):
+        decline.pop('reason', None)
+    if 'alternative' in decline:
+        try:
+            decline['alternative'] = _validate_alternative(decline['alternative'], _advertised_apis(company))
+        except ProtocolError:
+            decline.pop('alternative', None)
+    return decline
+
+
+class _OperationState:
+    """Shared Operations v3 revision, expiry, and submission tracker across transports."""
+
+    def __init__(self) -> None:
+        self.current: dict[str, Any] | None = None
+        self.binding: tuple[Any, ...] | None = None
+        self.payload: Any = None
+        self.revisions: dict[tuple[str, str], tuple[bytes, bytes]] = {}
+        self.latest: dict[str, str] = {}
+        self.completed: set[tuple[str, str]] = set()
+        self.retired: set[tuple[str, str]] = set()
+        self.submitted: set[tuple[str, str]] = set()
+        self.uncertain: set[tuple[str, str]] = set()
+
+    def _check_capacity(self, key: tuple[str, str], max_revisions: int) -> None:
+        if (key not in self.revisions and key not in self.completed
+                and len(self.revisions.keys() | self.completed) >= max_revisions):
+            raise ProtocolError('Operation revision limit reached')
+
+    def clear_current(self) -> None:
+        self.current = self.binding = self.payload = None
+
+    def retire_all(self) -> None:
+        self.retired.update(self.revisions)
+        self.clear_current()
+
+    def record_decline(self, raw_decline: Any, company: Any, *, max_revisions: int) -> dict[str, Any] | None:
+        decline = _sanitize_operation_decline(raw_decline, company)
+        if decline is None:
+            return None
+        key = (decline['operation_id'], decline['revision'])
+        self._check_capacity(key, max_revisions)
+        self.completed.add(key)
+        if self.current and (self.current['operation_id'], self.current['revision']) == key:
+            self.clear_current()
+        return decline
+
+    def capture(
+        self,
+        raw_operation: Any,
+        *,
+        company_name: str,
+        owner: tuple[Any, ...],
+        max_revisions: int,
+        context: Any = None,
+        call_binding: Any = None,
+        payload: Any = None,
+        extra_preview: dict[str, Any] | None = None,
+    ) -> bool:
+        operation, _ = _validate_operation_object(raw_operation)
+        key = (operation['operation_id'], operation['revision'])
+        if key in self.completed or key in self.retired or key in self.submitted or key in self.uncertain:
+            return False
+        self._check_capacity(key, max_revisions)
+        fp_data = ([operation['terms'], operation['expires_at']] if call_binding is None
+                   else [operation['terms'], operation['expires_at'], call_binding])
+        terms_hash = hashlib.sha256(_canonical_json(fp_data).encode()).digest()
+        context_hash = hashlib.sha256(_canonical_json(context).encode()).digest()
+        previous = self.revisions.get(key)
+        if previous is not None:
+            previous_terms, previous_context = previous
+            if previous_terms != terms_hash:
+                raise ProtocolError('Operation revision changed terms')
+            if self.latest.get(operation['operation_id']) != operation['revision'] or previous_context != context_hash:
+                return False
+        self.revisions[key] = (terms_hash, context_hash)
+        self.latest[operation['operation_id']] = operation['revision']
+        preview: dict[str, Any] = {k: copy.deepcopy(operation[k]) for k in ('operation_id', 'revision', 'summary', 'terms', 'expires_at') if k in operation}
+        preview['company'] = company_name
+        if extra_preview:
+            preview.update(copy.deepcopy(extra_preview))
+        self.current = preview
+        self.binding = owner
+        self.payload = payload
+        return True
+
+    def pending_with_payload(self, *, owner: tuple[Any, ...], block_if_any_uncertain: bool = False) -> tuple[dict[str, Any] | None, Any]:
+        if self.current is None or self.binding != owner:
+            return None, None
+        if block_if_any_uncertain and self.uncertain:
+            return None, None
+        key = (self.current['operation_id'], self.current['revision'])
+        if key in self.submitted or key in self.completed or key in self.uncertain:
+            return None, None
+        if _parse_operation_expiry(self.current['expires_at']) <= datetime.now(timezone.utc):
+            return None, None
+        return copy.deepcopy(self.current), copy.deepcopy(self.payload)
+
+    def is_current(self, preview: dict[str, Any], *, owner: tuple[Any, ...], expected_payload: Any = None, check_payload: bool = False) -> bool:
+        if self.current != preview or self.binding != owner:
+            return False
+        if check_payload and self.payload != expected_payload:
+            return False
+        key = (preview['operation_id'], preview['revision'])
+        if key in self.submitted or key in self.completed or key in self.uncertain:
+            return False
+        return _parse_operation_expiry(preview['expires_at']) > datetime.now(timezone.utc)
+
+    def mark_submitted(self, key: tuple[str, str]) -> None:
+        self.submitted.add(key)
+        if self.current and (self.current['operation_id'], self.current['revision']) == key:
+            self.clear_current()
+
+    def mark_uncertain(self, key: tuple[str, str], *, clear_current: bool = True) -> None:
+        self.uncertain.add(key)
+        if clear_current and self.current and (self.current['operation_id'], self.current['revision']) == key:
+            self.clear_current()
+
+    def snapshot(self) -> tuple[Any, ...]:
+        return (self.current, self.binding, self.payload, self.revisions.copy(),
+                self.latest.copy(), self.completed.copy(), self.retired.copy())
+
+    def restore(self, state: tuple[Any, ...]) -> None:
+        (self.current, self.binding, self.payload, self.revisions,
+         self.latest, self.completed, self.retired) = state
+
+
 def normalize_page_url(url: str) -> str:
     """Accept only unambiguous HTTPS page paths, before URL normalization."""
     if not isinstance(url, str) or not url or len(url) > 4096 or not url.isascii():
@@ -494,11 +711,26 @@ class SignedOutSession:
         authorize_destination: Callable[[str], bool] | None = None,
         allow_legacy_openapi: bool = False,
         extensions: str | None = None,
+        enable_operations: bool = False,
         operator_signer: Callable[[str, str, dict[str, str], bytes], Mapping[str, str]] | None = None,
     ) -> None:
+        if not _is_https_url(client_id):
+            raise ValueError('client_id must be an HTTPS URL')
         if operator_signer is not None and not callable(operator_signer):
             raise ValueError('operator_signer must be callable')
-        self._extension_pairs = _parse_poppy_extensions(extensions) if extensions is not None else ()
+        pairs = _parse_poppy_extensions(extensions) if extensions is not None else ()
+        declared_names = {name for name, _ in pairs}
+        if 'browser-control' in declared_names:
+            raise ValueError('SignedOutSession does not support browser-control')
+        if 'operations' in declared_names:
+            raise ValueError('Pass enable_operations=True for MCP Operations v3 sessions')
+        self._enable_operations = enable_operations is True
+        if self._enable_operations:
+            if allow_legacy_openapi:
+                raise ValueError('Operations v3 requires Poppy 1.x')
+            pairs = (*pairs, ('operations', '3'))
+            extensions = (extensions + ', ' if extensions else '') + '"operations";v="3"'
+        self._extension_pairs = pairs
         self._extensions = extensions
         self._operator_signer = operator_signer
         self.domain, self.client_id = domain, client_id
@@ -575,6 +807,8 @@ class SignedOutSession:
 
     async def read_page(self, url: str, *, authorize_page: Callable[[str], bool]) -> dict[str, Any]:
         """Read an explicitly approved public website page, returning untrusted text."""
+        if self._enable_operations:
+            raise ValueError('Sessions with enable_operations=True only support task coverage and MCP Operations')
         if self.selected_version == '0.4':
             raise ValueError('Website pages require Poppy 1.x')
         from ._page_content import extract_page_content
@@ -630,9 +864,14 @@ class SignedOutSession:
                                         ProtocolError('Page response is too large'))
                                     if response.status_code != 200:
                                         try:
-                                            error = json.loads(content).get('error')
+                                            payload = _parse_json_strict(content)
+                                            error = payload.get('error') if isinstance(payload, dict) else None
                                         except (ValueError, AttributeError, UnicodeDecodeError):
-                                            error = None
+                                            payload, error = None, None
+                                        if same_host and response.status_code == 403 and error == 'extension_required':
+                                            ext = payload.get('extension') if isinstance(payload, dict) else None
+                                            raise ProtocolError('Request requires an extension', status_code=403, code='extension_required',
+                                                                extension=ext if isinstance(ext, str) and 1 <= len(ext) <= 128 else None)
                                         code = error if same_host and error in ('invalid_session', 'version_unsupported', 'session_ended') else 'page_request_failed'
                                         raise ProtocolError('Page request failed', status_code=response.status_code, code=code)
                                     try:
@@ -671,7 +910,9 @@ class SignedOutSession:
                         raise hold from exc
         raise ProtocolError('Page request failed', code='page_request_failed')
 
-    async def _request(self, method, url, *, params=None, authorize_url=None, coverage=False, recover=True, mcp_body=None, mcp_headers=None, mcp_cleanup=False, mcp_on_headers=None, tokens=None, capture_challenge=False, validate_binding=None, account_preflight=None, dpop_nonce=None, on_dpop_nonce=None, legacy_openapi=False):
+    async def _request(self, method, url, *, params=None, authorize_url=None, coverage=False, recover=True, mcp_body=None, mcp_headers=None, mcp_cleanup=False, mcp_on_headers=None, tokens=None, capture_challenge=False, validate_binding=None, account_preflight=None, dpop_nonce=None, on_dpop_nonce=None, legacy_openapi=False, on_dispatch=None):
+        if self._enable_operations and not (coverage or mcp_body is not None or mcp_cleanup):
+            raise ValueError('Sessions with enable_operations=True only support task coverage and MCP Operations')
         if self.selected_version == '0.4' and (method != 'GET' or not (coverage or legacy_openapi) or tokens is not None or mcp_body is not None or mcp_headers is not None or mcp_cleanup):
             raise ValueError('Poppy 0.4 session only supports signed-out OpenAPI reads and task coverage')
         if (method != 'GET' and not (method == 'POST' and mcp_body is not None) and not (method == 'DELETE' and mcp_cleanup)) or authorize_url is None:
@@ -686,19 +927,19 @@ class SignedOutSession:
             if not coverage and self._coverage_sid != self.sid:
                 raise ProtocolError('Task coverage must be checked for this session', code='coverage_required')
             try:
-                return await self._request_locked(method, url, authorize_url, recover, mcp_body, mcp_headers, mcp_cleanup, mcp_on_headers, tokens, capture_challenge=capture_challenge, validate_binding=validate_binding, account_preflight=account_preflight, dpop_nonce=dpop_nonce, on_dpop_nonce=on_dpop_nonce)
+                return await self._request_locked(method, url, authorize_url, recover, mcp_body, mcp_headers, mcp_cleanup, mcp_on_headers, tokens, capture_challenge=capture_challenge, validate_binding=validate_binding, account_preflight=account_preflight, dpop_nonce=dpop_nonce, on_dpop_nonce=on_dpop_nonce, on_dispatch=on_dispatch)
             except _AddressLookupFailed as exc:
                 if not coverage:
                     raise
                 self._coverage_unavailable_sid = self.sid
                 raise ProtocolError('Task coverage unavailable', code='coverage_unavailable') from exc
             except ProtocolError as exc:
-                if coverage and exc.code == 'request_unavailable':
+                if coverage and (exc.code == 'request_unavailable' or exc.status_code == 404 or (exc.status_code is not None and exc.status_code >= 500)):
                     self._coverage_unavailable_sid = self.sid
-                    raise ProtocolError('Task coverage unavailable', code='coverage_unavailable') from exc
+                    raise ProtocolError('Task coverage unavailable', status_code=exc.status_code, code='coverage_unavailable') from exc
                 raise
 
-    async def _request_locked(self, method, url, authorize_url, recover, mcp_body=None, mcp_headers=None, mcp_cleanup=False, mcp_on_headers=None, tokens=None, *, body=None, capture_challenge=False, validate_binding=None, account_preflight=None, dpop_nonce=None, on_dpop_nonce=None):
+    async def _request_locked(self, method, url, authorize_url, recover, mcp_body=None, mcp_headers=None, mcp_cleanup=False, mcp_on_headers=None, tokens=None, *, body=None, capture_challenge=False, validate_binding=None, account_preflight=None, dpop_nonce=None, on_dpop_nonce=None, on_dispatch=None):
         await _assert_safe_url(url)
         await _authorize_url(url, authorize_url)
         host = urlsplit(url).hostname.lower().rstrip('.')
@@ -722,21 +963,27 @@ class SignedOutSession:
                 poppy_version='0.4' if self.selected_version == '0.4' else '1.0', body_bytes=body_bytes,
                 has_body=request_payload is not None, tokens=tokens, dpop_nonce=nonce,
                 extra_headers=mcp_headers, refresh_delegation=False)
-        headers = make_headers(dpop_nonce)
+        effective_nonce = dpop_nonce if dpop_nonce is not None else (tokens.dpop_nonce(origin) if tokens else None)
+        headers = make_headers(effective_nonce)
         response_started = False
         async def fetch(headers):
             nonlocal response_started
             if validate_binding is not None:
                 validate_binding()
+            if on_dispatch is not None:
+                on_dispatch(True)
             async with self.http.stream(method, url, headers=headers, content=body_bytes if request_payload is not None else None,
                                         follow_redirects=False, timeout=20) as response:
                 response_started = True
                 if tokens and tokens.token_type.lower() == 'dpop':
                     nonce = response.headers.get('dpop-nonce', '')
                     if re.fullmatch(r'[\x21-\x7e]{1,1024}', nonce):
+                        tokens.set_dpop_nonce(origin, nonce)
                         if on_dpop_nonce is not None:
                             on_dpop_nonce(nonce)
-                        if response.status_code == 401 and 'use_dpop_nonce' in response.headers.get('www-authenticate', '').lower():
+                        if response.status_code == 401 and _is_dpop_nonce_challenge(response.headers):
+                            if on_dispatch is not None:
+                                on_dispatch(False)
                             return nonce
                 if mcp_on_headers is not None and response.status_code == 200:
                     mcp_on_headers(response.headers)
@@ -748,7 +995,7 @@ class SignedOutSession:
                 if is_sse:
                     async for payload in _iter_sse_payloads(response):
                         try:
-                            message = json.loads(payload)
+                            message = _parse_json_strict(payload)
                         except (ValueError, UnicodeDecodeError) as exc:
                             raise ProtocolError('Invalid MCP event') from exc
                         if isinstance(message, dict) and message.get('id') == mcp_body.get('id') and ('result' in message or 'error' in message):
@@ -763,36 +1010,44 @@ class SignedOutSession:
                     return SessionResponse(response.status_code, None, None if tokens else dict(response.headers))
                 if response.status_code == 202 and mcp_body is not None and 'id' not in mcp_body:
                     return SessionResponse(response.status_code, None, None if tokens else dict(response.headers))
-                if capture_challenge and response.status_code in (401, 403):
+                if capture_challenge and response.status_code == 401:
                     return SessionResponse(response.status_code, None, dict(response.headers))
                 error = required_scope = metadata_url = None
-                parse_auth_challenge = response.status_code in (401, 403) and (tokens or mcp_body is not None)
+                parse_auth_challenge = response.status_code in (401, 403) and (tokens or mcp_body is not None or 'www-authenticate' in response.headers)
                 if parse_auth_challenge:
                     preferred = tokens.token_type.lower() if tokens and isinstance(tokens.token_type, str) else None
                     error, required_scope, metadata_url = _extract_auth_challenge(response.headers, preferred_scheme=preferred)
                     if not content:
-                        return SessionResponse(response.status_code, None, None, error, required_scope, metadata_url)
+                        if capture_challenge and response.status_code == 403:
+                            return SessionResponse(response.status_code, None, dict(response.headers))
+                        return SessionResponse(response.status_code, None, None if tokens else dict(response.headers), error, required_scope, metadata_url)
                 try:
-                    data = json.loads(content)
+                    data = _parse_json_strict(content)
                 except (ValueError, UnicodeDecodeError) as exc:
+                    if capture_challenge and response.status_code == 403:
+                        return SessionResponse(response.status_code, None, dict(response.headers))
                     if parse_auth_challenge:
-                        return SessionResponse(response.status_code, None, None, error, required_scope, metadata_url)
+                        return SessionResponse(response.status_code, None, None if tokens else dict(response.headers), error, required_scope, metadata_url)
                     if mcp_body is not None and mcp_body.get('method') == 'server/discover' and response.status_code in (400, 404, 405):
                         return SessionResponse(response.status_code, None, dict(response.headers), error, required_scope, metadata_url)
                     raise ProtocolError('Invalid JSON response', status_code=response.status_code) from exc
+                if response.status_code == 403 and isinstance(data, dict) and data.get('error') == 'extension_required':
+                    ext = data.get('extension')
+                    raise ProtocolError('Request requires an extension', status_code=403, code='extension_required',
+                                        extension=ext if isinstance(ext, str) and 1 <= len(ext) <= 128 else None)
+                if capture_challenge and response.status_code == 403:
+                    return SessionResponse(response.status_code, None, dict(response.headers))
                 return SessionResponse(response.status_code, data, None if tokens else dict(response.headers), error, required_scope, metadata_url)
         try:
             result = await asyncio.wait_for(fetch(headers), timeout=20)
             if isinstance(result, str):
-                if mcp_body is not None and mcp_body.get('method') == 'tools/call':
-                    raise ProtocolError('DPoP nonce required; tool call was not retried', status_code=401, code='invalid_token')
                 if account_preflight is not None:
                     await account_preflight()
                 if validate_binding is not None:
                     validate_binding()
                 result = await asyncio.wait_for(fetch(make_headers(result)), timeout=20)
                 if isinstance(result, str):
-                    raise ProtocolError('DPoP nonce rejected', status_code=401)
+                    raise ProtocolError('DPoP nonce rejected', status_code=401, code='use_dpop_nonce')
         except (httpx.HTTPError, asyncio.TimeoutError) as exc:
             raise ProtocolError('Company request failed', code='protocol_error' if response_started else 'request_unavailable') from exc
         error = result.data.get('error') if result.status_code == 400 and isinstance(result.data, dict) else None
@@ -821,7 +1076,7 @@ class SignedOutSession:
 
     async def _rediscover_version(self):
         company = await discover_async(self.domain)
-        if (self.selected_version == '0.4' or company.identifier != self.company.identifier or company.protocol_version == self.selected_version
+        if (company.identifier != self.company.identifier or company.protocol_version == self.selected_version
                 or not company.protocol_version.startswith('1.')):
             raise ProtocolError('Company version is unsupported', status_code=400, code='version_unsupported')
         host = company.organization['domain'].lower().rstrip('.')
@@ -872,9 +1127,9 @@ class SignedOutSession:
             self._coverage_unavailable_sid = self.sid
             raise ProtocolError('Task coverage unavailable', code='coverage_unavailable') from exc
         except ProtocolError as exc:
-            if page_recovery and exc.code == 'request_unavailable':
+            if page_recovery and (exc.code == 'request_unavailable' or exc.status_code == 404 or (exc.status_code is not None and exc.status_code >= 500)):
                 self._coverage_unavailable_sid = self.sid
-                raise ProtocolError('Task coverage unavailable', code='coverage_unavailable') from exc
+                raise ProtocolError('Task coverage unavailable', status_code=exc.status_code, code='coverage_unavailable') from exc
             if exc.code != 'coverage_required':
                 raise
             tasks = self.company.document.get('tasks')
@@ -885,6 +1140,9 @@ class SignedOutSession:
                 raise ProtocolError('Invalid tasks endpoint')
             endpoint = str(httpx.URL(tasks['endpoint']))
             result = await self._request('GET', endpoint, authorize_url=lambda url: url == endpoint, coverage=True, recover=False)
+        if result.status_code == 404 or result.status_code >= 500:
+            self._coverage_unavailable_sid = self.sid
+            raise ProtocolError('Task coverage unavailable', status_code=result.status_code, code='coverage_unavailable')
         if result.status_code != 200 or not isinstance(result.data, dict):
             raise ProtocolError('Task coverage request failed', status_code=result.status_code)
         index = result.data.get('skill_index')
@@ -908,6 +1166,8 @@ class SignedOutSession:
         authorize_report: Callable[[str, str, str, dict[str, Any]], bool],
     ) -> dict[str, Any] | None:
         """Submit one host-reviewed unmet-task report; never retry an uncertain outcome."""
+        if self._enable_operations:
+            raise ValueError('Sessions with enable_operations=True only support task coverage and MCP Operations')
         if self.selected_version == '0.4':
             raise ValueError('Feedback requires Poppy 1.x')
         if not callable(authorize_report):
@@ -918,7 +1178,7 @@ class SignedOutSession:
         if (not task or not description or len(task) > 200 or len(description) > 2000
                 or any(ord(c) < 32 and c not in '\n\t' or ord(c) == 127 for c in task + description)):
             raise ValueError('Invalid feedback task or description')
-        key = ' '.join(task.casefold().split())
+        key = _normalize_task_key(task)
         async with self._lock:
             snapshot = self._feedback_coverage
             if snapshot is None or snapshot[0] != self.sid or self._coverage_sid != self.sid:
@@ -931,9 +1191,9 @@ class SignedOutSession:
                 endpoint = str(httpx.URL(feedback['endpoint']))
             except (httpx.InvalidURL, ValueError) as exc:
                 raise ValueError('Invalid feedback endpoint') from exc
-            if key in {' '.join(item['task'].casefold().split()) for item in coverage.get('excluded_tasks', [])}:
+            if key in {_normalize_task_key(item['task']) for item in coverage.get('excluded_tasks', [])}:
                 raise ValueError('Excluded tasks must not be reported')
-            report_key = (self.sid, key)
+            report_key = key
             if report_key in self._feedback_reports:
                 raise ValueError('Feedback was already sent or has an unknown outcome')
             await _assert_safe_url(endpoint)
@@ -991,18 +1251,25 @@ class SignedOutSession:
                         if response.status_code not in (200, 202):
                             rejection = 'feedback_rejected'
                             rejection_status = response.status_code
-                            if response.status_code == 400 and response.headers.get('content-encoding', 'identity').lower().strip() == 'identity':
+                            if response.status_code in (400, 403) and response.headers.get('content-encoding', 'identity').lower().strip() == 'identity':
                                 error_body = bytearray()
                                 async for chunk in response.aiter_bytes():
                                     if len(error_body) + len(chunk) > 4096:
                                         break
                                     error_body.extend(chunk)
                                 try:
-                                    error = json.loads(error_body).get('error')
+                                    err_payload = _parse_json_strict(error_body)
+                                    error = err_payload.get('error') if isinstance(err_payload, dict) else None
                                 except (ValueError, AttributeError, UnicodeDecodeError):
-                                    error = None
-                                if error in ('session_ended', 'version_unsupported'):
+                                    err_payload, error = None, None
+                                if response.status_code == 400 and error in ('session_ended', 'version_unsupported'):
                                     rejection = error
+                                elif response.status_code == 403 and error == 'extension_required':
+                                    ext = err_payload.get('extension') if isinstance(err_payload, dict) else None
+                                    self._feedback_reports.pop(report_key, None)
+                                    rejection = None
+                                    raise ProtocolError('Request requires an extension', status_code=403, code='extension_required',
+                                                        extension=ext if isinstance(ext, str) and 1 <= len(ext) <= 128 else None)
                             raise ProtocolError('Feedback request rejected', status_code=response.status_code, code='feedback_rejected')
                         self._feedback_reports[report_key] = 'sent'
                         unreadable = FeedbackOutcomeUnknown('Feedback was accepted but its response could not be read')
@@ -1012,7 +1279,7 @@ class SignedOutSession:
                                 raise FeedbackOutcomeUnknown('Feedback was accepted but its response could not be read')
                             return None
                         try:
-                            alternative = json.loads(body)
+                            alternative = _parse_json_strict(body)
                             if not isinstance(alternative, dict):
                                 raise ValueError
                             cleaned = _validate_alternative(alternative, _advertised_apis(self.company))

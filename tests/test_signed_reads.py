@@ -135,7 +135,7 @@ def test_resource_origin_slash_is_not_default(monkeypatch):
     monkeypatch.setattr(module, '_fetch', fetch)
     api = ReadOnlyAPI(session, doc, 'https://example.com/openapi.json')
     assert asyncio.run(api.resource_for('x')) == 'https://example.com/'
-    assert seen == ['https://example.com/.well-known/oauth-protected-resource/']
+    assert seen == ['https://example.com/.well-known/oauth-protected-resource']
 
 
 @pytest.mark.parametrize(('status', 'error'), [(401, 'invalid_token'), (403, 'insufficient_scope')])
@@ -154,9 +154,9 @@ def test_signed_read_empty_auth_challenge(monkeypatch, status, error, body):
     doc = {'openapi': '3.1.0', 'servers': [{'url': 'https://example.com'}], 'components': {'securitySchemes': {'oauth': {'type': 'oauth2'}}},
            'paths': {'/x': {'get': {'operationId': 'x', 'security': [{'oauth': ['sites:read']}]}}}}
     key = ec.generate_private_key(ec.SECP256R1())
-    token = Tokens('secret-token', 'Bearer', 'r', frozenset({'sites:read'}), None, issuer='issuer', client_id='client', user_id='u')
+    token = Tokens('secret-token', 'Bearer', 'r', frozenset({'sites:read'}), None, issuer='issuer', client_id='https://agent.example/client', user_id='u')
     async def run():
-        async with SignedOutSession('example.com', client_id='client', pairwise_user_id='u', signer=Signer(key, 'k')) as s:
+        async with SignedOutSession('example.com', client_id='https://agent.example/client', pairwise_user_id='u', signer=Signer(key, 'k')) as s:
             await s.task_coverage()
             result = await ReadOnlyAPI(s, doc, 'https://example.com/openapi.json').signed_in_get('x', token, authorize_account=lambda _: True)
             assert (result.status_code, result.data, result.auth_error, result.required_scope) == (status, None, error, 'sites:read')
@@ -171,7 +171,9 @@ def test_signed_read_empty_auth_challenge(monkeypatch, status, error, body):
     ('Bearer scope="orders:read"', 403, {'orders:read'}, False),
     ('Bearer scope=""', 401, {'orders:read'}, False),
     ('Bearer scope="orders:read", scope="other"', 401, {'orders:read'}, False),
-    ('Basic realm="x", Bearer scope="orders:read"', 401, {'orders:read'}, False),
+    ('Basic realm="x", Bearer scope="orders:read"', 401, {'orders:read'}, True),
+    ('DPoP scope="orders:read"', 401, {'orders:read'}, False),
+    ('Bearer scope="orders:read", Bearer scope="other"', 401, {'orders:read'}, False),
     ('Bearer scope="orders:read orders:read"', 401, {'orders:read'}, False),
 ])
 def test_challenge_backed_bearer_is_bound_and_approved(monkeypatch, header, status, token_scopes, allowed, revoke_before_send):

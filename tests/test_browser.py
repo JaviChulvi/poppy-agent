@@ -281,7 +281,7 @@ def test_signed_in_browser_join_bearer_and_dpop_nonce_retry(monkeypatch, token_t
     dpop_key = ec.generate_private_key(ec.SECP256R1()) if token_type == 'DPoP' else None
     tokens = Tokens('access-tok', token_type, 'ref', frozenset({'poppy:browser-sign-in', 'orders:read'}), dpop_key,
                     issuer='https://issuer.example', client_id='https://agent.example/client',
-                    user_id='user', resource='https://example.com')
+                    user_id='user', resource=None)
     approved_calls = []
     browser = Browser()
 
@@ -333,13 +333,16 @@ def test_signed_in_browser_join_enforces_scope_unscoped_policy_and_challenges(mo
 
     no_scope = Tokens('tok', 'Bearer', 'ref', frozenset({'orders:read'}), None,
                       issuer='https://issuer.example', client_id='https://agent.example/client',
-                      user_id='user', resource='https://example.com')
+                      user_id='user', resource=None)
     string_scope = Tokens('tok', 'Bearer', 'ref', 'poppy:browser-sign-in-extra', None,
                           issuer='https://issuer.example', client_id='https://agent.example/client',
-                          user_id='user', resource='https://example.com')
+                          user_id='user', resource=None)
+    wrong_resource = Tokens('tok', 'Bearer', 'ref', frozenset({'poppy:browser-sign-in'}), None,
+                            issuer='https://issuer.example', client_id='https://agent.example/client',
+                            user_id='user', resource='https://api.example.com')
     good = Tokens('tok', 'Bearer', 'ref', frozenset({'poppy:browser-sign-in'}), None,
                   issuer='https://issuer.example', client_id='https://agent.example/client',
-                  user_id='user', resource='https://example.com')
+                  user_id='user', resource=None)
 
     async def run():
         async with make_session() as session:
@@ -347,6 +350,9 @@ def test_signed_in_browser_join_enforces_scope_unscoped_policy_and_challenges(mo
             # Unscoped requires allow_unscoped=True
             with pytest.raises(ValueError, match='allow_unscoped'):
                 await join_browser(session, Browser(), tokens=good, authorize_account=lambda *_: True)
+            # Non-default service token rejected per Poppy 1.0 §4.5
+            with pytest.raises(ValueError, match='different resource'):
+                await join_browser(session, Browser(), tokens=wrong_resource, authorize_account=lambda *_: True, allow_unscoped=True)
             # Missing poppy:browser-sign-in scope rejected
             with pytest.raises(ValueError, match='scope'):
                 await join_browser(session, Browser(), tokens=no_scope, authorize_account=lambda *_: True, allow_unscoped=True)
@@ -369,21 +375,19 @@ def test_signed_in_browser_join_enforces_scope_unscoped_policy_and_challenges(mo
             assert err.value.resource_metadata == 'https://example.com/.well-known/oauth-protected-resource'
             assert browser.discarded and not browser.page.submitted
 
-            # Mutating token/scopes during metadata lookup is caught before host approval or browser open
+            # Mutating token/scopes during authorization callback is caught before opening browser
             mutating = Tokens('tok1', 'Bearer', 'ref', frozenset({'poppy:browser-sign-in'}), None,
                               issuer='https://issuer.example', client_id='https://agent.example/client',
-                              user_id='user', resource='https://example.com')
-            async def mutating_resource(*_):
+                              user_id='user', resource=None)
+            def mutating_authorize(*_):
                 mutating.access_token = 'tok2'
                 mutating.scopes = frozenset({'poppy:browser-sign-in', 'orders:write'})
-                return 'https://example.com'
-            monkeypatch.setattr(oauth, '_resource_for_server', mutating_resource)
-            approval_called = []
+                return True
             mut_browser = Browser()
             with pytest.raises(ProtocolError) as err:
                 await join_browser(session, mut_browser, tokens=mutating,
-                                   authorize_account=lambda *a: approval_called.append(a) or True, allow_unscoped=True)
+                                   authorize_account=mutating_authorize, allow_unscoped=True)
             assert err.value.code == 'account_preflight_failed'
-            assert not approval_called and mut_browser.page is None
+            assert mut_browser.page is None
 
     asyncio.run(run())

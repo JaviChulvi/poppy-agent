@@ -449,7 +449,7 @@ def test_operations_poppy_extensions_constant_across_tasks_and_rotates_sid_on_mo
     async def run():
         signer = Signer(ec.generate_private_key(ec.SECP256R1()), 'key')
         args = dict(client_id='https://agent.example/id', pairwise_user_id='user', signer=signer)
-        # 1. tasks + send share sid and both declare operations v3; attach_account rotates sid and drops extension.
+        # 1. tasks + send share sid and both declare operations v3; attach_account keeps sid and extension.
         async with SignedOutConversation('example.com', enable_operations=True, **args) as conv:
             with pytest.raises(AttributeError):
                 conv.enable_operations = False
@@ -459,7 +459,7 @@ def test_operations_poppy_extensions_constant_across_tasks_and_rotates_sid_on_mo
             token = Tokens('tok', 'Bearer', 'ref', frozenset({'orders:read'}), None,
                            issuer='https://issuer.example', client_id='https://agent.example/id', user_id='user')
             await conv.attach_account(token, account_key='acct', required_scopes={'orders:read'}, authorize_account=lambda *_: True)
-            assert conv.sid != sid_before
+            assert conv.sid == sid_before
             await conv.read_events(wait=0)
         # 2. tasks + start_direct rotates sid before direct coverage and send.
         async with SignedOutConversation('example.com', enable_operations=True, **args) as conv:
@@ -483,8 +483,10 @@ def test_operations_poppy_extensions_constant_across_tasks_and_rotates_sid_on_mo
     assert all(len(exts) == 1 for exts in by_sid.values())
     assert seen[0][0] == '/tasks' and seen[0][2] == '"operations";v="3"'
     assert seen[1][0] == '/conversations' and seen[1][1] == seen[0][1] and seen[1][2] == '"operations";v="3"'
-    assert seen[2][0] == '/tasks' and seen[2][1] != seen[0][1] and seen[2][2] is None
-    assert seen[3][0] == '/conversations/conv/events' and seen[3][1] == seen[2][1] and seen[3][2] is None
+    assert seen[2][0] == '/conversations/conv/events' and seen[2][1] == seen[0][1] and seen[2][2] == '"operations";v="3"'
+    # start_direct rotates sid and drops operations v3
+    assert seen[3][0] == '/tasks' and seen[3][2] == '"operations";v="3"'
+    assert seen[4][0] == '/tasks' and seen[4][1] != seen[3][1] and seen[4][2] is None
 
 
 def test_failed_coverage_blocks_checkpoint_restoration_on_used_sid(monkeypatch):
