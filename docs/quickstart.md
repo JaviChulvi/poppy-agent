@@ -1,32 +1,41 @@
 # Quickstart
 
-This guide walks through installing `poppy-agent` (Python SDK + `poppy` CLI) and `poppy-hermes` (Hermes Agent plugin), discovering Poppy-enabled companies, bootstrapping a static or hosted agent identity, and running single-user Hermes workflows safely.
+This guide walks through installing the `poppy-agent` Python SDK and optional `poppy-hermes` Hermes Agent plugin, discovering Poppy-enabled companies, bootstrapping a static or hosted agent identity, and running single-user Hermes workflows safely.
 
 ## 1. Install
 
 Requires Python 3.10+.
 
 ```bash
-# Latest release from PyPI
+# Published Python SDK
 python -m pip install poppy-agent
+
+# Optional Hermes plugin
 python -m pip install poppy-hermes
 ```
 
-From a local source checkout (includes unreleased `main` CLI additions such as `poppy` and `poppy-hermes-identity init-static` until the next PyPI release):
+The published `poppy-agent` 0.1.0 package does not include the `poppy` console script or `poppy_agent.cli`; use the Python discovery path below.
+
+For CLI commands, static identity commands, and repository-relative example scripts, clone and install the unreleased `main` source:
 
 ```bash
+git clone https://github.com/JaviChulvi/poppy-agent.git
+cd poppy-agent
 python -m pip install -e .
-python -m pip install -e . -e ./integrations/hermes
+
+# Optional Hermes plugin from the same checkout
+python -m pip install -e ./integrations/hermes
 ```
 
-## 2. Discover a company (CLI or Python)
+A later PyPI release is needed to distribute the CLI additions.
+
+## 2. Discover a company
 
 Public discovery requires no credentials, keys, or search directory. It fetches and validates `https://<domain>/.well-known/poppy.json` (plus any verified OAuth protected-resource and issuer metadata) over public HTTPS addresses only:
 
-```bash
-poppy discover vtc.com
-poppy discover vtc.com --json
-```
+### Published PyPI path: Python
+
+This example works with the published package installed above:
 
 ```python
 from poppy_agent import DiscoveryError, discover
@@ -40,6 +49,17 @@ try:
 except DiscoveryError as exc:
     print("Discovery failed:", ascii(str(exc)))
 ```
+
+### Source/`main` path: CLI
+
+Run these commands from the source checkout installed above:
+
+```bash
+poppy discover vtc.com
+poppy discover vtc.com --json
+```
+
+### Async Python and UCP
 
 For async callers or UCP profile inspection (replace the placeholder with a domain advertising `extensions.ucp` version `"1"`):
 
@@ -58,7 +78,7 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-To run a complete Poppy 1.0 discovery, signed conversation, and Operations v3 approval locally with zero external network access:
+The local example script also requires the source/`main` checkout and must be run from its root. It demonstrates Poppy 1.0 discovery, a signed conversation, and Operations v3 approval with zero external network access:
 
 ```bash
 python examples/local_conversation_demo.py
@@ -90,14 +110,14 @@ Interactive tools (`poppy_conversation`, `poppy_ask`, `poppy_catalog`, and prepa
 1. Set `POPPY_SINGLE_USER=1` **only** on a single-user Hermes gateway (never on a multi-user deployment). In multi-profile Hermes mode, you must also set an explicit per-profile `POPPY_STATE_DIR`.
 2. Configure an identity in a **private interactive operator terminal** (isolated from model tools) using either option:
 
-   - **Self-contained static identity (recommended if you have any HTTPS static host — GitHub Pages, Cloudflare Pages, S3/CloudFront, or your own domain):**
+   - **Self-contained static identity (source/`main` only until a later PyPI release; recommended if you have any HTTPS static host — GitHub Pages, Cloudflare Pages, S3/CloudFront, or your own domain):**
      Generate a private `0600` signing key (default P-256 `ES256`, or `--alg PS384` for RSA-2048) inside a private owner-only (`0700`) directory, plus ready-to-host `client.json` and `jwks.json` files:
      ```bash
      poppy-hermes-identity init-static \
        --client-id https://your-host.example/poppy/client.json \
        --out-dir ./public-identity
      ```
-     (For standalone Python SDK usage without Hermes, use `poppy init-identity` with the same flags. Per Poppy 1.0 §4.1, `jwks_uri` must use HTTPS on the same domain as `client_id`.)
+     (For standalone Python SDK usage from the source/`main` installation, use `poppy init-identity` with the same flags. Per Poppy 1.0 §4.1, `jwks_uri` must use HTTPS on the same domain as `client_id`.)
 
      Publish `public-identity/client.json` and `public-identity/jwks.json` at those exact HTTPS URLs **without redirects**, then run the exact `poppy verify-identity ... --key-path=... --key-id=...` command printed by `init-static` to confirm the published metadata and local private key match.
 
